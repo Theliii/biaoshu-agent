@@ -1,0 +1,36 @@
+{
+  "document_id": "synthetic-company-001",
+  "title": "合成企业能力材料",
+  "data_origin": "synthetic",
+  "data_classification": "PUBLIC",
+  "blocks": [
+    {
+      "document_id": "synthetic-company-001",
+      "page_number": 1,
+      "block_id": "C-P1-B1",
+      "text": "能力说明：平台提供 REST API、JSON 数据交换和 CSV 批量导入，公开演示环境承诺 99.9% 服务可用性。",
+      "block_type": "text"
+    },
+    {
+      "document_id": "synthetic-company-001",
+      "page_number": 2,
+      "block_id": "C-P2-B1",
+      "text": "部署说明：系统支持私有化部署和离线运行，内置操作审计日志，运行期可关闭公网访问。",
+      "block_type": "text"
+    },
+    {
+      "document_id": "synthetic-company-001",
+      "page_number": 3,
+      "block_id": "C-P3-B1",
+      "text": "案例说明：已有两个合成政企协同项目案例完成内部验收，另有一个试点项目尚未取得验收材料。",
+      "block_type": "text"
+    },
+    {
+      "document_id": "synthetic-company-001",
+      "page_number": 4,
+      "block_id": "C-P4-B1",
+      "text": "集成说明：消息通知模块默认使用供应商公网回调地址，正式交付前需要替换为客户内网消息网关。",
+      "block_type": "text"
+    }
+  ]
+}

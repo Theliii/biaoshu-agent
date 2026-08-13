@@ -1,0 +1,20 @@
+{
+  "provider_is_real": false,
+  "verified_capabilities": [
+    "ruff_check_passed",
+    "tasks_doc_updated_with_failure_note"
+  ],
+  "failed_checks": [
+    "mypy",
+    "pytest_core"
+  ],
+  "requirement_agent_present": false,
+  "review_required_count": null,
+  "average_latency_ms": null,
+  "p95_latency_ms": null,
+  "can_enter_scoring_agent": false,
+  "notes": [
+    "Current repository does not contain a standalone RequirementAgent implementation.",
+    "ScoringAgent/provider interfaces are inconsistent in the current tree."
+  ]
+}

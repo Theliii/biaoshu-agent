@@ -1,0 +1,3 @@
+{"check":"ruff_check","status":"passed","command":"python3 -m ruff check ."}
+{"check":"mypy","status":"failed","command":"python3 -m mypy .","summary":"Provider/agent contract mismatches; see terminal output from current session."}
+{"check":"pytest_core","status":"failed","command":"python3 -m pytest \"tests/test_scoring_agent.py\" \"tests/test_document_parsing.py\" \"tests/test_retrieval_service.py\" \"tests/test_retrieval_models.py\"","summary":"Core tests fail because the current repository does not contain a standalone RequirementAgent implementation and provider contracts are not self-consistent."}

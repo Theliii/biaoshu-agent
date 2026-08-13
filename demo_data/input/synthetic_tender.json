@@ -1,0 +1,43 @@
+{
+  "document_id": "synthetic-tender-001",
+  "title": "合成政企协同平台招标文件",
+  "data_origin": "synthetic",
+  "data_classification": "PUBLIC",
+  "blocks": [
+    {
+      "document_id": "synthetic-tender-001",
+      "page_number": 1,
+      "block_id": "T-P1-B1",
+      "text": "评分项：开放接口能力 20 分。投标人须提供 REST API、JSON 数据交换和 99.9% 服务可用性承诺。",
+      "block_type": "text"
+    },
+    {
+      "document_id": "synthetic-tender-001",
+      "page_number": 2,
+      "block_id": "T-P2-B1",
+      "text": "评分项：私有化部署与审计 25 分。系统须支持私有化部署、离线运行、操作审计日志和禁止公网依赖。",
+      "block_type": "text"
+    },
+    {
+      "document_id": "synthetic-tender-001",
+      "page_number": 3,
+      "block_id": "T-P3-B1",
+      "text": "评分项：同类项目案例 15 分。投标人须提供三个政企协同类项目案例和对应验收材料。",
+      "block_type": "text"
+    },
+    {
+      "document_id": "synthetic-tender-001",
+      "page_number": 4,
+      "block_id": "T-P4-B1",
+      "text": "评分项：数据迁移工具 10 分。投标人须提供可审计的数据迁移工具、迁移校验报告和回滚方案。",
+      "block_type": "text"
+    },
+    {
+      "document_id": "synthetic-tender-001",
+      "page_number": 5,
+      "block_id": "T-P5-B1",
+      "text": "评分项：外部网络隔离 10 分。投标方案不得依赖供应商公网回调或外部 SaaS 服务。",
+      "block_type": "text"
+    }
+  ]
+}

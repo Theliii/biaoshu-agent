@@ -1,0 +1,31 @@
+{
+  "expected_status_counts": {
+    "SATISFIED": 2,
+    "PARTIAL": 1,
+    "MISSING": 1,
+    "CONFLICT": 1,
+    "REVIEW_REQUIRED": 0
+  },
+  "expected_rows": [
+    {
+      "item_name": "开放接口能力",
+      "status": "SATISFIED"
+    },
+    {
+      "item_name": "私有化部署与审计",
+      "status": "SATISFIED"
+    },
+    {
+      "item_name": "同类项目案例",
+      "status": "PARTIAL"
+    },
+    {
+      "item_name": "数据迁移工具",
+      "status": "MISSING"
+    },
+    {
+      "item_name": "外部网络隔离",
+      "status": "CONFLICT"
+    }
+  ]
+}

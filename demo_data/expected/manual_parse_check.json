@@ -1,0 +1,19 @@
+{
+  "document_id": "demo-tender-001",
+  "data_origin": "synthetic",
+  "checks": [
+    "page_numbers",
+    "header_footer_exclusion",
+    "cross_page_paragraph_continuity",
+    "table_rows_columns",
+    "ocr_required_for_scanned_pdf",
+    "quote_lookup_by_document_page_block",
+    "idempotent_reparse"
+  ],
+  "expected_facts": [
+    {
+      "text": "投标文件递交截止时间为2026年6月30日10时00分",
+      "page_number": 4
+    }
+  ]
+}

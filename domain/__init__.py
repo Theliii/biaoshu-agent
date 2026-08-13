@@ -1,0 +1,70 @@
+"""Domain primitives for the tender policy engine."""
+
+from .context import ExecutionContext, PolicyAuditMetadata, RetentionPolicy
+from .document import (
+    BoundingBox,
+    DocumentFileType,
+    DocumentRecord,
+    DocumentStatus,
+    DocumentUploadInput,
+    ParsedDocumentBlock,
+    ParseDocumentRequest,
+    ParseDocumentResult,
+    ParsedTable,
+    ParsedTableCell,
+    ParseErrorType,
+    ParseTaskRecord,
+    ParseTaskStatus,
+)
+from .policy_engine import PolicyDecision, PolicyEngine, PolicyError, PolicyViolationError
+from .retrieval import (
+    RetrievalCandidate,
+    RetrievalMethod,
+    RetrievalQuery,
+    RetrievalResult,
+)
+from .types import (
+    DataLevel,
+    DeploymentMode,
+    ExportApprovalPolicy,
+    NetworkEgressPolicy,
+    PolicyAction,
+    PolicyErrorCode,
+    ProviderKind,
+    TracingPolicy,
+)
+
+__all__ = [
+    "BoundingBox",
+    "DataLevel",
+    "DeploymentMode",
+    "DocumentFileType",
+    "DocumentRecord",
+    "DocumentStatus",
+    "DocumentUploadInput",
+    "ExecutionContext",
+    "ExportApprovalPolicy",
+    "NetworkEgressPolicy",
+    "ParseDocumentRequest",
+    "ParseDocumentResult",
+    "ParseErrorType",
+    "ParseTaskRecord",
+    "ParseTaskStatus",
+    "ParsedDocumentBlock",
+    "ParsedTable",
+    "ParsedTableCell",
+    "PolicyAction",
+    "PolicyAuditMetadata",
+    "PolicyDecision",
+    "PolicyEngine",
+    "PolicyError",
+    "PolicyErrorCode",
+    "PolicyViolationError",
+    "ProviderKind",
+    "RetentionPolicy",
+    "RetrievalCandidate",
+    "RetrievalMethod",
+    "RetrievalQuery",
+    "RetrievalResult",
+    "TracingPolicy",
+]
