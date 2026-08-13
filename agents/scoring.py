@@ -92,6 +92,7 @@ class ScoringAgent:
                         model_name=agent_input.model_name,
                         system_prompt=system_prompt,
                         user_prompt=user_prompt,
+                        response_schema=response_schema,
                         prompt_version=agent_input.prompt_version,
                         response_schema_name=self._config.response_schema_name,
                         response_schema_json=response_schema,

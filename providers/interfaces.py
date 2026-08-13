@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from domain import DeploymentMode, ExecutionContext
 from domain.document import ParseDocumentRequest, ParseDocumentResult
-from domain.retrieval import RetrievalCandidate, RetrievalQuery
+from domain.retrieval import RetrievalCandidate, RetrievalQuery, RetrievalResult
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,10 +34,14 @@ class LLMRequest:
     execution_context: ExecutionContext
     system_prompt: str
     user_prompt: str
-    response_schema: dict[str, Any]
     model_name: str
+    response_schema: dict[str, Any] = field(default_factory=dict)
+    prompt_version: str = ""
+    response_schema_name: str = ""
+    response_schema_json: dict[str, Any] | None = None
     temperature: float = 0.0
     timeout_seconds: float = 30.0
+    max_output_tokens: int = 4096
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +50,7 @@ class LLMResponse:
     model_name: str
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    total_tokens: int = 0
     latency_ms: int = 0
 
 
@@ -71,7 +76,7 @@ class LLMProvider(Protocol):
     def provider_name(self) -> str:
         """Stable provider name for audit metadata."""
 
-    def complete(self, request: LLMRequest) -> LLMResponse:
+    def generate(self, request: LLMRequest) -> LLMResponse:
         """Run a structured completion request."""
 
 
@@ -92,9 +97,10 @@ class VectorStoreProvider(Protocol):
     def search(
         self,
         *,
-        query: RetrievalQuery,
+        request: RetrievalQuery,
+        execution_context: ExecutionContext,
         query_vector: tuple[float, ...],
-    ) -> list[RetrievalCandidate]:
+    ) -> RetrievalResult:
         """Return vector-scored candidates for a project query."""
 
 
