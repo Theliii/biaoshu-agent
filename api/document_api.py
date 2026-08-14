@@ -6,8 +6,16 @@ semantics as a test-callable facade. A future web router can delegate to the sam
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Protocol
 
+from agents import (
+    REQUIREMENT_MAX_OUTPUT_TOKENS,
+    REQUIREMENT_MAX_RETRIES,
+    REQUIREMENT_MAX_TIMEOUT_SECONDS,
+    TableReference,
+)
 from application.document_service import DocumentParsingService, ParsedDocumentView
 from application.retrieval_service import (
     DocumentRetrievalService,
@@ -19,14 +27,35 @@ from domain.document import (
     DocumentRecord,
     DocumentUploadInput,
     ParsedDocumentBlock,
+    ParsedTable,
     ParseTaskRecord,
 )
 from domain.retrieval import RetrievalQuery, RetrievalResult
 
 
+class RequirementExtractionServiceLike(Protocol):
+    def extract_requirements(
+        self,
+        *,
+        project_id: str,
+        document_id: str,
+        execution_context: ExecutionContext,
+        source_blocks: Sequence[ParsedDocumentBlock],
+        model_name: str,
+        prompt_version: str,
+        source_table_references: Sequence[TableReference] | None = None,
+        section_ids: list[str] | tuple[str, ...] | None = None,
+        idempotency_key: str | None = None,
+        timeout_seconds: float = 30.0,
+        max_retries: int = 2,
+        max_output_tokens: int = 4096,
+    ) -> Mapping[str, object]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class DocumentApi:
     service: DocumentParsingService
+    requirement_service: RequirementExtractionServiceLike | None = None
     retrieval_service: DocumentRetrievalService | None = None
     vector_retrieval_service: VectorRetrievalService | None = None
     hybrid_retrieval_service: HybridSearchService | None = None
@@ -107,6 +136,53 @@ class DocumentApi:
             block_id=block_id,
         )
 
+    def extract_requirements(
+        self,
+        *,
+        project_id: str,
+        document_id: str,
+        execution_context: ExecutionContext,
+        model_name: str,
+        prompt_version: str,
+        section_ids: list[str] | tuple[str, ...] | None = None,
+        idempotency_key: str | None = None,
+        timeout_seconds: float = 30.0,
+        max_retries: int = 2,
+        max_output_tokens: int = 4096,
+    ) -> Mapping[str, object]:
+        """POST /v1/projects/{project_id}/documents/{document_id}/requirements:extract"""
+        if execution_context.project_id != project_id:
+            raise ValueError("execution_context.project_id must match project_id")
+        _validate_requirement_execution_parameters(
+            timeout_seconds=timeout_seconds,
+            max_retries=max_retries,
+            max_output_tokens=max_output_tokens,
+        )
+        if self.requirement_service is None:
+            raise RuntimeError("requirement service is not configured")
+        parsed_document = self.get_parsed_document(project_id=project_id, document_id=document_id)
+        table_references = tuple(
+            _table_reference_from_parsed_table(
+                document_id=document_id,
+                table=table,
+            )
+            for table in parsed_document.tables
+        )
+        return self.requirement_service.extract_requirements(
+            project_id=project_id,
+            document_id=document_id,
+            execution_context=execution_context,
+            source_blocks=parsed_document.blocks,
+            source_table_references=table_references,
+            model_name=model_name,
+            prompt_version=prompt_version,
+            section_ids=section_ids,
+            idempotency_key=idempotency_key,
+            timeout_seconds=timeout_seconds,
+            max_retries=max_retries,
+            max_output_tokens=max_output_tokens,
+        )
+
     def search_blocks(self, *, query: RetrievalQuery) -> RetrievalResult:
         """GET /v1/projects/{project_id}/retrieval/blocks"""
         if self.retrieval_service is None:
@@ -144,3 +220,41 @@ class DocumentApi:
     def delete_document(self, *, project_id: str, document_id: str) -> bool:
         """DELETE /v1/projects/{project_id}/documents/{document_id}"""
         return self.service.delete_document(project_id=project_id, document_id=document_id)
+
+
+def _validate_requirement_execution_parameters(
+    *,
+    timeout_seconds: float,
+    max_retries: int,
+    max_output_tokens: int,
+) -> None:
+    if timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be positive")
+    if timeout_seconds > REQUIREMENT_MAX_TIMEOUT_SECONDS:
+        raise ValueError(
+            f"timeout_seconds must be less than or equal to {REQUIREMENT_MAX_TIMEOUT_SECONDS}"
+        )
+    if max_retries < 0:
+        raise ValueError("max_retries must be non-negative")
+    if max_retries > REQUIREMENT_MAX_RETRIES:
+        raise ValueError(f"max_retries must be less than or equal to {REQUIREMENT_MAX_RETRIES}")
+    if max_output_tokens <= 0:
+        raise ValueError("max_output_tokens must be positive")
+    if max_output_tokens > REQUIREMENT_MAX_OUTPUT_TOKENS:
+        raise ValueError(
+            "max_output_tokens must be less than or equal to "
+            f"{REQUIREMENT_MAX_OUTPUT_TOKENS}"
+        )
+
+
+def _table_reference_from_parsed_table(
+    *,
+    document_id: str,
+    table: ParsedTable,
+) -> TableReference:
+    return TableReference(
+        document_id=document_id,
+        page_number=table.page_number,
+        block_id=table.table_id,
+        quote="\n".join(" | ".join(row) for row in table.rows),
+    )

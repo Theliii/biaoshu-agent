@@ -3,12 +3,16 @@ from __future__ import annotations
 import json
 import sqlite3
 import zlib
+from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
+from typing import TypedDict
 from xml.sax.saxutils import escape
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 
+from agents import TableReference
 from api import DocumentApi
 from application import (
     DataRetention,
@@ -122,6 +126,72 @@ class RecordingHybridRetrievalService:
     ) -> RetrievalResult:
         self.requests.append((query, execution_context))
         return self.result
+
+
+class RequirementExtractionRequest(TypedDict):
+    project_id: str
+    document_id: str
+    execution_context: ExecutionContext
+    source_blocks: tuple[ParsedDocumentBlock, ...]
+    model_name: str
+    prompt_version: str
+    section_ids: tuple[str, ...] | None
+    source_table_references: tuple[TableReference, ...]
+    idempotency_key: str | None
+    timeout_seconds: float
+    max_retries: int
+    max_output_tokens: int
+
+
+class RecordingRequirementService:
+    def __init__(self) -> None:
+        self.requests: list[RequirementExtractionRequest] = []
+
+    def extract_requirements(
+        self,
+        *,
+        project_id: str,
+        document_id: str,
+        execution_context: ExecutionContext,
+        source_blocks: Sequence[ParsedDocumentBlock],
+        model_name: str,
+        prompt_version: str,
+        section_ids: Sequence[str] | None = None,
+        source_table_references: Sequence[TableReference] | None = None,
+        idempotency_key: str | None = None,
+        timeout_seconds: float = 30.0,
+        max_retries: int = 2,
+        max_output_tokens: int = 4096,
+    ) -> dict[str, object]:
+        request: RequirementExtractionRequest = {
+            "project_id": project_id,
+            "document_id": document_id,
+            "execution_context": execution_context,
+            "source_blocks": tuple(source_blocks),
+            "model_name": model_name,
+            "prompt_version": prompt_version,
+            "section_ids": tuple(section_ids) if section_ids is not None else None,
+            "source_table_references": tuple(source_table_references or ()),
+            "idempotency_key": idempotency_key,
+            "timeout_seconds": timeout_seconds,
+            "max_retries": max_retries,
+            "max_output_tokens": max_output_tokens,
+        }
+        self.requests.append(request)
+        return {
+            "requirements": [],
+            "validation_issues": [],
+            "status": "completed",
+            "error_code": None,
+            "run_metadata": {
+                "model_name": model_name,
+                "prompt_version": prompt_version,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "latency_ms": 0,
+            },
+        }
 
 
 def _simple_pdf(text: str) -> bytes:
@@ -245,6 +315,120 @@ def test_parseable_pdf_upload_task_parse_query_and_delete(tmp_path: Path) -> Non
         )
         == []
     )
+
+
+def test_extract_requirements_uses_parsed_document_blocks_and_tables(tmp_path: Path) -> None:
+    api = _api(tmp_path, LocalDocumentParserProvider())
+    requirement_service = RecordingRequirementService()
+    api = DocumentApi(service=api.service, requirement_service=requirement_service)
+    context = _context()
+
+    document = api.upload_document(
+        project_id="project-public",
+        filename="synthetic.docx",
+        mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        content=_simple_docx(
+            "Synthetic tender requirement clause",
+            [["Item", "Score"], ["Security", "5"]],
+        ),
+        idempotency_key="upload-requirement",
+        execution_context=context,
+    )
+    task = api.create_parse_task(
+        project_id="project-public",
+        document_id=document.document_id,
+        idempotency_key="parse-requirement",
+        execution_context=context,
+    )
+    api.run_parse_task(
+        project_id="project-public",
+        task_id=task.task_id,
+        execution_context=context,
+    )
+
+    delta = api.extract_requirements(
+        project_id="project-public",
+        document_id=document.document_id,
+        execution_context=context,
+        model_name="model-a",
+        prompt_version="v1",
+    )
+
+    assert delta["status"] == "completed"
+    assert requirement_service.requests[0]["project_id"] == "project-public"
+    assert requirement_service.requests[0]["document_id"] == document.document_id
+    assert len(requirement_service.requests[0]["source_blocks"]) == 2
+    assert (
+        requirement_service.requests[0]["source_blocks"][0].text
+        == "Synthetic tender requirement clause"
+    )
+    assert requirement_service.requests[0]["source_blocks"][1].block_type == "table"
+    assert len(requirement_service.requests[0]["source_table_references"]) == 1
+    assert (
+        requirement_service.requests[0]["source_table_references"][0].document_id
+        == document.document_id
+    )
+    assert requirement_service.requests[0]["source_table_references"][0].page_number == 1
+    assert requirement_service.requests[0]["source_table_references"][0].block_id == "p1-t1"
+    assert (
+        requirement_service.requests[0]["source_table_references"][0].quote
+        == "Item | Score\nSecurity | 5"
+    )
+    assert requirement_service.requests[0]["section_ids"] is None
+
+
+def test_extract_requirements_rejects_project_context_mismatch(tmp_path: Path) -> None:
+    api = _api(tmp_path, LocalDocumentParserProvider())
+    context = _context()
+    mismatched_context = replace(context, project_id="project-other")
+
+    with pytest.raises(ValueError, match="execution_context.project_id must match project_id"):
+        api.extract_requirements(
+            project_id="project-public",
+            document_id="document-001",
+            execution_context=mismatched_context,
+            model_name="model-a",
+            prompt_version="v1",
+        )
+
+
+class RequirementExecutionKwargs(TypedDict, total=False):
+    timeout_seconds: float
+    max_retries: int
+    max_output_tokens: int
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_message"),
+    [
+        ({"timeout_seconds": 0}, "timeout_seconds must be positive"),
+        ({"timeout_seconds": 61}, "timeout_seconds must be less than or equal to 60.0"),
+        ({"max_retries": -1}, "max_retries must be non-negative"),
+        ({"max_retries": 4}, "max_retries must be less than or equal to 3"),
+        ({"max_output_tokens": 0}, "max_output_tokens must be positive"),
+        (
+            {"max_output_tokens": 4097},
+            "max_output_tokens must be less than or equal to 4096",
+        ),
+    ],
+)
+def test_extract_requirements_validates_execution_parameters(
+    tmp_path: Path,
+    kwargs: RequirementExecutionKwargs,
+    expected_message: str,
+) -> None:
+    api = _api(tmp_path, LocalDocumentParserProvider())
+    context = _context()
+
+    with pytest.raises(ValueError, match=expected_message):
+        api.extract_requirements(
+            project_id="project-public",
+            document_id="document-001",
+            execution_context=context,
+            model_name="model-a",
+            prompt_version="v1",
+            **kwargs,
+        )
 
 
 def test_parseable_docx_extracts_text_and_structured_table(tmp_path: Path) -> None:
@@ -647,5 +831,5 @@ def test_database_migration_creates_structured_tables(tmp_path: Path) -> None:
                 "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
             )
         }
-    assert version == 1
+    assert version == 2
     assert {"documents", "parse_tasks", "document_blocks", "document_tables"}.issubset(table_names)

@@ -18,6 +18,8 @@ from domain.document import (
     ParseErrorType,
     ParseTaskRecord,
     ParseTaskStatus,
+    RequirementRunRecord,
+    RequirementRunStatus,
 )
 
 from .migrations import migrate_database
@@ -163,6 +165,188 @@ class DocumentRepository:
         if row is None:
             raise RuntimeError("parse task insert did not produce a readable row")
         return _task_from_row(row)
+
+    def get_requirement_run(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+    ) -> RequirementRunRecord | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM requirement_runs
+                WHERE project_id = ? AND operation_name = ? AND idempotency_key = ?
+                """,
+                (project_id, operation_name, idempotency_key),
+            ).fetchone()
+        return _requirement_run_from_row(row) if row is not None else None
+
+    def insert_requirement_run_if_absent(
+        self,
+        record: RequirementRunRecord,
+    ) -> RequirementRunRecord:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO requirement_runs(
+                    run_id,
+                    document_id,
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    status,
+                    result_json,
+                    error_code,
+                    error_message
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.run_id,
+                    record.document_id,
+                    record.project_id,
+                    record.operation_name,
+                    record.idempotency_key,
+                    record.request_fingerprint,
+                    record.status.value,
+                    _json_payload(record.result_json),
+                    record.error_code,
+                    record.error_message,
+                ),
+            )
+            row = connection.execute(
+                """
+                SELECT * FROM requirement_runs
+                WHERE project_id = ? AND operation_name = ? AND idempotency_key = ?
+                """,
+                (record.project_id, record.operation_name, record.idempotency_key),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("requirement run insert did not produce a readable row")
+        return _requirement_run_from_row(row)
+
+    def claim_requirement_run(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+    ) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE requirement_runs
+                SET status = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND request_fingerprint = ?
+                  AND status = ?
+                """,
+                (
+                    RequirementRunStatus.RUNNING.value,
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    RequirementRunStatus.PENDING.value,
+                ),
+            )
+        return cursor.rowcount > 0
+
+    def mark_requirement_run_completed(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+        result_json: dict[str, object],
+    ) -> RequirementRunRecord:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE requirement_runs
+                SET status = ?,
+                    result_json = ?,
+                    error_code = NULL,
+                    error_message = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND request_fingerprint = ?
+                """,
+                (
+                    RequirementRunStatus.COMPLETED.value,
+                    _json_payload(result_json),
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                ),
+            )
+            row = connection.execute(
+                """
+                SELECT * FROM requirement_runs
+                WHERE project_id = ? AND operation_name = ? AND idempotency_key = ?
+                """,
+                (project_id, operation_name, idempotency_key),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("requirement run not found after completion")
+        return _requirement_run_from_row(row)
+
+    def mark_requirement_run_failed(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+        error_code: str,
+        error_message: str,
+        result_json: dict[str, object] | None = None,
+    ) -> RequirementRunRecord:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE requirement_runs
+                SET status = ?,
+                    result_json = ?,
+                    error_code = ?,
+                    error_message = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND request_fingerprint = ?
+                """,
+                (
+                    RequirementRunStatus.FAILED.value,
+                    _json_payload(result_json),
+                    error_code,
+                    error_message,
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                ),
+            )
+            row = connection.execute(
+                """
+                SELECT * FROM requirement_runs
+                WHERE project_id = ? AND operation_name = ? AND idempotency_key = ?
+                """,
+                (project_id, operation_name, idempotency_key),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("requirement run not found after failure")
+        return _requirement_run_from_row(row)
 
     def get_parse_task(self, *, project_id: str, task_id: str) -> ParseTaskRecord | None:
         with self._connect() as connection:
@@ -435,6 +619,7 @@ class DocumentRepository:
             connection.execute("DELETE FROM document_tables WHERE document_id = ?", (document_id,))
             connection.execute("DELETE FROM document_blocks WHERE document_id = ?", (document_id,))
             connection.execute("DELETE FROM parse_tasks WHERE document_id = ?", (document_id,))
+            connection.execute("DELETE FROM requirement_runs WHERE document_id = ?", (document_id,))
             connection.execute(
                 """
                 UPDATE documents
@@ -486,6 +671,22 @@ def _task_from_row(row: sqlite3.Row) -> ParseTaskRecord:
     )
 
 
+def _requirement_run_from_row(row: sqlite3.Row) -> RequirementRunRecord:
+    result_json_raw = row["result_json"]
+    return RequirementRunRecord(
+        run_id=row["run_id"],
+        project_id=row["project_id"],
+        document_id=row["document_id"],
+        operation_name=row["operation_name"],
+        idempotency_key=row["idempotency_key"],
+        request_fingerprint=row["request_fingerprint"],
+        status=RequirementRunStatus(row["status"]),
+        result_json=json.loads(result_json_raw) if result_json_raw is not None else None,
+        error_code=row["error_code"],
+        error_message=row["error_message"],
+    )
+
+
 def _block_from_row(row: sqlite3.Row) -> ParsedDocumentBlock:
     metadata: dict[str, Any] = json.loads(row["metadata_json"])
     return ParsedDocumentBlock(
@@ -516,6 +717,12 @@ def _model_json(value: BoundingBox | None) -> str | None:
     if value is None:
         return None
     return value.model_dump_json()
+
+
+def _json_payload(value: dict[str, object] | None) -> str | None:
+    if value is None:
+        return None
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
 def _bounding_box_from_json(value: str | None) -> BoundingBox | None:

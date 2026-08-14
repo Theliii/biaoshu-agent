@@ -29,6 +29,13 @@ class ParseTaskStatus(StrEnum):
     FAILED = "failed"
 
 
+class RequirementRunStatus(StrEnum):
+    PENDING = "pending"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
 class ParseErrorType(StrEnum):
     VALIDATION_ERROR = "VALIDATION_ERROR"
     UNSUPPORTED_FILE_TYPE = "UNSUPPORTED_FILE_TYPE"
@@ -148,6 +155,35 @@ class ParseTaskRecord(BaseModel):
     retryable: bool = False
     parser_name: str | None = None
     parser_version: str | None = None
+
+
+class RequirementRunRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    project_id: str
+    document_id: str
+    operation_name: str
+    idempotency_key: str
+    request_fingerprint: str
+    status: RequirementRunStatus
+    result_json: dict[str, object] | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+
+    @field_validator(
+        "run_id",
+        "project_id",
+        "document_id",
+        "operation_name",
+        "idempotency_key",
+        "request_fingerprint",
+    )
+    @classmethod
+    def _non_empty(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be empty")
+        return value.strip()
 
 
 class DocumentUploadInput(BaseModel):

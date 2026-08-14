@@ -15,6 +15,8 @@ from .document import (
     ParseErrorType,
     ParseTaskRecord,
     ParseTaskStatus,
+    RequirementRunRecord,
+    RequirementRunStatus,
 )
 from .policy_engine import PolicyDecision, PolicyEngine, PolicyError, PolicyViolationError
 from .retrieval import (
@@ -53,6 +55,8 @@ __all__ = [
     "ParsedDocumentBlock",
     "ParsedTable",
     "ParsedTableCell",
+    "RequirementRunRecord",
+    "RequirementRunStatus",
     "PolicyAction",
     "PolicyAuditMetadata",
     "PolicyDecision",

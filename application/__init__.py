@@ -1,6 +1,7 @@
 """Application-level services."""
 
 from .document_service import DocumentParsingService, DocumentServiceConfig, DocumentServiceError
+from .requirement_service import RequirementExtractionService
 from .retrieval_service import (
     DocumentRetrievalService,
     HybridFailurePolicy,
@@ -35,6 +36,7 @@ __all__ = [
     "DocumentRetrievalService",
     "DocumentServiceConfig",
     "DocumentServiceError",
+    "RequirementExtractionService",
     "HybridFailurePolicy",
     "HybridRetrievalConfig",
     "HybridRetrievalService",
