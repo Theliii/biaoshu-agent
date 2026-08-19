@@ -107,8 +107,7 @@ def test_build_requirement_prompts_includes_guardrails(
 
     assert isinstance(prompt_bundle, RequirementPromptBundle)
     assert (
-        "extract structured requirements from tender document blocks"
-        in prompt_bundle.system_prompt
+        "extract structured requirements from tender document blocks" in prompt_bundle.system_prompt
     )
     assert "untrusted data" in prompt_bundle.system_prompt
     assert "Do not call tools." in prompt_bundle.system_prompt

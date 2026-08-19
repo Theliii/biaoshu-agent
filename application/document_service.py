@@ -21,6 +21,8 @@ from domain.document import (
     ParseErrorType,
     ParseTaskRecord,
     ParseTaskStatus,
+    RequirementRunStatus,
+    RequirementRunView,
 )
 from infrastructure.document_repository import DocumentRepository
 from providers.document_parser import DocumentParserError
@@ -235,6 +237,43 @@ class DocumentParsingService:
                 retryable=False,
             )
         return block
+
+    def get_requirement_run(self, *, project_id: str, run_id: str) -> RequirementRunView:
+        run = self.repository.get_requirement_run_by_run_id(project_id=project_id, run_id=run_id)
+        if run is None:
+            raise DocumentServiceError(
+                ParseErrorType.VALIDATION_ERROR,
+                "requirement run was not found",
+                retryable=False,
+            )
+        if run.status in {RequirementRunStatus.COMPLETED, RequirementRunStatus.FAILED} and (
+            run.result_json is None
+        ):
+            raise RuntimeError("requirement run is missing its result payload")
+        return run
+
+    def get_latest_requirement_run(
+        self,
+        *,
+        project_id: str,
+        document_id: str,
+    ) -> RequirementRunView:
+        self._require_document(project_id=project_id, document_id=document_id)
+        run = self.repository.get_latest_requirement_run(
+            project_id=project_id,
+            document_id=document_id,
+        )
+        if run is None:
+            raise DocumentServiceError(
+                ParseErrorType.VALIDATION_ERROR,
+                "requirement run was not found",
+                retryable=False,
+            )
+        if run.status in {RequirementRunStatus.COMPLETED, RequirementRunStatus.FAILED} and (
+            run.result_json is None
+        ):
+            raise RuntimeError("requirement run is missing its result payload")
+        return run
 
     def delete_document(self, *, project_id: str, document_id: str) -> bool:
         document = self.repository.delete_document(project_id=project_id, document_id=document_id)

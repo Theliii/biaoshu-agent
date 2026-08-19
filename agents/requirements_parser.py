@@ -223,8 +223,7 @@ def _build_source_index(
     table_references: tuple[TableReference, ...],
 ) -> dict[tuple[str, int, str], str]:
     source_index = {
-        (block.document_id, block.page_number, block.block_id): block.text
-        for block in blocks
+        (block.document_id, block.page_number, block.block_id): block.text for block in blocks
     }
     source_index.update(
         {

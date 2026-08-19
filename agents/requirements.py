@@ -179,8 +179,7 @@ class RequirementAgentInput(BaseModel):
             raise ValueError("max_output_tokens must be positive")
         if value > REQUIREMENT_MAX_OUTPUT_TOKENS:
             raise ValueError(
-                "max_output_tokens must be less than or equal to "
-                f"{REQUIREMENT_MAX_OUTPUT_TOKENS}"
+                f"max_output_tokens must be less than or equal to {REQUIREMENT_MAX_OUTPUT_TOKENS}"
             )
         return value
 

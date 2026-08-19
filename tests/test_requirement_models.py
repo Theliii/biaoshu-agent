@@ -267,10 +267,7 @@ def test_requirement_agent_result_and_validation_issue_are_serializable(
     )
 
     assert issue.model_dump(mode="json")["source_ref"]["page_number"] == 1
-    assert (
-        result.model_dump(mode="json")["requirements"][0]["requirement_type"]
-        == "service"
-    )
+    assert result.model_dump(mode="json")["requirements"][0]["requirement_type"] == "service"
     validation_issues = agent_result.model_dump(mode="json")["validation_issues"]
     assert validation_issues[0]["code"] == "INVALID_SOURCE_REF"
 

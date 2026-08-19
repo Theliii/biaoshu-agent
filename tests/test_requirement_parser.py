@@ -125,8 +125,7 @@ def test_parse_requirement_output_rejects_requirement_id_field(
 
     assert exc_info.value.code is RequirementParseErrorCode.NO_VALID_REQUIREMENTS
     assert (
-        exc_info.value.validation_issues[0].code
-        == RequirementParseErrorCode.INVALID_SCHEMA.value
+        exc_info.value.validation_issues[0].code == RequirementParseErrorCode.INVALID_SCHEMA.value
     )
 
 

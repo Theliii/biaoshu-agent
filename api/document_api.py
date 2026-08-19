@@ -6,6 +6,7 @@ semantics as a test-callable facade. A future web router can delegate to the sam
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
@@ -29,6 +30,9 @@ from domain.document import (
     ParsedDocumentBlock,
     ParsedTable,
     ParseTaskRecord,
+    RequirementRunView,
+    ScoringResultView,
+    ScoringRunView,
 )
 from domain.retrieval import RetrievalQuery, RetrievalResult
 
@@ -52,10 +56,44 @@ class RequirementExtractionServiceLike(Protocol):
     ) -> Mapping[str, object]: ...
 
 
+class ScoringExtractionServiceLike(Protocol):
+    def extract_scoring(
+        self,
+        *,
+        project_id: str,
+        requirement_run_id: str,
+        execution_context: ExecutionContext,
+        model_name: str,
+        prompt_version: str,
+        idempotency_key: str | None = None,
+        timeout_seconds: float = 30.0,
+        max_retries: int = 2,
+    ) -> Mapping[str, object]: ...
+
+    def get_scoring_run(self, *, project_id: str, run_id: str) -> ScoringRunView: ...
+
+    def get_scoring_result(self, *, project_id: str, run_id: str) -> ScoringResultView: ...
+
+    def get_latest_scoring_run_for_requirement(
+        self,
+        *,
+        project_id: str,
+        requirement_run_id: str,
+    ) -> ScoringRunView: ...
+
+    def get_latest_scoring_result_for_requirement(
+        self,
+        *,
+        project_id: str,
+        requirement_run_id: str,
+    ) -> ScoringResultView: ...
+
+
 @dataclass(frozen=True, slots=True)
 class DocumentApi:
     service: DocumentParsingService
     requirement_service: RequirementExtractionServiceLike | None = None
+    scoring_service: ScoringExtractionServiceLike | None = None
     retrieval_service: DocumentRetrievalService | None = None
     vector_retrieval_service: VectorRetrievalService | None = None
     hybrid_retrieval_service: HybridSearchService | None = None
@@ -136,6 +174,22 @@ class DocumentApi:
             block_id=block_id,
         )
 
+    def get_requirement_run(self, *, project_id: str, run_id: str) -> RequirementRunView:
+        """GET /v1/projects/{project_id}/requirement-runs/{run_id}"""
+        return self.service.get_requirement_run(project_id=project_id, run_id=run_id)
+
+    def get_latest_requirement_run(
+        self,
+        *,
+        project_id: str,
+        document_id: str,
+    ) -> RequirementRunView:
+        """GET /v1/projects/{project_id}/documents/{document_id}/requirement-runs/latest"""
+        return self.service.get_latest_requirement_run(
+            project_id=project_id,
+            document_id=document_id,
+        )
+
     def extract_requirements(
         self,
         *,
@@ -181,6 +235,78 @@ class DocumentApi:
             timeout_seconds=timeout_seconds,
             max_retries=max_retries,
             max_output_tokens=max_output_tokens,
+        )
+
+    def extract_scoring(
+        self,
+        *,
+        project_id: str,
+        requirement_run_id: str,
+        execution_context: ExecutionContext,
+        model_name: str,
+        prompt_version: str,
+        idempotency_key: str | None = None,
+        timeout_seconds: float = 30.0,
+        max_retries: int = 2,
+    ) -> Mapping[str, object]:
+        """POST /v1/projects/{project_id}/requirement-runs/{requirement_run_id}/scoring:extract"""
+        if execution_context.project_id != project_id:
+            raise ValueError("execution_context.project_id must match project_id")
+        _validate_scoring_execution_parameters(
+            timeout_seconds=timeout_seconds,
+            max_retries=max_retries,
+        )
+        if self.scoring_service is None:
+            raise RuntimeError("scoring service is not configured")
+        return self.scoring_service.extract_scoring(
+            project_id=project_id,
+            requirement_run_id=requirement_run_id,
+            execution_context=execution_context,
+            model_name=model_name,
+            prompt_version=prompt_version,
+            idempotency_key=idempotency_key,
+            timeout_seconds=timeout_seconds,
+            max_retries=max_retries,
+        )
+
+    def get_scoring_run(self, *, project_id: str, run_id: str) -> ScoringRunView:
+        """GET /v1/projects/{project_id}/scoring-runs/{run_id}"""
+        if self.scoring_service is None:
+            raise RuntimeError("scoring service is not configured")
+        return self.scoring_service.get_scoring_run(project_id=project_id, run_id=run_id)
+
+    def get_scoring_result(self, *, project_id: str, run_id: str) -> ScoringResultView:
+        """GET /v1/projects/{project_id}/scoring-runs/{run_id}/result"""
+        if self.scoring_service is None:
+            raise RuntimeError("scoring service is not configured")
+        return self.scoring_service.get_scoring_result(project_id=project_id, run_id=run_id)
+
+    def get_latest_scoring_run_for_requirement(
+        self,
+        *,
+        project_id: str,
+        requirement_run_id: str,
+    ) -> ScoringRunView:
+        """GET the latest scoring run for a requirement run."""
+        if self.scoring_service is None:
+            raise RuntimeError("scoring service is not configured")
+        return self.scoring_service.get_latest_scoring_run_for_requirement(
+            project_id=project_id,
+            requirement_run_id=requirement_run_id,
+        )
+
+    def get_latest_scoring_result_for_requirement(
+        self,
+        *,
+        project_id: str,
+        requirement_run_id: str,
+    ) -> ScoringResultView:
+        """GET the latest scoring result for a requirement run."""
+        if self.scoring_service is None:
+            raise RuntimeError("scoring service is not configured")
+        return self.scoring_service.get_latest_scoring_result_for_requirement(
+            project_id=project_id,
+            requirement_run_id=requirement_run_id,
         )
 
     def search_blocks(self, *, query: RetrievalQuery) -> RetrievalResult:
@@ -242,9 +368,27 @@ def _validate_requirement_execution_parameters(
         raise ValueError("max_output_tokens must be positive")
     if max_output_tokens > REQUIREMENT_MAX_OUTPUT_TOKENS:
         raise ValueError(
-            "max_output_tokens must be less than or equal to "
-            f"{REQUIREMENT_MAX_OUTPUT_TOKENS}"
+            f"max_output_tokens must be less than or equal to {REQUIREMENT_MAX_OUTPUT_TOKENS}"
         )
+
+
+def _validate_scoring_execution_parameters(
+    *,
+    timeout_seconds: float,
+    max_retries: int,
+) -> None:
+    if not math.isfinite(timeout_seconds):
+        raise ValueError("timeout_seconds must be finite")
+    if timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be positive")
+    if timeout_seconds > REQUIREMENT_MAX_TIMEOUT_SECONDS:
+        raise ValueError(
+            f"timeout_seconds must be less than or equal to {REQUIREMENT_MAX_TIMEOUT_SECONDS}"
+        )
+    if max_retries < 0:
+        raise ValueError("max_retries must be non-negative")
+    if max_retries > REQUIREMENT_MAX_RETRIES:
+        raise ValueError(f"max_retries must be less than or equal to {REQUIREMENT_MAX_RETRIES}")
 
 
 def _table_reference_from_parsed_table(

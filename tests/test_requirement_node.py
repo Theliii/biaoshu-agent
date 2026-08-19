@@ -258,9 +258,7 @@ def test_requirement_node_returns_error_delta_for_security_denial(
     assert delta["status"] == "policy_denied"
     assert delta["error_code"] == "POLICY_DENIED"
     assert delta["requirements"] == []
-    assert any(
-        issue["code"] == "RUNTIME_MODE_MISMATCH" for issue in delta["validation_issues"]
-    )
+    assert any(issue["code"] == "RUNTIME_MODE_MISMATCH" for issue in delta["validation_issues"])
 
 
 def test_requirement_node_maps_agent_parse_failure_to_error_delta(

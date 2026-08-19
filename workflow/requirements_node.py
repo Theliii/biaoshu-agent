@@ -264,9 +264,7 @@ def _error_delta(
         validation_issues=[_validation_issue_payload(issue) for issue in validation_issues],
         status=status.value,
         error_code=(
-            error_code.value
-            if isinstance(error_code, RequirementNodeErrorCode)
-            else error_code
+            error_code.value if isinstance(error_code, RequirementNodeErrorCode) else error_code
         ),
         run_metadata=_run_metadata(
             model_name=model_name,

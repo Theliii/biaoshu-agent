@@ -6,7 +6,7 @@ import zlib
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict, cast
 from xml.sax.saxutils import escape
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -42,6 +42,8 @@ from domain import (
 )
 from domain.document import (
     DocumentFileType,
+    DocumentRecord,
+    DocumentStatus,
     ParsedDocumentBlock,
     ParseDocumentRequest,
     ParseDocumentResult,
@@ -49,6 +51,8 @@ from domain.document import (
     ParsedTableCell,
     ParseErrorType,
     ParseTaskStatus,
+    RequirementRunRecord,
+    RequirementRunStatus,
 )
 from infrastructure import DocumentRepository, migrate_database
 from providers.document_parser import DocumentParserError, LocalDocumentParserProvider
@@ -192,6 +196,52 @@ class RecordingRequirementService:
                 "latency_ms": 0,
             },
         }
+
+
+def _seed_requirement_run(
+    repository: DocumentRepository,
+    *,
+    project_id: str,
+    document_id: str,
+    run_id: str,
+    idempotency_key: str,
+    status: RequirementRunStatus,
+    result_json: dict[str, object] | None = None,
+    error_code: str | None = None,
+    error_message: str | None = None,
+) -> RequirementRunRecord:
+    return repository.insert_requirement_run_if_absent(
+        RequirementRunRecord(
+            run_id=run_id,
+            project_id=project_id,
+            document_id=document_id,
+            operation_name="extract_requirements",
+            idempotency_key=idempotency_key,
+            request_fingerprint=f"fingerprint-{run_id}",
+            status=status,
+            result_json=result_json,
+            error_code=error_code,
+            error_message=error_message,
+        )
+    )
+
+
+def _set_requirement_run_timestamps(
+    repository: DocumentRepository,
+    *,
+    run_id: str,
+    created_at: str,
+    updated_at: str,
+) -> None:
+    with sqlite3.connect(repository.db_path) as connection:
+        connection.execute(
+            """
+            UPDATE requirement_runs
+            SET created_at = ?, updated_at = ?
+            WHERE run_id = ?
+            """,
+            (created_at, updated_at, run_id),
+        )
 
 
 def _simple_pdf(text: str) -> bytes:
@@ -390,6 +440,465 @@ def test_extract_requirements_rejects_project_context_mismatch(tmp_path: Path) -
             model_name="model-a",
             prompt_version="v1",
         )
+
+
+def test_get_requirement_run_returns_success_payload(tmp_path: Path) -> None:
+    api = _api(tmp_path, LocalDocumentParserProvider())
+    repository = api.service.repository
+    document = DocumentRecord(
+        document_id="doc-001",
+        project_id="project-public",
+        filename="synthetic.pdf",
+        mime_type="application/pdf",
+        file_type=DocumentFileType.PDF,
+        storage_path=str(tmp_path / "synthetic.pdf"),
+        checksum="checksum-doc-001",
+        size_bytes=1,
+        status=DocumentStatus.UPLOADED,
+    )
+    repository.insert_document_if_absent(document)
+    result_json: dict[str, object] = {
+        "requirements": [],
+        "validation_issues": [],
+        "status": RequirementRunStatus.COMPLETED.value,
+        "error_code": None,
+        "error_message": None,
+        "run_metadata": {"model_name": "model-a", "prompt_version": "v1"},
+    }
+    _seed_requirement_run(
+        repository,
+        project_id="project-public",
+        document_id=document.document_id,
+        run_id="reqrun-a",
+        idempotency_key="req-a",
+        status=RequirementRunStatus.COMPLETED,
+        result_json=result_json,
+    )
+
+    view = api.get_requirement_run(project_id="project-public", run_id="reqrun-a")
+
+    assert view.run_id == "reqrun-a"
+    assert view.document_id == document.document_id
+    assert view.status is RequirementRunStatus.COMPLETED
+    assert view.error_code is None
+    assert view.error_message is None
+    assert view.result_json == result_json
+    assert set(view.model_dump(mode="json")) == {
+        "run_id",
+        "project_id",
+        "document_id",
+        "status",
+        "error_code",
+        "error_message",
+        "created_at",
+        "updated_at",
+        "result_json",
+    }
+
+
+def test_get_requirement_run_returns_failed_payload(tmp_path: Path) -> None:
+    api = _api(tmp_path, LocalDocumentParserProvider())
+    repository = api.service.repository
+    document = DocumentRecord(
+        document_id="doc-001",
+        project_id="project-public",
+        filename="synthetic.pdf",
+        mime_type="application/pdf",
+        file_type=DocumentFileType.PDF,
+        storage_path=str(tmp_path / "synthetic.pdf"),
+        checksum="checksum-doc-001",
+        size_bytes=1,
+        status=DocumentStatus.UPLOADED,
+    )
+    repository.insert_document_if_absent(document)
+    failed_payload: dict[str, object] = {
+        "requirements": [],
+        "validation_issues": [],
+        "status": RequirementRunStatus.FAILED.value,
+        "error_code": "provider_timeout",
+        "error_message": "Requirement extraction timed out.",
+        "run_metadata": {"model_name": "model-a", "prompt_version": "v1"},
+    }
+    _seed_requirement_run(
+        repository,
+        project_id="project-public",
+        document_id=document.document_id,
+        run_id="reqrun-failed",
+        idempotency_key="req-failed",
+        status=RequirementRunStatus.FAILED,
+        result_json=failed_payload,
+        error_code="provider_timeout",
+        error_message="Requirement extraction timed out.",
+    )
+
+    view = api.get_requirement_run(project_id="project-public", run_id="reqrun-failed")
+    dumped = view.model_dump(mode="json")
+
+    assert view.status is RequirementRunStatus.FAILED
+    assert view.error_code == "provider_timeout"
+    assert view.error_message == "Requirement extraction timed out."
+    assert view.result_json == failed_payload
+    assert dumped["result_json"] == failed_payload
+    forbidden_fields = {"prompt", "raw_response", "traceback", "runtime"}
+    assert forbidden_fields.isdisjoint(dumped)
+    assert forbidden_fields.isdisjoint(cast(dict[str, object], dumped["result_json"]))
+
+
+@pytest.mark.parametrize("status", [RequirementRunStatus.PENDING, RequirementRunStatus.RUNNING])
+def test_get_requirement_run_returns_in_progress_state(
+    tmp_path: Path,
+    status: RequirementRunStatus,
+) -> None:
+    api = _api(tmp_path, LocalDocumentParserProvider())
+    repository = api.service.repository
+    document = DocumentRecord(
+        document_id="doc-001",
+        project_id="project-public",
+        filename="synthetic.pdf",
+        mime_type="application/pdf",
+        file_type=DocumentFileType.PDF,
+        storage_path=str(tmp_path / "synthetic.pdf"),
+        checksum="checksum-doc-001",
+        size_bytes=1,
+        status=DocumentStatus.UPLOADED,
+    )
+    repository.insert_document_if_absent(document)
+    _seed_requirement_run(
+        repository,
+        project_id="project-public",
+        document_id=document.document_id,
+        run_id=f"reqrun-{status.value}",
+        idempotency_key=f"req-{status.value}",
+        status=status,
+        result_json=None,
+    )
+
+    view = api.get_requirement_run(
+        project_id="project-public",
+        run_id=f"reqrun-{status.value}",
+    )
+
+    assert view.status is status
+    assert view.result_json is None
+    assert view.error_code is None
+    assert view.error_message is None
+
+
+def test_get_requirement_run_rejects_missing_run_id(tmp_path: Path) -> None:
+    api = _api(tmp_path, LocalDocumentParserProvider())
+    repository = api.service.repository
+    repository.insert_document_if_absent(
+        DocumentRecord(
+            document_id="doc-001",
+            project_id="project-public",
+            filename="synthetic.pdf",
+            mime_type="application/pdf",
+            file_type=DocumentFileType.PDF,
+            storage_path=str(tmp_path / "synthetic.pdf"),
+            checksum="checksum-doc-001",
+            size_bytes=1,
+            status=DocumentStatus.UPLOADED,
+        )
+    )
+
+    with pytest.raises(DocumentServiceError, match="requirement run was not found"):
+        api.get_requirement_run(project_id="project-public", run_id="missing-run")
+
+
+def test_get_latest_requirement_run_returns_latest_record(tmp_path: Path) -> None:
+    api = _api(tmp_path, LocalDocumentParserProvider())
+    repository = api.service.repository
+    document = DocumentRecord(
+        document_id="doc-001",
+        project_id="project-public",
+        filename="synthetic.pdf",
+        mime_type="application/pdf",
+        file_type=DocumentFileType.PDF,
+        storage_path=str(tmp_path / "synthetic.pdf"),
+        checksum="checksum-doc-001",
+        size_bytes=1,
+        status=DocumentStatus.UPLOADED,
+    )
+    repository.insert_document_if_absent(document)
+    older_result_json: dict[str, object] = {
+        "requirements": [],
+        "validation_issues": [],
+        "status": RequirementRunStatus.COMPLETED.value,
+        "error_code": None,
+        "error_message": None,
+        "run_metadata": {"model_name": "older", "prompt_version": "v1"},
+    }
+    newer_result_json: dict[str, object] = {
+        "requirements": [],
+        "validation_issues": [],
+        "status": RequirementRunStatus.COMPLETED.value,
+        "error_code": None,
+        "error_message": None,
+        "run_metadata": {"model_name": "newer", "prompt_version": "v1"},
+    }
+    _seed_requirement_run(
+        repository,
+        project_id="project-public",
+        document_id=document.document_id,
+        run_id="reqrun-z",
+        idempotency_key="req-a",
+        status=RequirementRunStatus.COMPLETED,
+        result_json=older_result_json,
+    )
+    _seed_requirement_run(
+        repository,
+        project_id="project-public",
+        document_id=document.document_id,
+        run_id="reqrun-a",
+        idempotency_key="req-b",
+        status=RequirementRunStatus.COMPLETED,
+        result_json=newer_result_json,
+    )
+    _set_requirement_run_timestamps(
+        repository,
+        run_id="reqrun-z",
+        created_at="2026-01-01 00:00:00",
+        updated_at="2026-01-01 00:00:00",
+    )
+    _set_requirement_run_timestamps(
+        repository,
+        run_id="reqrun-a",
+        created_at="2026-01-01 00:00:00",
+        updated_at="2026-01-01 00:00:00",
+    )
+
+    view = api.get_latest_requirement_run(
+        project_id="project-public",
+        document_id=document.document_id,
+    )
+
+    assert view.run_id == "reqrun-a"
+    assert view.result_json is not None
+    assert cast(dict[str, Any], view.result_json)["run_metadata"]["model_name"] == "newer"
+
+
+def test_requirement_run_migration_backfills_created_sequence(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(db_path) as connection:
+        connection.executescript(
+            """
+            CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE documents (
+                document_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                file_type TEXT NOT NULL,
+                storage_path TEXT NOT NULL,
+                checksum TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                page_count INTEGER NOT NULL DEFAULT 0,
+                parser_name TEXT,
+                parser_version TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE requirement_runs (
+                run_id TEXT PRIMARY KEY,
+                document_id TEXT NOT NULL REFERENCES documents(document_id) ON DELETE CASCADE,
+                project_id TEXT NOT NULL,
+                operation_name TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                request_fingerprint TEXT NOT NULL,
+                status TEXT NOT NULL,
+                result_json TEXT,
+                error_code TEXT,
+                error_message TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(project_id, operation_name, idempotency_key)
+            );
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO documents(
+                document_id,
+                project_id,
+                filename,
+                mime_type,
+                file_type,
+                storage_path,
+                checksum,
+                size_bytes,
+                status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "doc-001",
+                "project-public",
+                "synthetic.pdf",
+                "application/pdf",
+                DocumentFileType.PDF.value,
+                str(tmp_path / "synthetic.pdf"),
+                "checksum-doc-001",
+                1,
+                DocumentStatus.UPLOADED.value,
+            ),
+        )
+        connection.execute(
+            """
+            INSERT INTO requirement_runs(
+                run_id,
+                document_id,
+                project_id,
+                operation_name,
+                idempotency_key,
+                request_fingerprint,
+                status,
+                created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "reqrun-z",
+                "doc-001",
+                "project-public",
+                "extract_requirements",
+                "req-a",
+                "fingerprint-a",
+                RequirementRunStatus.COMPLETED.value,
+                "2026-01-01 00:00:00",
+            ),
+        )
+        connection.execute(
+            """
+            INSERT INTO requirement_runs(
+                run_id,
+                document_id,
+                project_id,
+                operation_name,
+                idempotency_key,
+                request_fingerprint,
+                status,
+                created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "reqrun-a",
+                "doc-001",
+                "project-public",
+                "extract_requirements",
+                "req-b",
+                "fingerprint-b",
+                RequirementRunStatus.COMPLETED.value,
+                "2026-01-01 00:00:00",
+            ),
+        )
+
+    repository = DocumentRepository(db_path)
+
+    with sqlite3.connect(db_path) as connection:
+        columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(requirement_runs)").fetchall()
+        }
+        sequences = connection.execute(
+            """
+            SELECT run_id, created_sequence
+            FROM requirement_runs
+            ORDER BY created_sequence
+            """
+        ).fetchall()
+    latest = repository.get_latest_requirement_run(
+        project_id="project-public",
+        document_id="doc-001",
+    )
+
+    assert "created_sequence" in columns
+    assert sequences == [("reqrun-z", 1), ("reqrun-a", 2)]
+    assert latest is not None
+    assert latest.run_id == "reqrun-a"
+
+
+def test_get_latest_requirement_run_rejects_missing_or_deleted_document(tmp_path: Path) -> None:
+    api = _api(tmp_path, LocalDocumentParserProvider())
+    repository = api.service.repository
+    document = DocumentRecord(
+        document_id="doc-001",
+        project_id="project-public",
+        filename="synthetic.pdf",
+        mime_type="application/pdf",
+        file_type=DocumentFileType.PDF,
+        storage_path=str(tmp_path / "synthetic.pdf"),
+        checksum="checksum-doc-001",
+        size_bytes=1,
+        status=DocumentStatus.UPLOADED,
+    )
+    repository.insert_document_if_absent(document)
+    api.delete_document(project_id="project-public", document_id=document.document_id)
+
+    with pytest.raises(DocumentServiceError, match="document was not found"):
+        api.get_latest_requirement_run(
+            project_id="project-public",
+            document_id=document.document_id,
+        )
+
+
+def test_requirement_run_queries_do_not_call_provider(tmp_path: Path) -> None:
+    class RecordingParserProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def parse(self, *args: object, **kwargs: object) -> object:
+            self.calls += 1
+            raise AssertionError("parse should not be called")
+
+    parser_provider = RecordingParserProvider()
+    repository = DocumentRepository(tmp_path / "db.sqlite3")
+    service = DocumentParsingService(
+        repository=repository,
+        parser_provider=parser_provider,  # type: ignore[arg-type]
+        runtime_security_config=_runtime_config(),
+        config=DocumentServiceConfig(
+            storage_root=tmp_path / "storage",
+            temp_root=tmp_path / "tmp",
+            max_file_size_bytes=1024 * 1024,
+        ),
+    )
+    api = DocumentApi(service=service)
+    repository.insert_document_if_absent(
+        DocumentRecord(
+            document_id="doc-001",
+            project_id="project-public",
+            filename="synthetic.pdf",
+            mime_type="application/pdf",
+            file_type=DocumentFileType.PDF,
+            storage_path=str(tmp_path / "synthetic.pdf"),
+            checksum="checksum-doc-001",
+            size_bytes=1,
+            status=DocumentStatus.UPLOADED,
+        )
+    )
+    provider_result_json: dict[str, object] = {
+        "requirements": [],
+        "validation_issues": [],
+        "status": RequirementRunStatus.COMPLETED.value,
+        "error_code": None,
+        "error_message": None,
+        "run_metadata": {"model_name": "model-a", "prompt_version": "v1"},
+    }
+    _seed_requirement_run(
+        repository,
+        project_id="project-public",
+        document_id="doc-001",
+        run_id="reqrun-a",
+        idempotency_key="req-a",
+        status=RequirementRunStatus.COMPLETED,
+        result_json=provider_result_json,
+    )
+
+    api.get_requirement_run(project_id="project-public", run_id="reqrun-a")
+    api.get_latest_requirement_run(project_id="project-public", document_id="doc-001")
+
+    assert parser_provider.calls == 0
 
 
 class RequirementExecutionKwargs(TypedDict, total=False):
@@ -831,5 +1340,21 @@ def test_database_migration_creates_structured_tables(tmp_path: Path) -> None:
                 "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
             )
         }
-    assert version == 2
-    assert {"documents", "parse_tasks", "document_blocks", "document_tables"}.issubset(table_names)
+    with sqlite3.connect(db_path) as connection:
+        requirement_run_columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(requirement_runs)").fetchall()
+        }
+        scoring_run_columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(scoring_runs)").fetchall()
+        }
+    assert version == 4
+    assert {
+        "documents",
+        "parse_tasks",
+        "document_blocks",
+        "document_tables",
+        "requirement_runs",
+        "scoring_runs",
+    }.issubset(table_names)
+    assert "created_sequence" in requirement_run_columns
+    assert "created_sequence" in scoring_run_columns

@@ -13,6 +13,7 @@ from .retrieval_service import (
     RetrievalSecurityError,
     VectorRetrievalService,
 )
+from .scoring_service import ScoringExtractionError, ScoringExtractionService
 from .security_validation import (
     DataRetention,
     DeploymentScope,
@@ -53,6 +54,8 @@ __all__ = [
     "SecurityValidationResult",
     "SecurityValidator",
     "SecurityViolation",
+    "ScoringExtractionError",
+    "ScoringExtractionService",
     "VectorRetrievalService",
     "validate_startup_security",
     "validate_task_security",

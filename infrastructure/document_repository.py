@@ -20,6 +20,10 @@ from domain.document import (
     ParseTaskStatus,
     RequirementRunRecord,
     RequirementRunStatus,
+    RequirementRunView,
+    ScoringRunRecord,
+    ScoringRunStatus,
+    ScoringRunView,
 )
 
 from .migrations import migrate_database
@@ -183,6 +187,44 @@ class DocumentRepository:
             ).fetchone()
         return _requirement_run_from_row(row) if row is not None else None
 
+    def get_requirement_run_by_run_id(
+        self,
+        *,
+        project_id: str,
+        run_id: str,
+    ) -> RequirementRunView | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT r.*
+                FROM requirement_runs r
+                JOIN documents d ON d.document_id = r.document_id
+                WHERE d.project_id = ? AND r.project_id = ? AND r.run_id = ? AND d.status != ?
+                """,
+                (project_id, project_id, run_id, DocumentStatus.DELETED.value),
+            ).fetchone()
+        return _requirement_run_view_from_row(row) if row is not None else None
+
+    def get_latest_requirement_run(
+        self,
+        *,
+        project_id: str,
+        document_id: str,
+    ) -> RequirementRunView | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT r.*
+                FROM requirement_runs r
+                JOIN documents d ON d.document_id = r.document_id
+                WHERE d.project_id = ? AND r.project_id = ? AND r.document_id = ? AND d.status != ?
+                ORDER BY r.created_at DESC, COALESCE(r.created_sequence, r.rowid) DESC
+                LIMIT 1
+                """,
+                (project_id, project_id, document_id, DocumentStatus.DELETED.value),
+            ).fetchone()
+        return _requirement_run_view_from_row(row) if row is not None else None
+
     def insert_requirement_run_if_absent(
         self,
         record: RequirementRunRecord,
@@ -215,6 +257,17 @@ class DocumentRepository:
                     record.error_code,
                     record.error_message,
                 ),
+            )
+            connection.execute(
+                """
+                UPDATE requirement_runs
+                SET created_sequence = rowid
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND created_sequence IS NULL
+                """,
+                (record.project_id, record.operation_name, record.idempotency_key),
             )
             row = connection.execute(
                 """
@@ -347,6 +400,243 @@ class DocumentRepository:
         if row is None:
             raise RuntimeError("requirement run not found after failure")
         return _requirement_run_from_row(row)
+
+    def get_scoring_run(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+    ) -> ScoringRunRecord | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM scoring_runs
+                WHERE project_id = ? AND operation_name = ? AND idempotency_key = ?
+                """,
+                (project_id, operation_name, idempotency_key),
+            ).fetchone()
+        return _scoring_run_from_row(row) if row is not None else None
+
+    def get_scoring_run_by_run_id(
+        self,
+        *,
+        project_id: str,
+        run_id: str,
+    ) -> ScoringRunView | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT s.*
+                FROM scoring_runs s
+                JOIN documents d ON d.document_id = s.document_id
+                WHERE d.project_id = ? AND s.project_id = ? AND s.run_id = ? AND d.status != ?
+                """,
+                (project_id, project_id, run_id, DocumentStatus.DELETED.value),
+            ).fetchone()
+        return _scoring_run_view_from_row(row) if row is not None else None
+
+    def get_latest_scoring_run_for_requirement(
+        self,
+        *,
+        project_id: str,
+        requirement_run_id: str,
+    ) -> ScoringRunView | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT s.*
+                FROM scoring_runs s
+                JOIN documents d ON d.document_id = s.document_id
+                WHERE d.project_id = ?
+                  AND s.project_id = ?
+                  AND s.requirement_run_id = ?
+                  AND d.status != ?
+                ORDER BY s.created_at DESC, COALESCE(s.created_sequence, s.rowid) DESC
+                LIMIT 1
+                """,
+                (project_id, project_id, requirement_run_id, DocumentStatus.DELETED.value),
+            ).fetchone()
+        return _scoring_run_view_from_row(row) if row is not None else None
+
+    def insert_scoring_run_if_absent(self, record: ScoringRunRecord) -> ScoringRunRecord:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO scoring_runs(
+                    run_id,
+                    requirement_run_id,
+                    document_id,
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    status,
+                    result_json,
+                    error_code,
+                    error_message
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.run_id,
+                    record.requirement_run_id,
+                    record.document_id,
+                    record.project_id,
+                    record.operation_name,
+                    record.idempotency_key,
+                    record.request_fingerprint,
+                    record.status.value,
+                    _json_payload(record.result_json),
+                    record.error_code,
+                    record.error_message,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE scoring_runs
+                SET created_sequence = rowid
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND created_sequence IS NULL
+                """,
+                (record.project_id, record.operation_name, record.idempotency_key),
+            )
+            row = connection.execute(
+                """
+                SELECT * FROM scoring_runs
+                WHERE project_id = ? AND operation_name = ? AND idempotency_key = ?
+                """,
+                (record.project_id, record.operation_name, record.idempotency_key),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("scoring run insert did not produce a readable row")
+        return _scoring_run_from_row(row)
+
+    def claim_scoring_run(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+    ) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE scoring_runs
+                SET status = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND request_fingerprint = ?
+                  AND status = ?
+                """,
+                (
+                    ScoringRunStatus.RUNNING.value,
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    ScoringRunStatus.PENDING.value,
+                ),
+            )
+        return cursor.rowcount > 0
+
+    def mark_scoring_run_completed(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+        result_json: dict[str, object],
+    ) -> ScoringRunRecord:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE scoring_runs
+                SET status = ?,
+                    result_json = ?,
+                    error_code = NULL,
+                    error_message = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND request_fingerprint = ?
+                  AND status = ?
+                """,
+                (
+                    ScoringRunStatus.COMPLETED.value,
+                    _json_payload(result_json),
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    ScoringRunStatus.RUNNING.value,
+                ),
+            )
+            row = connection.execute(
+                """
+                SELECT * FROM scoring_runs
+                WHERE project_id = ? AND operation_name = ? AND idempotency_key = ?
+                """,
+                (project_id, operation_name, idempotency_key),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("scoring run not found after completion")
+        return _scoring_run_from_row(row)
+
+    def mark_scoring_run_failed(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+        error_code: str,
+        error_message: str,
+        result_json: dict[str, object] | None = None,
+    ) -> ScoringRunRecord:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE scoring_runs
+                SET status = ?,
+                    result_json = ?,
+                    error_code = ?,
+                    error_message = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND request_fingerprint = ?
+                  AND status = ?
+                """,
+                (
+                    ScoringRunStatus.FAILED.value,
+                    _json_payload(result_json),
+                    error_code,
+                    error_message,
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    ScoringRunStatus.RUNNING.value,
+                ),
+            )
+            row = connection.execute(
+                """
+                SELECT * FROM scoring_runs
+                WHERE project_id = ? AND operation_name = ? AND idempotency_key = ?
+                """,
+                (project_id, operation_name, idempotency_key),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("scoring run not found after failure")
+        return _scoring_run_from_row(row)
 
     def get_parse_task(self, *, project_id: str, task_id: str) -> ParseTaskRecord | None:
         with self._connect() as connection:
@@ -619,6 +909,7 @@ class DocumentRepository:
             connection.execute("DELETE FROM document_tables WHERE document_id = ?", (document_id,))
             connection.execute("DELETE FROM document_blocks WHERE document_id = ?", (document_id,))
             connection.execute("DELETE FROM parse_tasks WHERE document_id = ?", (document_id,))
+            connection.execute("DELETE FROM scoring_runs WHERE document_id = ?", (document_id,))
             connection.execute("DELETE FROM requirement_runs WHERE document_id = ?", (document_id,))
             connection.execute(
                 """
@@ -684,6 +975,53 @@ def _requirement_run_from_row(row: sqlite3.Row) -> RequirementRunRecord:
         result_json=json.loads(result_json_raw) if result_json_raw is not None else None,
         error_code=row["error_code"],
         error_message=row["error_message"],
+    )
+
+
+def _requirement_run_view_from_row(row: sqlite3.Row) -> RequirementRunView:
+    result_json_raw = row["result_json"]
+    return RequirementRunView(
+        run_id=row["run_id"],
+        project_id=row["project_id"],
+        document_id=row["document_id"],
+        status=RequirementRunStatus(row["status"]),
+        error_code=row["error_code"],
+        error_message=row["error_message"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        result_json=json.loads(result_json_raw) if result_json_raw is not None else None,
+    )
+
+
+def _scoring_run_from_row(row: sqlite3.Row) -> ScoringRunRecord:
+    result_json_raw = row["result_json"]
+    return ScoringRunRecord(
+        run_id=row["run_id"],
+        project_id=row["project_id"],
+        document_id=row["document_id"],
+        requirement_run_id=row["requirement_run_id"],
+        operation_name=row["operation_name"],
+        idempotency_key=row["idempotency_key"],
+        request_fingerprint=row["request_fingerprint"],
+        status=ScoringRunStatus(row["status"]),
+        result_json=json.loads(result_json_raw) if result_json_raw is not None else None,
+        error_code=row["error_code"],
+        error_message=row["error_message"],
+    )
+
+
+def _scoring_run_view_from_row(row: sqlite3.Row) -> ScoringRunView:
+    result_json_raw = row["result_json"]
+    return ScoringRunView(
+        run_id=row["run_id"],
+        requirement_run_id=row["requirement_run_id"],
+        document_id=row["document_id"],
+        status=ScoringRunStatus(row["status"]),
+        error_code=row["error_code"],
+        error_message=row["error_message"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        result_json=json.loads(result_json_raw) if result_json_raw is not None else None,
     )
 
 

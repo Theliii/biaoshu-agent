@@ -6,7 +6,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class DocumentFileType(StrEnum):
@@ -34,6 +34,24 @@ class RequirementRunStatus(StrEnum):
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
+
+
+class ScoringRunStatus(StrEnum):
+    PENDING = "pending"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class ScoringResultStatus(StrEnum):
+    OK = "ok"
+    PARTIAL = "partial"
+    FAILED = "failed"
+
+
+class ScoringResultItemStatus(StrEnum):
+    VALID = "valid"
+    NEEDS_REVIEW = "needs_review"
 
 
 class ParseErrorType(StrEnum):
@@ -184,6 +202,211 @@ class RequirementRunRecord(BaseModel):
         if not value.strip():
             raise ValueError("must not be empty")
         return value.strip()
+
+
+class RequirementRunView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    project_id: str
+    document_id: str
+    status: RequirementRunStatus
+    error_code: str | None = None
+    error_message: str | None = None
+    created_at: str
+    updated_at: str
+    result_json: dict[str, object] | None = None
+
+    @field_validator("run_id", "project_id", "document_id", "created_at", "updated_at")
+    @classmethod
+    def _non_empty(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be empty")
+        return value.strip()
+
+
+class ScoringRunRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    project_id: str
+    document_id: str
+    requirement_run_id: str
+    operation_name: str
+    idempotency_key: str
+    request_fingerprint: str
+    status: ScoringRunStatus
+    result_json: dict[str, object] | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+
+    @field_validator(
+        "run_id",
+        "project_id",
+        "document_id",
+        "requirement_run_id",
+        "operation_name",
+        "idempotency_key",
+        "request_fingerprint",
+    )
+    @classmethod
+    def _non_empty(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be empty")
+        return value.strip()
+
+
+class ScoringRunView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    requirement_run_id: str
+    document_id: str
+    status: ScoringRunStatus
+    error_code: str | None = None
+    error_message: str | None = None
+    created_at: str
+    updated_at: str
+    result_json: dict[str, object] | None = None
+
+    @field_validator("run_id", "requirement_run_id", "document_id", "created_at", "updated_at")
+    @classmethod
+    def _non_empty(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be empty")
+        return value.strip()
+
+
+class ScoringResultView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scoring_run_id: str
+    requirement_run_id: str
+    document_id: str
+    status: ScoringRunStatus
+    error_code: str | None = None
+    error_message: str | None = None
+    created_at: str
+    updated_at: str
+    result_json: dict[str, object] | None = None
+
+    @field_validator(
+        "scoring_run_id",
+        "requirement_run_id",
+        "document_id",
+        "created_at",
+        "updated_at",
+    )
+    @classmethod
+    def _non_empty(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be empty")
+        return value.strip()
+
+
+class ScoringResultSourceRef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str
+    page_number: int = Field(ge=1)
+    block_id: str
+    quote: str
+
+    @field_validator("document_id", "block_id", "quote")
+    @classmethod
+    def _non_empty(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be empty")
+        return value.strip()
+
+
+class ScoringResultItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    item_name: str
+    category: str
+    score_value: int = Field(gt=0)
+    status: ScoringResultItemStatus
+    explanation: str
+    required_evidence: list[str]
+    source_refs: list[ScoringResultSourceRef]
+
+    @field_validator("item_name", "category", "explanation")
+    @classmethod
+    def _non_empty(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be empty")
+        return value.strip()
+
+    @field_validator("required_evidence")
+    @classmethod
+    def _non_empty_evidence(cls, value: list[str]) -> list[str]:
+        if not value:
+            raise ValueError("required_evidence must not be empty")
+        cleaned = [item.strip() for item in value if item and item.strip()]
+        if len(cleaned) != len(value):
+            raise ValueError("required_evidence must not contain empty values")
+        return cleaned
+
+    @field_validator("source_refs")
+    @classmethod
+    def _non_empty_source_refs(
+        cls, value: list[ScoringResultSourceRef]
+    ) -> list[ScoringResultSourceRef]:
+        if not value:
+            raise ValueError("source_refs must not be empty")
+        return value
+
+
+class ScoringResultSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    item_count: int = Field(ge=0)
+    total_score: int = Field(ge=0)
+
+
+class ScoringResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    result_version: str = "scoring-result-v1"
+    scoring_run_id: str
+    requirement_run_id: str
+    document_id: str
+    status: ScoringResultStatus
+    items: list[ScoringResultItem]
+    summary: ScoringResultSummary
+    error_code: str | None = None
+    error_message: str | None = None
+
+    @field_validator("result_version", "scoring_run_id", "requirement_run_id", "document_id")
+    @classmethod
+    def _non_empty(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be empty")
+        return value.strip()
+
+    @model_validator(mode="after")
+    def _validate_summary(self) -> ScoringResult:
+        if self.status is ScoringResultStatus.FAILED:
+            if self.items:
+                raise ValueError("failed scoring results must not contain items")
+            if self.summary.total_score != 0:
+                raise ValueError("failed scoring results must have zero total_score")
+            if self.summary.item_count != 0:
+                raise ValueError("failed scoring results must have zero item_count")
+            if self.error_code is None:
+                raise ValueError("failed scoring results must include error_code")
+            if self.error_message is None:
+                raise ValueError("failed scoring results must include error_message")
+            return self
+
+        item_count = len(self.items)
+        total_score = sum(item.score_value for item in self.items)
+        if self.summary.item_count != item_count:
+            raise ValueError("summary.item_count must match the number of items")
+        if self.summary.total_score != total_score:
+            raise ValueError("summary.total_score must match the item score sum")
+        return self
 
 
 class DocumentUploadInput(BaseModel):

@@ -200,7 +200,8 @@ def _seed_requirement_run(
             idempotency_key=idempotency_key,
             request_fingerprint=request_fingerprint,
             status=status,
-            result_json=result_json or {
+            result_json=result_json
+            or {
                 "requirements": [],
                 "validation_issues": [],
                 "status": status.value,
@@ -291,16 +292,14 @@ def test_requirement_extraction_service_uses_parsed_blocks(tmp_path: Path) -> No
     assert cast(str, requirements[0]["requirement_id"]).startswith("req-")
     assert provider.requests[0].execution_context == context
     assert 'section_ids=["block-001"]' in provider.requests[0].user_prompt
-    assert 'block_id=block-001' in provider.requests[0].user_prompt
+    assert "block_id=block-001" in provider.requests[0].user_prompt
 
 
 def test_requirement_extraction_service_creates_distinct_runs_for_distinct_idempotency_keys(
     tmp_path: Path,
 ) -> None:
     context = _execution_context()
-    provider = FakeLLMProvider(
-        responses=[_requirement_response(), _requirement_response()]
-    )
+    provider = FakeLLMProvider(responses=[_requirement_response(), _requirement_response()])
     repository = DocumentRepository(tmp_path / "db.sqlite3")
     _seed_requirement_document(repository, tmp_path)
     service = RequirementExtractionService(
