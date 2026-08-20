@@ -153,7 +153,7 @@ class ScoringExtractionService:
             timeout_seconds=agent_input.timeout_seconds,
             max_retries=agent_input.max_retries,
         )
-        request_fingerprint = _build_request_fingerprint(
+        request_fingerprint, legacy_request_fingerprint = _build_request_fingerprints(
             execution_context=execution_context,
             project_id=project_id,
             requirement_run_id=requirement_run_id,
@@ -166,11 +166,14 @@ class ScoringExtractionService:
             timeout_seconds=agent_input.timeout_seconds,
             max_retries=agent_input.max_retries,
         )
-        effective_idempotency_key = (
-            _normalize_idempotency_key(idempotency_key)
-            if idempotency_key is not None
-            else request_fingerprint
-        )
+        if idempotency_key is not None:
+            effective_idempotency_key = _normalize_idempotency_key(idempotency_key)
+        else:
+            effective_idempotency_key = self._effective_default_idempotency_key(
+                project_id=project_id,
+                request_fingerprint=request_fingerprint,
+                legacy_request_fingerprint=legacy_request_fingerprint,
+            )
         run_record = self.document_repository.insert_scoring_run_if_absent(
             ScoringRunRecord(
                 run_id=_run_id(),
@@ -184,9 +187,14 @@ class ScoringExtractionService:
             )
         )
         if run_record.request_fingerprint != request_fingerprint:
-            raise ValueError(
-                "idempotency_key was already used for a different scoring extraction request"
-            )
+            if run_record.request_fingerprint != legacy_request_fingerprint:
+                raise ValueError(
+                    "idempotency_key was already used for a different scoring extraction request"
+                )
+            # 升级前落库的 run 使用不含 scoring_rubric_version 的历史指纹格式。其余请求字段
+            # 完全一致时它代表同一请求，必须继续沿用库中的旧值：仓库层的 claim / takeover /
+            # mark_* 谓词都按 request_fingerprint 匹配，换成新值会让这些写入静默 no-op。
+            request_fingerprint = run_record.request_fingerprint
         if run_record.status is ScoringRunStatus.COMPLETED:
             return self._result_from_result_json(run_record.result_json).model_dump(mode="json")
         if run_record.status is ScoringRunStatus.FAILED:
@@ -217,6 +225,24 @@ class ScoringExtractionService:
             idempotency_key=effective_idempotency_key,
             deadline=monotonic() + max(timeout_seconds, 1.0),
         )
+
+    def _effective_default_idempotency_key(
+        self,
+        *,
+        project_id: str,
+        request_fingerprint: str,
+        legacy_request_fingerprint: str,
+    ) -> str:
+        # 未显式传幂等键时键就是指纹本身，因此升级前落库的 run 的键是历史格式指纹。
+        # 先按历史键探测一次，命中同一请求时沿用旧键，避免把同一请求当成新请求重跑。
+        legacy_run = self.document_repository.get_scoring_run(
+            project_id=project_id,
+            operation_name=SCORING_EXTRACTION_OPERATION,
+            idempotency_key=legacy_request_fingerprint,
+        )
+        if legacy_run is not None and legacy_run.request_fingerprint == legacy_request_fingerprint:
+            return legacy_request_fingerprint
+        return request_fingerprint
 
     def get_scoring_run(self, *, project_id: str, run_id: str) -> ScoringRunView:
         run = self.document_repository.get_scoring_run_by_run_id(
@@ -793,7 +819,7 @@ def _agent_failure_message(status: AgentScoringRunStatus) -> str:
     return messages.get(status, "Scoring extraction failed.")
 
 
-def _build_request_fingerprint(
+def _build_request_fingerprints(
     *,
     execution_context: ExecutionContext,
     project_id: str,
@@ -806,13 +832,19 @@ def _build_request_fingerprint(
     prompt_version: str,
     timeout_seconds: float,
     max_retries: int,
-) -> str:
-    payload = {
+) -> tuple[str, str]:
+    """Return the current fingerprint and the pre-rubric-version legacy fingerprint.
+
+    The legacy fingerprint is the digest of the exact same payload without the
+    ``scoring_rubric_version`` key, which is how runs created before that field was
+    introduced were fingerprinted. Both values are derived from one payload so the
+    historical format never has to be reconstructed by string manipulation.
+    """
+    legacy_payload = {
         "project_id": project_id,
         "requirement_run_id": requirement_run_id,
         "document_id": document_id,
         "requirement_result_json": requirement_result_json,
-        "scoring_rubric_version": SCORING_RUBRIC_VERSION,
         "blocks": [block.model_dump(mode="json") for block in blocks],
         "table_references": [
             table_reference.model_dump(mode="json") for table_reference in table_references
@@ -834,6 +866,14 @@ def _build_request_fingerprint(
             "retention_days": execution_context.retention_policy.days,
         },
     }
+    current_payload: dict[str, object] = {
+        **legacy_payload,
+        "scoring_rubric_version": SCORING_RUBRIC_VERSION,
+    }
+    return _digest_fingerprint_payload(current_payload), _digest_fingerprint_payload(legacy_payload)
+
+
+def _digest_fingerprint_payload(payload: dict[str, object]) -> str:
     payload_json = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
 

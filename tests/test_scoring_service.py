@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event, Lock
-from typing import TypedDict
+from typing import Any, TypedDict
 
 import pytest
 from pydantic import BaseModel, Field, ValidationError
@@ -37,6 +37,7 @@ from application.scoring_service import (
     SCORING_EXTRACTION_OPERATION,
     SCORING_RECOVERY_EXHAUSTED_ERROR_CODE,
     SCORING_RECOVERY_EXHAUSTED_MESSAGE,
+    _build_request_fingerprints,
 )
 from domain import (
     DataLevel,
@@ -1413,6 +1414,250 @@ def test_scoring_service_rule_version_change_does_not_reuse_old_result(
 
     assert after_bump["scoring_run_id"] != first["scoring_run_id"]
     assert len(provider.requests) == 2
+
+
+def _capture_request_fingerprints(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    """Record the current and legacy fingerprints the service computes for a request."""
+    captured: dict[str, str] = {}
+
+    def _wrapped(**kwargs: Any) -> tuple[str, str]:
+        fingerprints = _build_request_fingerprints(**kwargs)
+        captured["current"], captured["legacy"] = fingerprints
+        return fingerprints
+
+    monkeypatch.setattr("application.scoring_service._build_request_fingerprints", _wrapped)
+    return captured
+
+
+def _rewrite_scoring_run_to_legacy_format(
+    repository: DocumentRepository,
+    *,
+    idempotency_key: str,
+    legacy_fingerprint: str,
+    legacy_idempotency_key: str | None = None,
+) -> None:
+    """Rewrite a stored run into the shape the pre-rubric-version code would have written.
+
+    The old fingerprint payload differed from the current one only by the missing
+    ``scoring_rubric_version`` key, so the persisted fingerprint (and, for implicit
+    idempotency keys, the key derived from it) is the only column that changes.
+    """
+    target_key = legacy_idempotency_key if legacy_idempotency_key is not None else idempotency_key
+    with sqlite3.connect(repository.db_path) as connection:
+        connection.execute(
+            """
+            UPDATE scoring_runs
+            SET request_fingerprint = ?, idempotency_key = ?
+            WHERE idempotency_key = ?
+            """,
+            (legacy_fingerprint, target_key, idempotency_key),
+        )
+
+
+def _stored_scoring_run_row(
+    repository: DocumentRepository,
+    *,
+    idempotency_key: str,
+) -> tuple[str, str, str]:
+    with sqlite3.connect(repository.db_path) as connection:
+        row = connection.execute(
+            """
+            SELECT run_id, status, request_fingerprint
+            FROM scoring_runs
+            WHERE idempotency_key = ?
+            """,
+            (idempotency_key,),
+        ).fetchone()
+    assert row is not None
+    return (str(row[0]), str(row[1]), str(row[2]))
+
+
+def test_scoring_service_replays_legacy_fingerprint_run_for_explicit_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = _repository(tmp_path)
+    _seed_document(repository, tmp_path)
+    _seed_requirement_run(repository)
+    provider = FakeLLMProvider(responses=[_scoring_response()])
+    service = _service(repository, provider)
+    fingerprints = _capture_request_fingerprints(monkeypatch)
+
+    first = service.extract_scoring(
+        project_id="project-001",
+        requirement_run_id="reqrun-001",
+        execution_context=_execution_context(),
+        model_name="score-model",
+        prompt_version="score-v1",
+        idempotency_key="score-key",
+        max_retries=0,
+    )
+    _rewrite_scoring_run_to_legacy_format(
+        repository,
+        idempotency_key="score-key",
+        legacy_fingerprint=fingerprints["legacy"],
+    )
+
+    replayed = service.extract_scoring(
+        project_id="project-001",
+        requirement_run_id="reqrun-001",
+        execution_context=_execution_context(),
+        model_name="score-model",
+        prompt_version="score-v1",
+        idempotency_key="score-key",
+        max_retries=0,
+    )
+
+    assert replayed == first
+    assert len(provider.requests) == 1
+    run_id, status, stored_fingerprint = _stored_scoring_run_row(
+        repository,
+        idempotency_key="score-key",
+    )
+    assert run_id == first["scoring_run_id"]
+    assert status == ScoringRunStatus.COMPLETED.value
+    assert stored_fingerprint == fingerprints["legacy"]
+
+
+def test_scoring_service_replays_legacy_fingerprint_run_for_default_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = _repository(tmp_path)
+    _seed_document(repository, tmp_path)
+    _seed_requirement_run(repository)
+    provider = FakeLLMProvider(responses=[_scoring_response()])
+    service = _service(repository, provider)
+    fingerprints = _capture_request_fingerprints(monkeypatch)
+
+    first = service.extract_scoring(
+        project_id="project-001",
+        requirement_run_id="reqrun-001",
+        execution_context=_execution_context(),
+        model_name="score-model",
+        prompt_version="score-v1",
+        max_retries=0,
+    )
+    _rewrite_scoring_run_to_legacy_format(
+        repository,
+        idempotency_key=fingerprints["current"],
+        legacy_fingerprint=fingerprints["legacy"],
+        legacy_idempotency_key=fingerprints["legacy"],
+    )
+
+    replayed = service.extract_scoring(
+        project_id="project-001",
+        requirement_run_id="reqrun-001",
+        execution_context=_execution_context(),
+        model_name="score-model",
+        prompt_version="score-v1",
+        max_retries=0,
+    )
+
+    assert replayed == first
+    assert len(provider.requests) == 1
+    run_id, status, stored_fingerprint = _stored_scoring_run_row(
+        repository,
+        idempotency_key=fingerprints["legacy"],
+    )
+    assert run_id == first["scoring_run_id"]
+    assert status == ScoringRunStatus.COMPLETED.value
+    assert stored_fingerprint == fingerprints["legacy"]
+
+
+def test_scoring_service_finishes_pending_legacy_fingerprint_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = _repository(tmp_path)
+    _seed_document(repository, tmp_path)
+    _seed_requirement_run(repository)
+    provider = FakeLLMProvider(responses=[_scoring_response(), _scoring_response()])
+    service = _service(repository, provider)
+    fingerprints = _capture_request_fingerprints(monkeypatch)
+
+    service.extract_scoring(
+        project_id="project-001",
+        requirement_run_id="reqrun-001",
+        execution_context=_execution_context(),
+        model_name="score-model",
+        prompt_version="score-v1",
+        idempotency_key="warm-key",
+        max_retries=0,
+    )
+    repository.insert_scoring_run_if_absent(
+        ScoringRunRecord(
+            run_id="score-legacy-pending",
+            project_id="project-001",
+            document_id="doc-001",
+            requirement_run_id="reqrun-001",
+            operation_name=SCORING_EXTRACTION_OPERATION,
+            idempotency_key="legacy-pending-key",
+            request_fingerprint=fingerprints["legacy"],
+            status=ScoringRunStatus.PENDING,
+        )
+    )
+
+    result = service.extract_scoring(
+        project_id="project-001",
+        requirement_run_id="reqrun-001",
+        execution_context=_execution_context(),
+        model_name="score-model",
+        prompt_version="score-v1",
+        idempotency_key="legacy-pending-key",
+        max_retries=0,
+    )
+
+    assert result["scoring_run_id"] == "score-legacy-pending"
+    assert result["status"] == ScoringResultStatus.OK.value
+    assert len(provider.requests) == 2
+    run_id, status, stored_fingerprint = _stored_scoring_run_row(
+        repository,
+        idempotency_key="legacy-pending-key",
+    )
+    assert run_id == "score-legacy-pending"
+    assert status == ScoringRunStatus.COMPLETED.value
+    assert stored_fingerprint == fingerprints["legacy"]
+
+
+def test_scoring_service_rejects_different_request_against_legacy_fingerprint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = _repository(tmp_path)
+    _seed_document(repository, tmp_path)
+    _seed_requirement_run(repository)
+    provider = FakeLLMProvider(responses=[_scoring_response()])
+    service = _service(repository, provider)
+    fingerprints = _capture_request_fingerprints(monkeypatch)
+
+    service.extract_scoring(
+        project_id="project-001",
+        requirement_run_id="reqrun-001",
+        execution_context=_execution_context(),
+        model_name="score-model",
+        prompt_version="score-v1",
+        idempotency_key="score-key",
+        max_retries=0,
+    )
+    _rewrite_scoring_run_to_legacy_format(
+        repository,
+        idempotency_key="score-key",
+        legacy_fingerprint=fingerprints["legacy"],
+    )
+
+    with pytest.raises(ValueError, match="idempotency_key"):
+        service.extract_scoring(
+            project_id="project-001",
+            requirement_run_id="reqrun-001",
+            execution_context=_execution_context(),
+            model_name="score-model",
+            prompt_version="score-v2",
+            idempotency_key="score-key",
+            max_retries=0,
+        )
+
+    assert len(provider.requests) == 1
 
 
 _REQUIREMENT_QUOTE = "投标人应提供三年质保"
