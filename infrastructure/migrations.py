@@ -205,6 +205,12 @@ def _ensure_run_lease_columns(
     Rows that were already RUNNING before this migration have no lease, so nothing
     could ever fence or finish them. They are backfilled with an immediately expired
     legacy lease, which makes them takeover candidates instead of permanent orphans.
+
+    ``attempt_count`` is coalesced before the comparison because SQLite's scalar
+    ``max()`` returns NULL for a NULL argument. A legacy database whose column was
+    added without ``NOT NULL`` would otherwise keep NULL attempt counts, and both the
+    takeover predicate (``attempt_count < ?``) and the exhausted-recovery predicate
+    (``attempt_count >= ?``) evaluate to NULL for such rows, stranding them forever.
     """
     if table not in _LEASED_RUN_TABLES:
         raise ValueError(f"unsupported leased run table: {table}")
@@ -217,7 +223,7 @@ def _ensure_run_lease_columns(
         UPDATE {table}
         SET lease_owner = COALESCE(lease_owner, ?),
             lease_expires_at = COALESCE(lease_expires_at, datetime('now')),
-            attempt_count = MAX(attempt_count, 1)
+            attempt_count = MAX(COALESCE(attempt_count, 0), 1)
         WHERE status = ?
         """,
         (LEGACY_LEASE_OWNER, running_status),

@@ -1344,3 +1344,166 @@ def test_requirement_service_fails_stably_when_recovery_attempts_are_exhausted(
     assert len(provider.requests) == 1
     assert _extract_lease_requirements(service) == exhausted
     assert len(provider.requests) == 1
+
+
+def _normal_provider_failure_requirement_json(tmp_path: Path) -> dict[str, Any]:
+    """Produce the stored payload of an ordinary provider failure for shape comparison."""
+    repository = DocumentRepository(tmp_path / "db.sqlite3")
+    _seed_requirement_document(repository, tmp_path)
+    service = _recovery_requirement_service(
+        repository,
+        FakeLLMProvider(responses=[RuntimeError("synthetic failure")]),
+        lease_seconds=300,
+        max_attempts=3,
+    )
+
+    with pytest.raises(RuntimeError):
+        _extract_lease_requirements(service)
+
+    failed = repository.get_requirement_run(
+        project_id="project-001",
+        operation_name=REQUIREMENT_EXTRACTION_OPERATION,
+        idempotency_key="req-lease-service",
+    )
+    assert failed is not None
+    assert failed.result_json is not None
+    return cast(dict[str, Any], failed.result_json)
+
+
+def test_exhausted_requirement_recovery_matches_the_normal_failure_contract(
+    tmp_path: Path,
+) -> None:
+    repository = DocumentRepository(tmp_path / "recovery" / "db.sqlite3")
+    _seed_requirement_document(repository, tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+    provider = _FirstCallBlockingLLMProvider(
+        response=_requirement_response(),
+        started=started,
+        release=release,
+    )
+    service = _recovery_requirement_service(
+        repository,
+        provider,
+        lease_seconds=0,
+        max_attempts=1,
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        stale = executor.submit(_extract_lease_requirements, service)
+        assert started.wait(5), "stale worker never reached the provider call"
+        exhausted = _extract_lease_requirements(service)
+        # Replaying the same four idempotency keys while recovery is still in flight
+        # must return the identical payload without calling the provider again.
+        assert _extract_lease_requirements(service) == exhausted
+        release.set()
+        with pytest.raises(RunLeaseLostError):
+            stale.result(timeout=5)
+
+    stored = repository.get_requirement_run(
+        project_id="project-001",
+        operation_name=REQUIREMENT_EXTRACTION_OPERATION,
+        idempotency_key="req-lease-service",
+    )
+    assert stored is not None
+    assert stored.status is RequirementRunStatus.FAILED
+    assert stored.error_code == REQUIREMENT_RECOVERY_EXHAUSTED_ERROR_CODE
+    assert stored.error_message == REQUIREMENT_RECOVERY_EXHAUSTED_MESSAGE
+    assert stored.result_json == exhausted
+    assert exhausted["requirements"] == []
+    metadata = cast(dict[str, Any], exhausted["run_metadata"])
+    assert metadata["prompt_tokens"] == 0
+    assert metadata["completion_tokens"] == 0
+    assert metadata["total_tokens"] == 0
+    assert metadata["latency_ms"] == 0
+    normal_failure = _normal_provider_failure_requirement_json(tmp_path / "normal")
+    assert sorted(exhausted) == sorted(normal_failure)
+    assert sorted(metadata) == sorted(cast(dict[str, Any], normal_failure["run_metadata"]))
+    assert len(provider.requests) == 1
+    assert _extract_lease_requirements(service) == exhausted
+    assert len(provider.requests) == 1
+
+
+class _FirstCallBlockingFailingLLMProvider:
+    """Blocks its first call and then fails it, while later calls succeed."""
+
+    def __init__(
+        self,
+        *,
+        response: LLMResponse,
+        started: threading.Event,
+        release: threading.Event,
+    ) -> None:
+        self._response = response
+        self._started = started
+        self._release = release
+        self._lock = threading.Lock()
+        self.requests: list[LLMRequest] = []
+
+    @property
+    def provider_name(self) -> str:
+        return "first-call-blocking-failing-llm"
+
+    def generate(self, request: LLMRequest) -> LLMResponse:
+        with self._lock:
+            self.requests.append(request)
+            is_first_call = len(self.requests) == 1
+        if is_first_call:
+            self._started.set()
+            assert self._release.wait(5), "provider release event was not set"
+            raise RuntimeError("synthetic stale worker failure")
+        return self._response
+
+
+def test_failing_stale_requirement_worker_keeps_its_error_and_spares_the_new_owner(
+    tmp_path: Path,
+) -> None:
+    repository = DocumentRepository(tmp_path / "db.sqlite3")
+    _seed_requirement_document(repository, tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+    provider = _FirstCallBlockingFailingLLMProvider(
+        response=_requirement_response(),
+        started=started,
+        release=release,
+    )
+    service = _recovery_requirement_service(
+        repository,
+        provider,
+        lease_seconds=0,
+        max_attempts=3,
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        stale = executor.submit(_extract_lease_requirements, service)
+        assert started.wait(5), "stale worker never reached the provider call"
+        recovered = _extract_lease_requirements(service)
+        release.set()
+        # The stale worker lost its lease, yet the caller must still see the original
+        # business failure rather than RunLeaseLostError.
+        with pytest.raises(RuntimeError, match="synthetic stale worker failure") as excinfo:
+            stale.result(timeout=5)
+
+    assert not isinstance(excinfo.value, RunLeaseLostError)
+    assert recovered["status"] == RequirementRunStatus.COMPLETED.value
+    assert recovered["error_code"] is None
+    stored = _stored_requirement_lease_run_for_service(repository)
+    assert stored.status is RequirementRunStatus.COMPLETED
+    assert stored.error_code is None
+    assert stored.error_message is None
+    assert stored.result_json == recovered
+    assert len(provider.requests) == 2
+    assert _extract_lease_requirements(service) == recovered
+    assert len(provider.requests) == 2
+
+
+def _stored_requirement_lease_run_for_service(
+    repository: DocumentRepository,
+) -> RequirementRunRecord:
+    run = repository.get_requirement_run(
+        project_id="project-001",
+        operation_name=REQUIREMENT_EXTRACTION_OPERATION,
+        idempotency_key="req-lease-service",
+    )
+    assert run is not None
+    return run

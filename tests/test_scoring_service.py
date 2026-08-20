@@ -36,6 +36,7 @@ from application import (
 from application.scoring_service import (
     SCORING_EXTRACTION_OPERATION,
     SCORING_RECOVERY_EXHAUSTED_ERROR_CODE,
+    SCORING_RECOVERY_EXHAUSTED_MESSAGE,
 )
 from domain import (
     DataLevel,
@@ -2312,3 +2313,166 @@ def test_scoring_service_fails_stably_when_recovery_attempts_are_exhausted(
     assert replayed == exhausted
     assert len(provider.requests) == 1
     _assert_no_internal_leakage(exhausted)
+
+
+def _expected_failed_scoring_json(
+    *,
+    scoring_run_id: str,
+    error_code: str,
+    error_message: str,
+) -> dict[str, object]:
+    return ScoringResult(
+        scoring_run_id=scoring_run_id,
+        requirement_run_id="reqrun-001",
+        document_id="doc-001",
+        status=ScoringResultStatus.FAILED,
+        items=[],
+        summary=ScoringResultSummary(item_count=0, total_score=0),
+        error_code=error_code,
+        error_message=error_message,
+    ).model_dump(mode="json")
+
+
+def _normal_provider_failure_scoring_json(tmp_path: Path) -> dict[str, object]:
+    """Produce the stored result payload of an ordinary provider failure."""
+    repository = _repository(tmp_path)
+    _seed_document(repository, tmp_path)
+    _seed_requirement_run(repository)
+    service = _service(repository, FakeLLMProvider(responses=[RuntimeError("synthetic failure")]))
+
+    with pytest.raises(ScoringExtractionError):
+        _extract_lease_scoring(service)
+
+    run = service.get_latest_scoring_run_for_requirement(
+        project_id="project-001",
+        requirement_run_id="reqrun-001",
+    )
+    assert run.result_json is not None
+    return run.result_json
+
+
+def test_exhausted_scoring_recovery_matches_the_normal_failure_contract(tmp_path: Path) -> None:
+    repository = _repository(tmp_path / "recovery")
+    _seed_document(repository, tmp_path)
+    _seed_requirement_run(repository)
+    started = Event()
+    release = Event()
+    provider = _FirstCallBlockingLLMProvider(
+        response=_scoring_response(),
+        started=started,
+        release=release,
+    )
+    service = _recovery_service(repository, provider, lease_seconds=0, max_attempts=1)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        stale_future = executor.submit(_extract_lease_scoring, service)
+        assert started.wait(5), "stale worker did not start"
+        exhausted = _extract_lease_scoring(service)
+        # Repeating the same four idempotency keys while recovery is still in flight
+        # must replay the identical payload without touching the provider again.
+        assert _extract_lease_scoring(service) == exhausted
+        release.set()
+        with pytest.raises(RunLeaseLostError):
+            stale_future.result(timeout=5)
+
+    stored = repository.get_scoring_run(
+        project_id="project-001",
+        operation_name=SCORING_EXTRACTION_OPERATION,
+        idempotency_key="score-key",
+    )
+    assert stored is not None
+    assert stored.status is ScoringRunStatus.FAILED
+    assert stored.error_code == SCORING_RECOVERY_EXHAUSTED_ERROR_CODE
+    assert stored.error_message == SCORING_RECOVERY_EXHAUSTED_MESSAGE
+    assert stored.result_json == exhausted
+    assert exhausted == _expected_failed_scoring_json(
+        scoring_run_id=stored.run_id,
+        error_code=SCORING_RECOVERY_EXHAUSTED_ERROR_CODE,
+        error_message=SCORING_RECOVERY_EXHAUSTED_MESSAGE,
+    )
+    assert exhausted["items"] == []
+    assert exhausted["summary"] == {"item_count": 0, "total_score": 0}
+    # The scoring contract exposes no token or latency counters at all, so there is
+    # nothing for a recovery failure to report but also nothing that can leak.
+    assert not {"run_metadata", "prompt_tokens", "total_tokens", "latency_ms"} & set(exhausted)
+    normal_failure = _normal_provider_failure_scoring_json(tmp_path / "normal")
+    assert sorted(exhausted) == sorted(normal_failure)
+    assert exhausted["result_version"] == normal_failure["result_version"]
+    assert exhausted["rubric_version"] == normal_failure["rubric_version"]
+    assert len(provider.requests) == 1
+    assert _extract_lease_scoring(service) == exhausted
+    assert len(provider.requests) == 1
+    _assert_no_internal_leakage(exhausted)
+
+
+class _FirstCallBlockingFailingLLMProvider:
+    """Blocks its first call and then fails it, while later calls succeed."""
+
+    def __init__(self, *, response: LLMResponse, started: Event, release: Event) -> None:
+        self._response = response
+        self._started = started
+        self._release = release
+        self._lock = Lock()
+        self.requests: list[LLMRequest] = []
+
+    @property
+    def provider_name(self) -> str:
+        return "first-call-blocking-failing-llm"
+
+    def generate(self, request: LLMRequest) -> LLMResponse:
+        with self._lock:
+            self.requests.append(request)
+            is_first_call = len(self.requests) == 1
+        if is_first_call:
+            self._started.set()
+            assert self._release.wait(5), "provider release event was not set"
+            raise RuntimeError("synthetic stale worker failure")
+        return self._response
+
+
+def test_failing_stale_scoring_worker_keeps_its_error_and_spares_the_new_owner(
+    tmp_path: Path,
+) -> None:
+    repository = _repository(tmp_path)
+    _seed_document(repository, tmp_path)
+    _seed_requirement_run(repository)
+    started = Event()
+    release = Event()
+    provider = _FirstCallBlockingFailingLLMProvider(
+        response=_scoring_response(),
+        started=started,
+        release=release,
+    )
+    service = _recovery_service(repository, provider, lease_seconds=0, max_attempts=3)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        stale_future = executor.submit(_extract_lease_scoring, service)
+        assert started.wait(5), "stale worker did not start"
+        recovered = _extract_lease_scoring(service)
+        release.set()
+        # The stale worker lost its lease, but its own business failure is what the
+        # caller must see: RunLeaseLostError is swallowed by the failure path.
+        with pytest.raises(ScoringExtractionError) as excinfo:
+            stale_future.result(timeout=5)
+
+    assert not isinstance(excinfo.value, RunLeaseLostError)
+    assert excinfo.value.error_code == "scoring_extraction_failed"
+    assert recovered["status"] == ScoringResultStatus.OK.value
+    stored = _stored_completed_scoring_run(repository)
+    assert stored.status is ScoringRunStatus.COMPLETED
+    assert stored.error_code is None
+    assert stored.error_message is None
+    assert stored.result_json == recovered
+    assert len(provider.requests) == 2
+    assert _extract_lease_scoring(service) == recovered
+    assert len(provider.requests) == 2
+
+
+def _stored_completed_scoring_run(repository: DocumentRepository) -> ScoringRunRecord:
+    run = repository.get_scoring_run(
+        project_id="project-001",
+        operation_name=SCORING_EXTRACTION_OPERATION,
+        idempotency_key="score-key",
+    )
+    assert run is not None
+    return run
