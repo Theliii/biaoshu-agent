@@ -1347,7 +1347,7 @@ def test_database_migration_creates_structured_tables(tmp_path: Path) -> None:
         scoring_run_columns = {
             row[1] for row in connection.execute("PRAGMA table_info(scoring_runs)").fetchall()
         }
-    assert version == 4
+    assert version == 5
     assert {
         "documents",
         "parse_tasks",
@@ -1358,3 +1358,5 @@ def test_database_migration_creates_structured_tables(tmp_path: Path) -> None:
     }.issubset(table_names)
     assert "created_sequence" in requirement_run_columns
     assert "created_sequence" in scoring_run_columns
+    assert {"lease_owner", "lease_expires_at", "attempt_count"}.issubset(requirement_run_columns)
+    assert {"lease_owner", "lease_expires_at", "attempt_count"}.issubset(scoring_run_columns)

@@ -20,7 +20,12 @@ from agents import (
 from application.security_validation import RuntimeSecurityConfig, SecurityValidationError
 from domain import ExecutionContext
 from domain.document import ParsedDocumentBlock, RequirementRunRecord, RequirementRunStatus
-from infrastructure.document_repository import DocumentRepository
+from infrastructure.document_repository import (
+    RUN_LEASE_SECONDS_DEFAULT,
+    RUN_MAX_ATTEMPTS_DEFAULT,
+    DocumentRepository,
+    RunLeaseLostError,
+)
 from providers import ProviderError, ProviderRegistry, ProviderTimeoutError
 
 if TYPE_CHECKING:
@@ -28,6 +33,10 @@ if TYPE_CHECKING:
 
 
 REQUIREMENT_EXTRACTION_OPERATION = "extract_requirements"
+REQUIREMENT_RECOVERY_EXHAUSTED_ERROR_CODE = "requirement_recovery_exhausted"
+REQUIREMENT_RECOVERY_EXHAUSTED_MESSAGE = (
+    "requirement extraction did not finish after repeated recovery attempts"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +46,8 @@ class RequirementExtractionService:
     runtime_security_config: RuntimeSecurityConfig
     dns_resolver: Callable[[str, int | None], Sequence[str]] | None = None
     requirement_agent: RequirementAgentLike | None = None
+    lease_seconds: int = RUN_LEASE_SECONDS_DEFAULT
+    max_attempts: int = RUN_MAX_ATTEMPTS_DEFAULT
 
     def extract_requirements(
         self,
@@ -126,11 +137,14 @@ class RequirementExtractionService:
             if run_record.result_json is not None:
                 return run_record.result_json
             raise RuntimeError("failed requirement run is missing its result payload")
+        lease_owner = _lease_owner()
         if self.document_repository.claim_requirement_run(
             project_id=project_id,
             operation_name=REQUIREMENT_EXTRACTION_OPERATION,
             idempotency_key=effective_idempotency_key,
             request_fingerprint=request_fingerprint,
+            lease_owner=lease_owner,
+            lease_seconds=self.lease_seconds,
         ):
             return self._run_requirement_extraction(
                 agent_input=agent_input,
@@ -138,6 +152,7 @@ class RequirementExtractionService:
                 document_id=document_id,
                 request_fingerprint=request_fingerprint,
                 idempotency_key=effective_idempotency_key,
+                lease_owner=lease_owner,
             )
         return self._wait_for_requirement_run(
             agent_input=agent_input,
@@ -155,6 +170,7 @@ class RequirementExtractionService:
         document_id: str,
         request_fingerprint: str,
         idempotency_key: str,
+        lease_owner: str,
     ) -> dict[str, object]:
         from workflow import extract_requirement_node
 
@@ -185,15 +201,21 @@ class RequirementExtractionService:
                 error_code=error_code,
                 error_message=error_message,
             )
-            self.document_repository.mark_requirement_run_failed(
-                project_id=project_id,
-                operation_name=REQUIREMENT_EXTRACTION_OPERATION,
-                idempotency_key=idempotency_key,
-                request_fingerprint=request_fingerprint,
-                error_code=error_code,
-                error_message=error_message,
-                result_json=failure_result,
-            )
+            try:
+                self.document_repository.mark_requirement_run_failed(
+                    project_id=project_id,
+                    operation_name=REQUIREMENT_EXTRACTION_OPERATION,
+                    idempotency_key=idempotency_key,
+                    request_fingerprint=request_fingerprint,
+                    error_code=error_code,
+                    error_message=error_message,
+                    result_json=failure_result,
+                    lease_owner=lease_owner,
+                )
+            except RunLeaseLostError:
+                # The lease was taken over while this attempt was running, so the run
+                # already belongs to another worker. Surface the original failure.
+                pass
             raise
 
         completed_run = self.document_repository.mark_requirement_run_completed(
@@ -202,6 +224,7 @@ class RequirementExtractionService:
             idempotency_key=idempotency_key,
             request_fingerprint=request_fingerprint,
             result_json=dict(result),
+            lease_owner=lease_owner,
         )
         if completed_run.result_json is None:
             raise RuntimeError("completed requirement run is missing its result payload")
@@ -237,22 +260,58 @@ class RequirementExtractionService:
                 if current_run.result_json is not None:
                     return current_run.result_json
                 raise RuntimeError("failed requirement run is missing its result payload")
-            if (
-                current_run.status is RequirementRunStatus.PENDING
-                and self.document_repository.claim_requirement_run(
+            if current_run.status is RequirementRunStatus.PENDING:
+                pending_owner = _lease_owner()
+                if self.document_repository.claim_requirement_run(
                     project_id=project_id,
                     operation_name=REQUIREMENT_EXTRACTION_OPERATION,
                     idempotency_key=idempotency_key,
                     request_fingerprint=request_fingerprint,
-                )
-            ):
-                return self._run_requirement_extraction(
-                    agent_input=agent_input,
+                    lease_owner=pending_owner,
+                    lease_seconds=self.lease_seconds,
+                ):
+                    return self._run_requirement_extraction(
+                        agent_input=agent_input,
+                        project_id=project_id,
+                        document_id=agent_input.document_id,
+                        request_fingerprint=request_fingerprint,
+                        idempotency_key=idempotency_key,
+                        lease_owner=pending_owner,
+                    )
+            elif current_run.status is RequirementRunStatus.RUNNING:
+                recovery_owner = _lease_owner()
+                if self.document_repository.takeover_requirement_run(
                     project_id=project_id,
-                    document_id=agent_input.document_id,
-                    request_fingerprint=request_fingerprint,
+                    operation_name=REQUIREMENT_EXTRACTION_OPERATION,
                     idempotency_key=idempotency_key,
-                )
+                    request_fingerprint=request_fingerprint,
+                    lease_owner=recovery_owner,
+                    lease_seconds=self.lease_seconds,
+                    max_attempts=self.max_attempts,
+                ):
+                    return self._run_requirement_extraction(
+                        agent_input=agent_input,
+                        project_id=project_id,
+                        document_id=agent_input.document_id,
+                        request_fingerprint=request_fingerprint,
+                        idempotency_key=idempotency_key,
+                        lease_owner=recovery_owner,
+                    )
+                if self.document_repository.fail_requirement_run_after_exhausted_recovery(
+                    project_id=project_id,
+                    operation_name=REQUIREMENT_EXTRACTION_OPERATION,
+                    idempotency_key=idempotency_key,
+                    request_fingerprint=request_fingerprint,
+                    error_code=REQUIREMENT_RECOVERY_EXHAUSTED_ERROR_CODE,
+                    error_message=REQUIREMENT_RECOVERY_EXHAUSTED_MESSAGE,
+                    result_json=_failure_result_json(
+                        agent_input=agent_input,
+                        error_code=REQUIREMENT_RECOVERY_EXHAUSTED_ERROR_CODE,
+                        error_message=REQUIREMENT_RECOVERY_EXHAUSTED_MESSAGE,
+                    ),
+                    max_attempts=self.max_attempts,
+                ):
+                    continue
             if monotonic() >= deadline:
                 raise TimeoutError("requirement extraction is still running")
             sleep(0.1)
@@ -267,6 +326,10 @@ def _normalize_idempotency_key(value: str) -> str:
 
 def _run_id() -> str:
     return f"reqrun_{uuid4().hex}"
+
+
+def _lease_owner() -> str:
+    return f"worker_{uuid4().hex}"
 
 
 def _failure_result_json(

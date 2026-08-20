@@ -6,9 +6,10 @@ import socket
 import sqlite3
 import threading
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import TracebackType
-from typing import Any, cast
+from typing import Any, TypedDict, cast
 
 import pytest
 
@@ -26,6 +27,11 @@ from application import (
     ProviderEndpointConfig,
     RequirementExtractionService,
     RuntimeSecurityConfig,
+)
+from application.requirement_service import (
+    REQUIREMENT_EXTRACTION_OPERATION,
+    REQUIREMENT_RECOVERY_EXHAUSTED_ERROR_CODE,
+    REQUIREMENT_RECOVERY_EXHAUSTED_MESSAGE,
 )
 from application.security_validation import (
     SecurityErrorCode,
@@ -51,6 +57,7 @@ from domain.document import (
     RequirementRunStatus,
 )
 from infrastructure import DocumentRepository
+from infrastructure.document_repository import RunLeaseLostError
 from providers import (
     LLMProvider,
     LLMRequest,
@@ -523,6 +530,118 @@ def test_requirement_extraction_service_only_calls_provider_once_for_concurrent_
     assert len(delegate.requests) == 1
 
 
+def test_requirement_extraction_stays_single_provider_call_under_write_lock_contention(
+    tmp_path: Path,
+) -> None:
+    """Same-key callers plus background writers must not break single-flight extraction.
+
+    The extra threads keep SQLite's database-level write lock busy while the callers
+    race on the claim UPDATE, so this covers the case where losers wait inside the
+    driver's busy handler instead of failing with ``database is locked``.
+    """
+
+    callers = 6
+    loaders = 4
+    context = _execution_context()
+    provider_calls = 0
+    provider_calls_lock = threading.Lock()
+
+    class CountingLLMProvider:
+        provider_name = "counting-llm"
+
+        def generate(self, request: LLMRequest) -> LLMResponse:
+            nonlocal provider_calls
+            with provider_calls_lock:
+                provider_calls += 1
+            return _requirement_response()
+
+    repository = DocumentRepository(tmp_path / "db.sqlite3")
+    _seed_requirement_document(repository, tmp_path)
+    service = RequirementExtractionService(
+        document_repository=repository,
+        provider_registry=_provider_registry(CountingLLMProvider()),
+        runtime_security_config=_runtime_security_config(),
+        dns_resolver=_resolver,
+    )
+
+    barrier = threading.Barrier(callers + loaders)
+    results: list[dict[str, object] | None] = [None] * callers
+    errors: list[BaseException | None] = [None] * (callers + loaders)
+
+    def call(index: int) -> None:
+        try:
+            barrier.wait(timeout=10)
+            results[index] = service.extract_requirements(
+                project_id="project-001",
+                document_id="doc-001",
+                execution_context=context,
+                source_blocks=_requirement_blocks(),
+                model_name="model-a",
+                prompt_version="v1",
+                idempotency_key="req-lock-contention",
+            )
+        except BaseException as exc:  # pragma: no cover - propagated to assertions below
+            errors[index] = exc
+
+    def load(index: int) -> None:
+        try:
+            barrier.wait(timeout=10)
+            for round_index in range(5):
+                key = f"load-key-{index}-{round_index}"
+                fingerprint = f"load-fingerprint-{index}-{round_index}"
+                owner = f"load-owner-{index}"
+                _seed_requirement_run(
+                    repository,
+                    document_id="doc-001",
+                    project_id="project-001",
+                    idempotency_key=key,
+                    request_fingerprint=fingerprint,
+                    run_id=f"load-run-{index}-{round_index}",
+                    status=RequirementRunStatus.PENDING,
+                )
+                assert repository.claim_requirement_run(
+                    project_id="project-001",
+                    operation_name=REQUIREMENT_EXTRACTION_OPERATION,
+                    idempotency_key=key,
+                    request_fingerprint=fingerprint,
+                    lease_owner=owner,
+                )
+                repository.mark_requirement_run_completed(
+                    project_id="project-001",
+                    operation_name=REQUIREMENT_EXTRACTION_OPERATION,
+                    idempotency_key=key,
+                    request_fingerprint=fingerprint,
+                    result_json={"requirements": [], "worker": index},
+                    lease_owner=owner,
+                )
+        except BaseException as exc:  # pragma: no cover - propagated to assertions below
+            errors[callers + index] = exc
+
+    threads = [threading.Thread(target=call, args=(index,)) for index in range(callers)]
+    threads.extend(threading.Thread(target=load, args=(index,)) for index in range(loaders))
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+
+    assert all(not thread.is_alive() for thread in threads)
+    assert not any(isinstance(error, sqlite3.OperationalError) for error in errors)
+    assert errors == [None] * (callers + loaders)
+    assert provider_calls == 1
+    assert all(result is not None for result in results)
+    assert all(cast(dict[str, object], result)["status"] == "completed" for result in results)
+    serialized = {json.dumps(result, ensure_ascii=False, sort_keys=True) for result in results}
+    assert len(serialized) == 1
+
+    stored = repository.get_requirement_run(
+        project_id="project-001",
+        operation_name=REQUIREMENT_EXTRACTION_OPERATION,
+        idempotency_key="req-lock-contention",
+    )
+    assert stored is not None
+    assert stored.status is RequirementRunStatus.COMPLETED
+
+
 def test_delete_document_removes_requirement_runs_and_keeps_other_documents(
     tmp_path: Path,
 ) -> None:
@@ -767,3 +886,461 @@ def test_requirement_extraction_service_maps_failure_payloads(
     assert failed_result["error_code"] == expected_code
     assert failed_result["error_message"] == expected_message
     assert str(exc) not in json.dumps(failed_result, ensure_ascii=False)
+
+
+_REQ_LEASE_KEY = "req-lease-key"
+_REQ_LEASE_FINGERPRINT = "req-lease-fingerprint"
+_REQ_LEASE_RUN_ID = "reqrun-lease"
+
+
+class _FirstCallBlockingLLMProvider:
+    """Blocks only its first call so a second worker can finish while the first hangs."""
+
+    def __init__(
+        self,
+        *,
+        response: LLMResponse,
+        started: threading.Event,
+        release: threading.Event,
+    ) -> None:
+        self._response = response
+        self._started = started
+        self._release = release
+        self._lock = threading.Lock()
+        self.requests: list[LLMRequest] = []
+
+    @property
+    def provider_name(self) -> str:
+        return "first-call-blocking-llm"
+
+    def generate(self, request: LLMRequest) -> LLMResponse:
+        with self._lock:
+            self.requests.append(request)
+            is_first_call = len(self.requests) == 1
+        if is_first_call:
+            self._started.set()
+            assert self._release.wait(5), "provider release event was not set"
+        return self._response
+
+
+def _recovery_requirement_service(
+    repository: DocumentRepository,
+    provider: LLMProvider,
+    *,
+    lease_seconds: int,
+    max_attempts: int,
+) -> RequirementExtractionService:
+    return RequirementExtractionService(
+        document_repository=repository,
+        provider_registry=_provider_registry(provider),
+        runtime_security_config=_runtime_security_config(),
+        dns_resolver=_resolver,
+        lease_seconds=lease_seconds,
+        max_attempts=max_attempts,
+    )
+
+
+def _seed_pending_requirement_run(
+    repository: DocumentRepository,
+    *,
+    project_id: str = "project-001",
+    document_id: str = "doc-001",
+) -> None:
+    repository.insert_requirement_run_if_absent(
+        RequirementRunRecord(
+            run_id=_REQ_LEASE_RUN_ID,
+            project_id=project_id,
+            document_id=document_id,
+            operation_name=REQUIREMENT_EXTRACTION_OPERATION,
+            idempotency_key=_REQ_LEASE_KEY,
+            request_fingerprint=_REQ_LEASE_FINGERPRINT,
+            status=RequirementRunStatus.PENDING,
+        )
+    )
+
+
+class _RequirementLeaseKeys(TypedDict):
+    """Idempotency coordinates shared by every lease call in these tests."""
+
+    project_id: str
+    operation_name: str
+    idempotency_key: str
+    request_fingerprint: str
+
+
+def _requirement_lease_keys(*, project_id: str = "project-001") -> _RequirementLeaseKeys:
+    return {
+        "project_id": project_id,
+        "operation_name": REQUIREMENT_EXTRACTION_OPERATION,
+        "idempotency_key": _REQ_LEASE_KEY,
+        "request_fingerprint": _REQ_LEASE_FINGERPRINT,
+    }
+
+
+def _requirement_lease_row(
+    repository: DocumentRepository,
+) -> tuple[str, str | None, str | None, int]:
+    with sqlite3.connect(repository.db_path) as connection:
+        row = connection.execute(
+            """
+            SELECT status, lease_owner, lease_expires_at, attempt_count
+            FROM requirement_runs
+            WHERE idempotency_key = ?
+            """,
+            (_REQ_LEASE_KEY,),
+        ).fetchone()
+    assert row is not None
+    return (str(row[0]), row[1], row[2], int(row[3]))
+
+
+def _requirement_lease_result_json(
+    *,
+    status: RequirementRunStatus = RequirementRunStatus.COMPLETED,
+    error_code: str | None = None,
+    error_message: str | None = None,
+) -> dict[str, object]:
+    return {
+        "requirements": [],
+        "validation_issues": [],
+        "status": status.value,
+        "error_code": error_code,
+        "error_message": error_message,
+        "run_metadata": {
+            "model_name": "model-a",
+            "prompt_version": "v1",
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "latency_ms": 0,
+        },
+    }
+
+
+def _stored_requirement_lease_run(
+    repository: DocumentRepository,
+) -> RequirementRunRecord | None:
+    return repository.get_requirement_run(
+        project_id="project-001",
+        operation_name=REQUIREMENT_EXTRACTION_OPERATION,
+        idempotency_key=_REQ_LEASE_KEY,
+    )
+
+
+def _set_requirement_document_status(
+    repository: DocumentRepository,
+    status: DocumentStatus,
+) -> None:
+    with sqlite3.connect(repository.db_path) as connection:
+        connection.execute(
+            "UPDATE documents SET status = ? WHERE document_id = ?",
+            (status.value, "doc-001"),
+        )
+
+
+def _extract_lease_requirements(
+    service: RequirementExtractionService,
+) -> dict[str, object]:
+    return service.extract_requirements(
+        project_id="project-001",
+        document_id="doc-001",
+        execution_context=_execution_context(),
+        source_blocks=_requirement_blocks(),
+        model_name="model-a",
+        prompt_version="v1",
+        idempotency_key="req-lease-service",
+        max_retries=0,
+    )
+
+
+def test_running_requirement_lease_is_not_taken_over_before_expiry(tmp_path: Path) -> None:
+    repository = DocumentRepository(tmp_path / "db.sqlite3")
+    _seed_requirement_document(repository, tmp_path)
+    _seed_pending_requirement_run(repository)
+
+    assert repository.claim_requirement_run(
+        **_requirement_lease_keys(),
+        lease_owner="worker-a",
+        lease_seconds=300,
+    )
+    assert not repository.takeover_requirement_run(
+        **_requirement_lease_keys(),
+        lease_owner="worker-b",
+        lease_seconds=300,
+        max_attempts=3,
+    )
+    assert not repository.fail_requirement_run_after_exhausted_recovery(
+        **_requirement_lease_keys(),
+        error_code=REQUIREMENT_RECOVERY_EXHAUSTED_ERROR_CODE,
+        error_message="unused",
+        max_attempts=1,
+    )
+
+    status, owner, expires_at, attempts = _requirement_lease_row(repository)
+    assert status == RequirementRunStatus.RUNNING.value
+    assert owner == "worker-a"
+    assert expires_at is not None
+    assert attempts == 1
+
+
+def test_expired_requirement_lease_is_taken_over_by_exactly_one_worker(tmp_path: Path) -> None:
+    repository = DocumentRepository(tmp_path / "db.sqlite3")
+    _seed_requirement_document(repository, tmp_path)
+    _seed_pending_requirement_run(repository)
+    assert repository.claim_requirement_run(
+        **_requirement_lease_keys(),
+        lease_owner="worker-a",
+        lease_seconds=0,
+    )
+    contenders = ["worker-b", "worker-c", "worker-d", "worker-e"]
+
+    def _takeover(owner: str) -> bool:
+        return repository.takeover_requirement_run(
+            **_requirement_lease_keys(),
+            lease_owner=owner,
+            lease_seconds=300,
+            max_attempts=3,
+        )
+
+    with ThreadPoolExecutor(max_workers=len(contenders)) as executor:
+        results = list(executor.map(_takeover, contenders))
+
+    assert results.count(True) == 1
+    status, owner, expires_at, attempts = _requirement_lease_row(repository)
+    assert status == RequirementRunStatus.RUNNING.value
+    assert owner in contenders
+    assert expires_at is not None
+    assert attempts == 2
+
+
+def test_stale_requirement_worker_cannot_overwrite_after_takeover(tmp_path: Path) -> None:
+    repository = DocumentRepository(tmp_path / "db.sqlite3")
+    _seed_requirement_document(repository, tmp_path)
+    _seed_pending_requirement_run(repository)
+    assert repository.claim_requirement_run(
+        **_requirement_lease_keys(),
+        lease_owner="worker-a",
+        lease_seconds=0,
+    )
+    assert repository.takeover_requirement_run(
+        **_requirement_lease_keys(),
+        lease_owner="worker-b",
+        lease_seconds=300,
+        max_attempts=3,
+    )
+
+    with pytest.raises(RunLeaseLostError):
+        repository.mark_requirement_run_completed(
+            **_requirement_lease_keys(),
+            result_json=_requirement_lease_result_json(),
+            lease_owner="worker-a",
+        )
+    with pytest.raises(RunLeaseLostError):
+        repository.mark_requirement_run_failed(
+            **_requirement_lease_keys(),
+            error_code="stale_worker",
+            error_message="stale worker must not win",
+            lease_owner="worker-a",
+        )
+
+    status, owner, expires_at, attempts = _requirement_lease_row(repository)
+    assert (status, owner, attempts) == (RequirementRunStatus.RUNNING.value, "worker-b", 2)
+    assert expires_at is not None
+    stored = _stored_requirement_lease_run(repository)
+    assert stored is not None
+    assert stored.result_json is None
+    assert stored.error_code is None
+
+
+def test_requirement_run_replays_stable_result_after_takeover(tmp_path: Path) -> None:
+    repository = DocumentRepository(tmp_path / "db.sqlite3")
+    _seed_requirement_document(repository, tmp_path)
+    _seed_pending_requirement_run(repository)
+    assert repository.claim_requirement_run(
+        **_requirement_lease_keys(),
+        lease_owner="worker-a",
+        lease_seconds=0,
+    )
+    assert repository.takeover_requirement_run(
+        **_requirement_lease_keys(),
+        lease_owner="worker-b",
+        lease_seconds=300,
+        max_attempts=3,
+    )
+    payload = _requirement_lease_result_json()
+
+    completed = repository.mark_requirement_run_completed(
+        **_requirement_lease_keys(),
+        result_json=payload,
+        lease_owner="worker-b",
+    )
+
+    assert completed.status is RequirementRunStatus.COMPLETED
+    status, owner, expires_at, attempts = _requirement_lease_row(repository)
+    assert status == RequirementRunStatus.COMPLETED.value
+    assert owner is None
+    assert expires_at is None
+    assert attempts == 2
+    first_replay = _stored_requirement_lease_run(repository)
+    second_replay = _stored_requirement_lease_run(repository)
+    assert first_replay is not None
+    assert second_replay is not None
+    assert first_replay.result_json == payload
+    assert second_replay.result_json == payload
+
+
+def test_exhausted_requirement_recovery_fails_once_and_replays(tmp_path: Path) -> None:
+    repository = DocumentRepository(tmp_path / "db.sqlite3")
+    _seed_requirement_document(repository, tmp_path)
+    _seed_pending_requirement_run(repository)
+    assert repository.claim_requirement_run(
+        **_requirement_lease_keys(),
+        lease_owner="worker-a",
+        lease_seconds=0,
+    )
+    failure_payload = _requirement_lease_result_json(
+        status=RequirementRunStatus.FAILED,
+        error_code=REQUIREMENT_RECOVERY_EXHAUSTED_ERROR_CODE,
+        error_message=REQUIREMENT_RECOVERY_EXHAUSTED_MESSAGE,
+    )
+
+    assert repository.fail_requirement_run_after_exhausted_recovery(
+        **_requirement_lease_keys(),
+        error_code=REQUIREMENT_RECOVERY_EXHAUSTED_ERROR_CODE,
+        error_message=REQUIREMENT_RECOVERY_EXHAUSTED_MESSAGE,
+        result_json=failure_payload,
+        max_attempts=1,
+    )
+    assert not repository.fail_requirement_run_after_exhausted_recovery(
+        **_requirement_lease_keys(),
+        error_code=REQUIREMENT_RECOVERY_EXHAUSTED_ERROR_CODE,
+        error_message=REQUIREMENT_RECOVERY_EXHAUSTED_MESSAGE,
+        result_json=failure_payload,
+        max_attempts=1,
+    )
+
+    status, owner, expires_at, attempts = _requirement_lease_row(repository)
+    assert status == RequirementRunStatus.FAILED.value
+    assert owner is None
+    assert expires_at is None
+    assert attempts == 1
+    stored = _stored_requirement_lease_run(repository)
+    assert stored is not None
+    assert stored.error_code == REQUIREMENT_RECOVERY_EXHAUSTED_ERROR_CODE
+    assert stored.error_message == REQUIREMENT_RECOVERY_EXHAUSTED_MESSAGE
+    assert stored.result_json == failure_payload
+
+
+def test_requirement_lease_keeps_project_and_soft_delete_semantics(tmp_path: Path) -> None:
+    repository = DocumentRepository(tmp_path / "db.sqlite3")
+    _seed_requirement_document(repository, tmp_path)
+    _seed_pending_requirement_run(repository)
+    assert repository.claim_requirement_run(
+        **_requirement_lease_keys(),
+        lease_owner="worker-a",
+        lease_seconds=0,
+    )
+
+    assert not repository.takeover_requirement_run(
+        **_requirement_lease_keys(project_id="project-002"),
+        lease_owner="worker-b",
+        lease_seconds=300,
+        max_attempts=3,
+    )
+
+    _set_requirement_document_status(repository, DocumentStatus.DELETED)
+    assert repository.takeover_requirement_run(
+        **_requirement_lease_keys(),
+        lease_owner="worker-b",
+        lease_seconds=0,
+        max_attempts=3,
+    )
+    assert (
+        repository.get_requirement_run_by_run_id(
+            project_id="project-001",
+            run_id=_REQ_LEASE_RUN_ID,
+        )
+        is None
+    )
+    assert _stored_requirement_lease_run(repository) is not None
+    assert repository.delete_document(project_id="project-001", document_id="doc-001") is None
+
+    _set_requirement_document_status(repository, DocumentStatus.PARSED)
+    assert repository.delete_document(project_id="project-001", document_id="doc-001") is not None
+    assert _stored_requirement_lease_run(repository) is None
+    assert not repository.takeover_requirement_run(
+        **_requirement_lease_keys(),
+        lease_owner="worker-c",
+        lease_seconds=300,
+        max_attempts=3,
+    )
+
+
+def test_requirement_service_recovers_expired_lease_and_fences_stale_worker(
+    tmp_path: Path,
+) -> None:
+    repository = DocumentRepository(tmp_path / "db.sqlite3")
+    _seed_requirement_document(repository, tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+    provider = _FirstCallBlockingLLMProvider(
+        response=_requirement_response(),
+        started=started,
+        release=release,
+    )
+    service = _recovery_requirement_service(
+        repository,
+        provider,
+        lease_seconds=0,
+        max_attempts=3,
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        stale = executor.submit(_extract_lease_requirements, service)
+        assert started.wait(5), "stale worker never reached the provider call"
+        recovered = _extract_lease_requirements(service)
+        release.set()
+        with pytest.raises(RunLeaseLostError):
+            stale.result(timeout=5)
+
+    assert recovered["status"] == RequirementRunStatus.COMPLETED.value
+    assert recovered["error_code"] is None
+    assert len(provider.requests) == 2
+    assert _extract_lease_requirements(service) == recovered
+    assert len(provider.requests) == 2
+
+
+def test_requirement_service_fails_stably_when_recovery_attempts_are_exhausted(
+    tmp_path: Path,
+) -> None:
+    repository = DocumentRepository(tmp_path / "db.sqlite3")
+    _seed_requirement_document(repository, tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+    provider = _FirstCallBlockingLLMProvider(
+        response=_requirement_response(),
+        started=started,
+        release=release,
+    )
+    service = _recovery_requirement_service(
+        repository,
+        provider,
+        lease_seconds=0,
+        max_attempts=1,
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        stale = executor.submit(_extract_lease_requirements, service)
+        assert started.wait(5), "stale worker never reached the provider call"
+        exhausted = _extract_lease_requirements(service)
+        release.set()
+        with pytest.raises(RunLeaseLostError):
+            stale.result(timeout=5)
+
+    assert exhausted == _requirement_lease_result_json(
+        status=RequirementRunStatus.FAILED,
+        error_code=REQUIREMENT_RECOVERY_EXHAUSTED_ERROR_CODE,
+        error_message=REQUIREMENT_RECOVERY_EXHAUSTED_MESSAGE,
+    )
+    assert len(provider.requests) == 1
+    assert _extract_lease_requirements(service) == exhausted
+    assert len(provider.requests) == 1

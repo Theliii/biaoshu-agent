@@ -26,7 +26,26 @@ from domain.document import (
     ScoringRunView,
 )
 
-from .migrations import migrate_database
+from .migrations import SQLITE_BUSY_TIMEOUT_SECONDS, migrate_database
+
+RUN_LEASE_SECONDS_DEFAULT = 300
+RUN_MAX_ATTEMPTS_DEFAULT = 3
+
+
+class RunLeaseLostError(RuntimeError):
+    """Raised when a worker tries to finish a run it no longer holds the lease for.
+
+    A stale worker whose lease expired must not overwrite the state produced by the
+    worker that took the run over, so the terminal UPDATE is fenced on ``lease_owner``
+    and a rejected write surfaces as this error instead of silently returning the
+    winner's row.
+    """
+
+
+def _lease_modifier(lease_seconds: int) -> str:
+    if lease_seconds < 0:
+        raise ValueError("lease_seconds must not be negative")
+    return f"+{lease_seconds} seconds"
 
 
 class DocumentRepository:
@@ -287,12 +306,17 @@ class DocumentRepository:
         operation_name: str,
         idempotency_key: str,
         request_fingerprint: str,
+        lease_owner: str,
+        lease_seconds: int = RUN_LEASE_SECONDS_DEFAULT,
     ) -> bool:
         with self._connect() as connection:
             cursor = connection.execute(
                 """
                 UPDATE requirement_runs
                 SET status = ?,
+                    lease_owner = ?,
+                    lease_expires_at = datetime('now', ?),
+                    attempt_count = attempt_count + 1,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE project_id = ?
                   AND operation_name = ?
@@ -302,11 +326,108 @@ class DocumentRepository:
                 """,
                 (
                     RequirementRunStatus.RUNNING.value,
+                    lease_owner,
+                    _lease_modifier(lease_seconds),
                     project_id,
                     operation_name,
                     idempotency_key,
                     request_fingerprint,
                     RequirementRunStatus.PENDING.value,
+                ),
+            )
+        return cursor.rowcount > 0
+
+    def takeover_requirement_run(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+        lease_owner: str,
+        lease_seconds: int = RUN_LEASE_SECONDS_DEFAULT,
+        max_attempts: int = RUN_MAX_ATTEMPTS_DEFAULT,
+    ) -> bool:
+        """Atomically take over a RUNNING run whose lease expired.
+
+        The whole decision lives in one conditional UPDATE, so with N concurrent
+        workers only the one that observes the pre-takeover lease wins.
+        """
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE requirement_runs
+                SET lease_owner = ?,
+                    lease_expires_at = datetime('now', ?),
+                    attempt_count = attempt_count + 1,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND request_fingerprint = ?
+                  AND status = ?
+                  AND lease_owner IS NOT NULL
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at <= datetime('now')
+                  AND attempt_count < ?
+                """,
+                (
+                    lease_owner,
+                    _lease_modifier(lease_seconds),
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    RequirementRunStatus.RUNNING.value,
+                    max_attempts,
+                ),
+            )
+        return cursor.rowcount > 0
+
+    def fail_requirement_run_after_exhausted_recovery(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+        error_code: str,
+        error_message: str,
+        result_json: dict[str, object] | None = None,
+        max_attempts: int = RUN_MAX_ATTEMPTS_DEFAULT,
+    ) -> bool:
+        """Move an expired RUNNING run with no retries left to a stable FAILED state."""
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE requirement_runs
+                SET status = ?,
+                    result_json = ?,
+                    error_code = ?,
+                    error_message = ?,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND request_fingerprint = ?
+                  AND status = ?
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at <= datetime('now')
+                  AND attempt_count >= ?
+                """,
+                (
+                    RequirementRunStatus.FAILED.value,
+                    _json_payload(result_json),
+                    error_code,
+                    error_message,
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    RequirementRunStatus.RUNNING.value,
+                    max_attempts,
                 ),
             )
         return cursor.rowcount > 0
@@ -319,20 +440,25 @@ class DocumentRepository:
         idempotency_key: str,
         request_fingerprint: str,
         result_json: dict[str, object],
+        lease_owner: str,
     ) -> RequirementRunRecord:
         with self._connect() as connection:
-            connection.execute(
+            cursor = connection.execute(
                 """
                 UPDATE requirement_runs
                 SET status = ?,
                     result_json = ?,
                     error_code = NULL,
                     error_message = NULL,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE project_id = ?
                   AND operation_name = ?
                   AND idempotency_key = ?
                   AND request_fingerprint = ?
+                  AND status = ?
+                  AND lease_owner = ?
                 """,
                 (
                     RequirementRunStatus.COMPLETED.value,
@@ -341,8 +467,12 @@ class DocumentRepository:
                     operation_name,
                     idempotency_key,
                     request_fingerprint,
+                    RequirementRunStatus.RUNNING.value,
+                    lease_owner,
                 ),
             )
+            if cursor.rowcount == 0:
+                raise RunLeaseLostError("requirement run lease is no longer held")
             row = connection.execute(
                 """
                 SELECT * FROM requirement_runs
@@ -363,21 +493,26 @@ class DocumentRepository:
         request_fingerprint: str,
         error_code: str,
         error_message: str,
+        lease_owner: str,
         result_json: dict[str, object] | None = None,
     ) -> RequirementRunRecord:
         with self._connect() as connection:
-            connection.execute(
+            cursor = connection.execute(
                 """
                 UPDATE requirement_runs
                 SET status = ?,
                     result_json = ?,
                     error_code = ?,
                     error_message = ?,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE project_id = ?
                   AND operation_name = ?
                   AND idempotency_key = ?
                   AND request_fingerprint = ?
+                  AND status = ?
+                  AND lease_owner = ?
                 """,
                 (
                     RequirementRunStatus.FAILED.value,
@@ -388,8 +523,12 @@ class DocumentRepository:
                     operation_name,
                     idempotency_key,
                     request_fingerprint,
+                    RequirementRunStatus.RUNNING.value,
+                    lease_owner,
                 ),
             )
+            if cursor.rowcount == 0:
+                raise RunLeaseLostError("requirement run lease is no longer held")
             row = connection.execute(
                 """
                 SELECT * FROM requirement_runs
@@ -520,12 +659,17 @@ class DocumentRepository:
         operation_name: str,
         idempotency_key: str,
         request_fingerprint: str,
+        lease_owner: str,
+        lease_seconds: int = RUN_LEASE_SECONDS_DEFAULT,
     ) -> bool:
         with self._connect() as connection:
             cursor = connection.execute(
                 """
                 UPDATE scoring_runs
                 SET status = ?,
+                    lease_owner = ?,
+                    lease_expires_at = datetime('now', ?),
+                    attempt_count = attempt_count + 1,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE project_id = ?
                   AND operation_name = ?
@@ -535,11 +679,104 @@ class DocumentRepository:
                 """,
                 (
                     ScoringRunStatus.RUNNING.value,
+                    lease_owner,
+                    _lease_modifier(lease_seconds),
                     project_id,
                     operation_name,
                     idempotency_key,
                     request_fingerprint,
                     ScoringRunStatus.PENDING.value,
+                ),
+            )
+        return cursor.rowcount > 0
+
+    def takeover_scoring_run(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+        lease_owner: str,
+        lease_seconds: int = RUN_LEASE_SECONDS_DEFAULT,
+        max_attempts: int = RUN_MAX_ATTEMPTS_DEFAULT,
+    ) -> bool:
+        """Atomically take over a RUNNING run whose lease expired."""
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE scoring_runs
+                SET lease_owner = ?,
+                    lease_expires_at = datetime('now', ?),
+                    attempt_count = attempt_count + 1,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND request_fingerprint = ?
+                  AND status = ?
+                  AND lease_owner IS NOT NULL
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at <= datetime('now')
+                  AND attempt_count < ?
+                """,
+                (
+                    lease_owner,
+                    _lease_modifier(lease_seconds),
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    ScoringRunStatus.RUNNING.value,
+                    max_attempts,
+                ),
+            )
+        return cursor.rowcount > 0
+
+    def fail_scoring_run_after_exhausted_recovery(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+        error_code: str,
+        error_message: str,
+        result_json: dict[str, object] | None = None,
+        max_attempts: int = RUN_MAX_ATTEMPTS_DEFAULT,
+    ) -> bool:
+        """Move an expired RUNNING run with no retries left to a stable FAILED state."""
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE scoring_runs
+                SET status = ?,
+                    result_json = ?,
+                    error_code = ?,
+                    error_message = ?,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND request_fingerprint = ?
+                  AND status = ?
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at <= datetime('now')
+                  AND attempt_count >= ?
+                """,
+                (
+                    ScoringRunStatus.FAILED.value,
+                    _json_payload(result_json),
+                    error_code,
+                    error_message,
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    ScoringRunStatus.RUNNING.value,
+                    max_attempts,
                 ),
             )
         return cursor.rowcount > 0
@@ -552,21 +789,25 @@ class DocumentRepository:
         idempotency_key: str,
         request_fingerprint: str,
         result_json: dict[str, object],
+        lease_owner: str,
     ) -> ScoringRunRecord:
         with self._connect() as connection:
-            connection.execute(
+            cursor = connection.execute(
                 """
                 UPDATE scoring_runs
                 SET status = ?,
                     result_json = ?,
                     error_code = NULL,
                     error_message = NULL,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE project_id = ?
                   AND operation_name = ?
                   AND idempotency_key = ?
                   AND request_fingerprint = ?
                   AND status = ?
+                  AND lease_owner = ?
                 """,
                 (
                     ScoringRunStatus.COMPLETED.value,
@@ -576,8 +817,11 @@ class DocumentRepository:
                     idempotency_key,
                     request_fingerprint,
                     ScoringRunStatus.RUNNING.value,
+                    lease_owner,
                 ),
             )
+            if cursor.rowcount == 0:
+                raise RunLeaseLostError("scoring run lease is no longer held")
             row = connection.execute(
                 """
                 SELECT * FROM scoring_runs
@@ -598,22 +842,26 @@ class DocumentRepository:
         request_fingerprint: str,
         error_code: str,
         error_message: str,
+        lease_owner: str,
         result_json: dict[str, object] | None = None,
     ) -> ScoringRunRecord:
         with self._connect() as connection:
-            connection.execute(
+            cursor = connection.execute(
                 """
                 UPDATE scoring_runs
                 SET status = ?,
                     result_json = ?,
                     error_code = ?,
                     error_message = ?,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE project_id = ?
                   AND operation_name = ?
                   AND idempotency_key = ?
                   AND request_fingerprint = ?
                   AND status = ?
+                  AND lease_owner = ?
                 """,
                 (
                     ScoringRunStatus.FAILED.value,
@@ -625,8 +873,11 @@ class DocumentRepository:
                     idempotency_key,
                     request_fingerprint,
                     ScoringRunStatus.RUNNING.value,
+                    lease_owner,
                 ),
             )
+            if cursor.rowcount == 0:
+                raise RunLeaseLostError("scoring run lease is no longer held")
             row = connection.execute(
                 """
                 SELECT * FROM scoring_runs
@@ -922,7 +1173,17 @@ class DocumentRepository:
         return existing
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.db_path)
+        """Open a short-lived connection with an explicit lock-wait budget.
+
+        Concurrent workers contend on a single database file, and SQLite serializes
+        writers with a database-level lock. Every transaction in this repository is a
+        handful of statements with no I/O in between, so a loser only has to wait for
+        the current writer to commit; ``timeout`` hands that wait to SQLite's busy
+        handler. The wait deliberately stays inside the driver: claim, takeover and the
+        terminal write-backs are conditional single-statement UPDATEs, so no retry layer
+        is wrapped around them, and no lock wait ever spans an LLM/Provider call.
+        """
+        connection = sqlite3.connect(self.db_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         return connection

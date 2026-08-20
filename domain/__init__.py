@@ -2,6 +2,7 @@
 
 from .context import ExecutionContext, PolicyAuditMetadata, RetentionPolicy
 from .document import (
+    SCORING_RUBRIC_VERSION,
     BoundingBox,
     DocumentFileType,
     DocumentRecord,
@@ -48,6 +49,7 @@ from .types import (
 )
 
 __all__ = [
+    "SCORING_RUBRIC_VERSION",
     "BoundingBox",
     "DataLevel",
     "DeploymentMode",

@@ -5,9 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from time import monotonic, sleep
+from typing import NoReturn
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -16,12 +17,11 @@ from agents import (
     REQUIREMENT_MAX_RETRIES,
     REQUIREMENT_MAX_TIMEOUT_SECONDS,
     DocumentBlock,
-    RequirementOutputEnvelope,
+    RequirementItem,
     ScoreItem,
     ScoringAgent,
     ScoringAgentErrorCode,
     ScoringAgentInput,
-    ScoringAgentResult,
     ScoringRunMetadata,
     TableReference,
 )
@@ -31,6 +31,7 @@ from agents import (
 )
 from application.security_validation import RuntimeSecurityConfig, SecurityValidationError
 from domain import (
+    SCORING_RUBRIC_VERSION,
     ExecutionContext,
     ScoringResult,
     ScoringResultItem,
@@ -46,18 +47,35 @@ from domain.document import (
     ScoringRunStatus,
     ScoringRunView,
 )
-from infrastructure.document_repository import DocumentRepository
+from infrastructure.document_repository import (
+    RUN_LEASE_SECONDS_DEFAULT,
+    RUN_MAX_ATTEMPTS_DEFAULT,
+    DocumentRepository,
+    RunLeaseLostError,
+)
 from providers import ProviderError, ProviderRegistry, ProviderTimeoutError
 
 SCORING_EXTRACTION_OPERATION = "extract_scoring"
 SCORING_INVALID_RESULT_ERROR_CODE = "scoring_invalid_result"
 SCORING_INVALID_RESULT_MESSAGE = "Scoring extraction returned an invalid result."
+SCORING_RECOVERY_EXHAUSTED_ERROR_CODE = "scoring_recovery_exhausted"
+SCORING_RECOVERY_EXHAUSTED_MESSAGE = (
+    "scoring extraction did not finish after repeated recovery attempts"
+)
 
 
 class ScoringExtractionError(RuntimeError):
     def __init__(self, error_code: str, message: str) -> None:
         super().__init__(message)
         self.error_code = error_code
+
+
+class _PersistedRequirements(BaseModel):
+    """Requirement items as persisted by ``RequirementExtractionService``."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    requirements: tuple[RequirementItem, ...]
 
 
 class _WorkflowScoringResult(BaseModel):
@@ -77,6 +95,8 @@ class ScoringExtractionService:
     runtime_security_config: RuntimeSecurityConfig
     dns_resolver: Callable[[str, int | None], Sequence[str]] | None = None
     scoring_agent: ScoringAgent | None = None
+    lease_seconds: int = RUN_LEASE_SECONDS_DEFAULT
+    max_attempts: int = RUN_MAX_ATTEMPTS_DEFAULT
 
     def extract_scoring(
         self,
@@ -171,11 +191,14 @@ class ScoringExtractionService:
             return self._result_from_result_json(run_record.result_json).model_dump(mode="json")
         if run_record.status is ScoringRunStatus.FAILED:
             return self._result_from_result_json(run_record.result_json).model_dump(mode="json")
+        lease_owner = _lease_owner()
         if self.document_repository.claim_scoring_run(
             project_id=project_id,
             operation_name=SCORING_EXTRACTION_OPERATION,
             idempotency_key=effective_idempotency_key,
             request_fingerprint=request_fingerprint,
+            lease_owner=lease_owner,
+            lease_seconds=self.lease_seconds,
         ):
             return self._run_scoring_extraction(
                 agent_input=agent_input,
@@ -184,9 +207,12 @@ class ScoringExtractionService:
                 scoring_run_id=run_record.run_id,
                 request_fingerprint=request_fingerprint,
                 idempotency_key=effective_idempotency_key,
+                lease_owner=lease_owner,
             )
         return self._wait_for_scoring_run(
+            agent_input=agent_input,
             project_id=project_id,
+            requirement_run_id=requirement_run_id,
             request_fingerprint=request_fingerprint,
             idempotency_key=effective_idempotency_key,
             deadline=monotonic() + max(timeout_seconds, 1.0),
@@ -246,7 +272,7 @@ class ScoringExtractionService:
         document_id: str,
         result_json: dict[str, object],
     ) -> tuple[list[DocumentBlock], list[TableReference]]:
-        requirement_envelope = RequirementOutputEnvelope.model_validate(
+        requirement_envelope = _PersistedRequirements.model_validate(
             {"requirements": result_json.get("requirements")}
         )
         source_blocks: list[DocumentBlock] = []
@@ -330,6 +356,7 @@ class ScoringExtractionService:
         scoring_run_id: str,
         request_fingerprint: str,
         idempotency_key: str,
+        lease_owner: str,
     ) -> dict[str, object]:
         from workflow import extract_scoring_node
 
@@ -361,15 +388,22 @@ class ScoringExtractionService:
                 error_code=error_code,
                 error_message=error_message,
             )
-            self.document_repository.mark_scoring_run_failed(
-                project_id=project_id,
-                operation_name=SCORING_EXTRACTION_OPERATION,
-                idempotency_key=idempotency_key,
-                request_fingerprint=request_fingerprint,
-                error_code=error_code,
-                error_message=error_message,
-                result_json=failure_payload,
-            )
+            try:
+                self.document_repository.mark_scoring_run_failed(
+                    project_id=project_id,
+                    operation_name=SCORING_EXTRACTION_OPERATION,
+                    idempotency_key=idempotency_key,
+                    request_fingerprint=request_fingerprint,
+                    error_code=error_code,
+                    error_message=error_message,
+                    result_json=failure_payload,
+                    lease_owner=lease_owner,
+                )
+            except RunLeaseLostError:
+                # The lease was taken over while this attempt was running, so the run
+                # already belongs to another worker. Surface the original failure
+                # instead of overwriting the new owner's state.
+                pass
             raise ScoringExtractionError(error_code, error_message) from None
 
         try:
@@ -377,41 +411,43 @@ class ScoringExtractionService:
                 _workflow_result_payload(result)
             )
         except ValidationError:
-            invalid_result = _failed_scoring_result(
+            self._fail_invalid_scoring_result(
+                project_id=project_id,
                 scoring_run_id=scoring_run_id,
                 requirement_run_id=requirement_run_id,
                 document_id=agent_input.document_id,
-                error_code=SCORING_INVALID_RESULT_ERROR_CODE,
-                error_message=SCORING_INVALID_RESULT_MESSAGE,
-            )
-            self.document_repository.mark_scoring_run_failed(
-                project_id=project_id,
-                operation_name=SCORING_EXTRACTION_OPERATION,
-                idempotency_key=idempotency_key,
                 request_fingerprint=request_fingerprint,
-                error_code=SCORING_INVALID_RESULT_ERROR_CODE,
-                error_message=SCORING_INVALID_RESULT_MESSAGE,
-                result_json=invalid_result.model_dump(mode="json"),
+                idempotency_key=idempotency_key,
+                lease_owner=lease_owner,
             )
-            raise ScoringExtractionError(
-                SCORING_INVALID_RESULT_ERROR_CODE, SCORING_INVALID_RESULT_MESSAGE
-            ) from None
 
         agent_status = AgentScoringRunStatus(str(workflow_result.scoring_status.value))
         agent_error_code = workflow_result.scoring_error_code
         if agent_status in {AgentScoringRunStatus.OK, AgentScoringRunStatus.PARTIAL}:
-            public_result = _public_scoring_result_from_workflow_result(
-                scoring_run_id=scoring_run_id,
-                requirement_run_id=requirement_run_id,
-                document_id=agent_input.document_id,
-                workflow_result=workflow_result,
-            )
+            try:
+                public_result = _public_scoring_result_from_workflow_result(
+                    scoring_run_id=scoring_run_id,
+                    requirement_run_id=requirement_run_id,
+                    document_id=agent_input.document_id,
+                    workflow_result=workflow_result,
+                )
+            except ValidationError:
+                self._fail_invalid_scoring_result(
+                    project_id=project_id,
+                    scoring_run_id=scoring_run_id,
+                    requirement_run_id=requirement_run_id,
+                    document_id=agent_input.document_id,
+                    request_fingerprint=request_fingerprint,
+                    idempotency_key=idempotency_key,
+                    lease_owner=lease_owner,
+                )
             completed_run = self.document_repository.mark_scoring_run_completed(
                 project_id=project_id,
                 operation_name=SCORING_EXTRACTION_OPERATION,
                 idempotency_key=idempotency_key,
                 request_fingerprint=request_fingerprint,
                 result_json=public_result.model_dump(mode="json"),
+                lease_owner=lease_owner,
             )
             if completed_run.result_json is None:
                 raise RuntimeError("completed scoring run is missing its result payload")
@@ -432,10 +468,48 @@ class ScoringExtractionService:
             error_code=public_result.error_code or agent_status.value,
             error_message=_agent_failure_message(agent_status),
             result_json=public_result.model_dump(mode="json"),
+            lease_owner=lease_owner,
         )
         if failed_run.result_json is None:
             raise RuntimeError("failed scoring run is missing its result payload")
         return failed_run.result_json
+
+    def _fail_invalid_scoring_result(
+        self,
+        *,
+        project_id: str,
+        scoring_run_id: str,
+        requirement_run_id: str,
+        document_id: str,
+        request_fingerprint: str,
+        idempotency_key: str,
+        lease_owner: str,
+    ) -> NoReturn:
+        invalid_result = _failed_scoring_result(
+            scoring_run_id=scoring_run_id,
+            requirement_run_id=requirement_run_id,
+            document_id=document_id,
+            error_code=SCORING_INVALID_RESULT_ERROR_CODE,
+            error_message=SCORING_INVALID_RESULT_MESSAGE,
+        )
+        try:
+            self.document_repository.mark_scoring_run_failed(
+                project_id=project_id,
+                operation_name=SCORING_EXTRACTION_OPERATION,
+                idempotency_key=idempotency_key,
+                request_fingerprint=request_fingerprint,
+                error_code=SCORING_INVALID_RESULT_ERROR_CODE,
+                error_message=SCORING_INVALID_RESULT_MESSAGE,
+                result_json=invalid_result.model_dump(mode="json"),
+                lease_owner=lease_owner,
+            )
+        except RunLeaseLostError:
+            # Another worker owns the run after a lease takeover; the invalid result of
+            # this attempt must not overwrite the new owner's state.
+            pass
+        raise ScoringExtractionError(
+            SCORING_INVALID_RESULT_ERROR_CODE, SCORING_INVALID_RESULT_MESSAGE
+        ) from None
 
     def _result_from_result_json(self, result_json: dict[str, object] | None) -> ScoringResult:
         if result_json is None:
@@ -464,7 +538,9 @@ class ScoringExtractionService:
     def _wait_for_scoring_run(
         self,
         *,
+        agent_input: ScoringAgentInput,
         project_id: str,
+        requirement_run_id: str,
         request_fingerprint: str,
         idempotency_key: str,
         deadline: float,
@@ -489,6 +565,62 @@ class ScoringExtractionService:
                 return self._result_from_result_json(current_run.result_json).model_dump(
                     mode="json"
                 )
+            if current_run.status is ScoringRunStatus.PENDING:
+                pending_owner = _lease_owner()
+                if self.document_repository.claim_scoring_run(
+                    project_id=project_id,
+                    operation_name=SCORING_EXTRACTION_OPERATION,
+                    idempotency_key=idempotency_key,
+                    request_fingerprint=request_fingerprint,
+                    lease_owner=pending_owner,
+                    lease_seconds=self.lease_seconds,
+                ):
+                    return self._run_scoring_extraction(
+                        agent_input=agent_input,
+                        project_id=project_id,
+                        requirement_run_id=requirement_run_id,
+                        scoring_run_id=current_run.run_id,
+                        request_fingerprint=request_fingerprint,
+                        idempotency_key=idempotency_key,
+                        lease_owner=pending_owner,
+                    )
+            elif current_run.status is ScoringRunStatus.RUNNING:
+                recovery_owner = _lease_owner()
+                if self.document_repository.takeover_scoring_run(
+                    project_id=project_id,
+                    operation_name=SCORING_EXTRACTION_OPERATION,
+                    idempotency_key=idempotency_key,
+                    request_fingerprint=request_fingerprint,
+                    lease_owner=recovery_owner,
+                    lease_seconds=self.lease_seconds,
+                    max_attempts=self.max_attempts,
+                ):
+                    return self._run_scoring_extraction(
+                        agent_input=agent_input,
+                        project_id=project_id,
+                        requirement_run_id=requirement_run_id,
+                        scoring_run_id=current_run.run_id,
+                        request_fingerprint=request_fingerprint,
+                        idempotency_key=idempotency_key,
+                        lease_owner=recovery_owner,
+                    )
+                if self.document_repository.fail_scoring_run_after_exhausted_recovery(
+                    project_id=project_id,
+                    operation_name=SCORING_EXTRACTION_OPERATION,
+                    idempotency_key=idempotency_key,
+                    request_fingerprint=request_fingerprint,
+                    error_code=SCORING_RECOVERY_EXHAUSTED_ERROR_CODE,
+                    error_message=SCORING_RECOVERY_EXHAUSTED_MESSAGE,
+                    result_json=_failure_result_json(
+                        scoring_run_id=current_run.run_id,
+                        requirement_run_id=requirement_run_id,
+                        document_id=agent_input.document_id,
+                        error_code=SCORING_RECOVERY_EXHAUSTED_ERROR_CODE,
+                        error_message=SCORING_RECOVERY_EXHAUSTED_MESSAGE,
+                    ),
+                    max_attempts=self.max_attempts,
+                ):
+                    continue
             if monotonic() >= deadline:
                 raise TimeoutError("scoring extraction is still running")
             sleep(0.1)
@@ -505,8 +637,21 @@ def _run_id() -> str:
     return f"scorerun_{uuid4().hex}"
 
 
-def _workflow_result_payload(result: ScoringAgentResult | dict[str, object]) -> dict[str, object]:
-    if hasattr(result, "model_dump"):
+def _lease_owner() -> str:
+    return f"worker_{uuid4().hex}"
+
+
+def _workflow_result_payload(result: Mapping[str, object] | BaseModel) -> dict[str, object]:
+    """Normalize a scoring node return value into a candidate delta payload.
+
+    The production node (`workflow.extract_scoring_node`) returns a plain mapping; a
+    Pydantic model carrying the same delta fields is normalized the same way. The
+    payload is only a candidate: `_WorkflowScoringResult` remains the firewall that
+    decides whether the shape is admissible, so agent-level results such as
+    `ScoringAgentResult` are rejected there rather than here.
+    """
+
+    if isinstance(result, BaseModel):
         return result.model_dump(mode="json")
     return dict(result)
 
@@ -667,6 +812,7 @@ def _build_request_fingerprint(
         "requirement_run_id": requirement_run_id,
         "document_id": document_id,
         "requirement_result_json": requirement_result_json,
+        "scoring_rubric_version": SCORING_RUBRIC_VERSION,
         "blocks": [block.model_dump(mode="json") for block in blocks],
         "table_references": [
             table_reference.model_dump(mode="json") for table_reference in table_references

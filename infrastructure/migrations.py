@@ -5,7 +5,19 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 4
+from domain.document import RequirementRunStatus, ScoringRunStatus
+
+SCHEMA_VERSION = 5
+
+LEGACY_LEASE_OWNER = "legacy"
+
+# How long a connection waits for SQLite's database-level write lock before giving up
+# with ``OperationalError: database is locked``. The value equals the sqlite3 module
+# default and is stated explicitly so the lock-wait budget is a deliberate setting
+# instead of an implicit library default. Every write here is a short single-statement
+# transaction, so waiting inside the driver's busy handler is sufficient and no
+# application-level retry loop is added on top of it.
+SQLITE_BUSY_TIMEOUT_SECONDS = 5.0
 
 
 MIGRATION_SQL = """
@@ -90,6 +102,9 @@ CREATE TABLE IF NOT EXISTS requirement_runs (
     error_code TEXT,
     error_message TEXT,
     created_sequence INTEGER,
+    lease_owner TEXT,
+    lease_expires_at TEXT,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(project_id, operation_name, idempotency_key)
@@ -108,6 +123,9 @@ CREATE TABLE IF NOT EXISTS scoring_runs (
     error_code TEXT,
     error_message TEXT,
     created_sequence INTEGER,
+    lease_owner TEXT,
+    lease_expires_at TEXT,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(project_id, operation_name, idempotency_key)
@@ -117,11 +135,21 @@ CREATE TABLE IF NOT EXISTS scoring_runs (
 
 def migrate_database(db_path: Path) -> int:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(db_path) as connection:
+    with sqlite3.connect(db_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS) as connection:
         connection.execute("PRAGMA foreign_keys = ON")
         connection.executescript(MIGRATION_SQL)
         _ensure_requirement_run_created_sequence(connection)
         _ensure_scoring_run_created_sequence(connection)
+        _ensure_run_lease_columns(
+            connection,
+            table="requirement_runs",
+            running_status=RequirementRunStatus.RUNNING.value,
+        )
+        _ensure_run_lease_columns(
+            connection,
+            table="scoring_runs",
+            running_status=ScoringRunStatus.RUNNING.value,
+        )
         connection.execute(
             "INSERT OR IGNORE INTO schema_migrations(version) VALUES (?)",
             (SCHEMA_VERSION,),
@@ -154,4 +182,43 @@ def _ensure_scoring_run_created_sequence(connection: sqlite3.Connection) -> None
         SET created_sequence = rowid
         WHERE created_sequence IS NULL
         """
+    )
+
+
+_RUN_LEASE_COLUMNS = (
+    ("lease_owner", "TEXT"),
+    ("lease_expires_at", "TEXT"),
+    ("attempt_count", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+_LEASED_RUN_TABLES = frozenset({"requirement_runs", "scoring_runs"})
+
+
+def _ensure_run_lease_columns(
+    connection: sqlite3.Connection,
+    *,
+    table: str,
+    running_status: str,
+) -> None:
+    """Add the lease/attempt columns used by RUNNING recovery, then adopt legacy rows.
+
+    Rows that were already RUNNING before this migration have no lease, so nothing
+    could ever fence or finish them. They are backfilled with an immediately expired
+    legacy lease, which makes them takeover candidates instead of permanent orphans.
+    """
+    if table not in _LEASED_RUN_TABLES:
+        raise ValueError(f"unsupported leased run table: {table}")
+    columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()}
+    for column_name, column_type in _RUN_LEASE_COLUMNS:
+        if column_name not in columns:
+            connection.execute(f"ALTER TABLE {table} ADD COLUMN {column_name} {column_type}")
+    connection.execute(
+        f"""
+        UPDATE {table}
+        SET lease_owner = COALESCE(lease_owner, ?),
+            lease_expires_at = COALESCE(lease_expires_at, datetime('now')),
+            attempt_count = MAX(attempt_count, 1)
+        WHERE status = ?
+        """,
+        (LEGACY_LEASE_OWNER, running_status),
     )

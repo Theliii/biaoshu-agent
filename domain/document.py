@@ -304,6 +304,18 @@ class ScoringResultView(BaseModel):
         return value.strip()
 
 
+SCORING_RUBRIC_VERSION = "scoring-rubric-v1"
+"""Version of the scoring rule set enforced by `ScoringResult`.
+
+The rules covered by this version are the ones the repository actually grounds:
+`score_value` is a positive integer taken from the cited tender text, every item
+carries at least one verified `source_ref` and one required evidence entry, an
+item may appear only once per `(item_name, category, score_value, first quote)`,
+and `summary` is recomputed from the validated items. Bump this constant whenever
+those rules change so that the request fingerprint changes with them.
+"""
+
+
 class ScoringResultSourceRef(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -369,6 +381,7 @@ class ScoringResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     result_version: str = "scoring-result-v1"
+    rubric_version: str = SCORING_RUBRIC_VERSION
     scoring_run_id: str
     requirement_run_id: str
     document_id: str
@@ -378,7 +391,13 @@ class ScoringResult(BaseModel):
     error_code: str | None = None
     error_message: str | None = None
 
-    @field_validator("result_version", "scoring_run_id", "requirement_run_id", "document_id")
+    @field_validator(
+        "result_version",
+        "rubric_version",
+        "scoring_run_id",
+        "requirement_run_id",
+        "document_id",
+    )
     @classmethod
     def _non_empty(cls, value: str) -> str:
         if not value.strip():
@@ -406,6 +425,32 @@ class ScoringResult(BaseModel):
             raise ValueError("summary.item_count must match the number of items")
         if self.summary.total_score != total_score:
             raise ValueError("summary.total_score must match the item score sum")
+
+        seen_keys: set[tuple[str, str, int, str]] = set()
+        for item in self.items:
+            key = (
+                item.item_name.casefold(),
+                item.category.casefold(),
+                item.score_value,
+                item.source_refs[0].quote,
+            )
+            if key in seen_keys:
+                raise ValueError("scoring items must not contain duplicates")
+            seen_keys.add(key)
+
+        if self.status is ScoringResultStatus.OK:
+            if self.error_code is not None:
+                raise ValueError("ok scoring results must not include error_code")
+            if self.error_message is not None:
+                raise ValueError("ok scoring results must not include error_message")
+            return self
+
+        if not self.items:
+            raise ValueError("partial scoring results must contain at least one item")
+        if self.error_code is None:
+            raise ValueError("partial scoring results must include error_code")
+        if self.error_message is None:
+            raise ValueError("partial scoring results must include error_message")
         return self
 
 
