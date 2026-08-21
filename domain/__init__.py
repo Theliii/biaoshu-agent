@@ -30,6 +30,7 @@ from .document import (
     ScoringRunStatus,
     ScoringRunView,
 )
+from .project import ProjectCreateInput, ProjectRecord, ProjectStatus
 from .policy_engine import PolicyDecision, PolicyEngine, PolicyError, PolicyViolationError
 from .retrieval import (
     RetrievalCandidate,
@@ -88,6 +89,9 @@ __all__ = [
     "PolicyError",
     "PolicyErrorCode",
     "PolicyViolationError",
+    "ProjectCreateInput",
+    "ProjectRecord",
+    "ProjectStatus",
     "ProviderKind",
     "RetentionPolicy",
     "RetrievalCandidate",

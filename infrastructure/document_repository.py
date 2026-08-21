@@ -66,6 +66,14 @@ class DocumentRepository:
             ).fetchone()
         return _document_from_row(row) if row is not None else None
 
+    def get_document_project_id(self, *, document_id: str) -> str | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT project_id FROM documents WHERE document_id = ?",
+                (document_id,),
+            ).fetchone()
+        return str(row["project_id"]) if row is not None else None
+
     def get_document_by_checksum(self, *, project_id: str, checksum: str) -> DocumentRecord | None:
         with self._connect() as connection:
             row = connection.execute(

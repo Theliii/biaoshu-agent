@@ -7,7 +7,7 @@ from pathlib import Path
 
 from domain.document import RequirementRunStatus, ScoringRunStatus
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 LEGACY_LEASE_OWNER = "legacy"
 
@@ -24,6 +24,16 @@ MIGRATION_SQL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version INTEGER PRIMARY KEY,
     applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+    project_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    data_level TEXT NOT NULL,
+    deployment_mode TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS documents (

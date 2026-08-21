@@ -1,0 +1,14 @@
+Metadata-Version: 2.4
+Name: bid-policy-engine
+Version: 0.0.0
+Summary: Policy engine and execution context for tender assistance
+Requires-Python: >=3.12
+Requires-Dist: fastapi>=0.115.0
+Requires-Dist: langgraph>=0.2.0
+Requires-Dist: pydantic>=2.7.0
+Requires-Dist: python-multipart>=0.0.9
+Requires-Dist: uvicorn>=0.30.0
+Provides-Extra: dev
+Requires-Dist: mypy>=1.10.0; extra == "dev"
+Requires-Dist: pytest>=8.2.0; extra == "dev"
+Requires-Dist: ruff>=0.5.0; extra == "dev"

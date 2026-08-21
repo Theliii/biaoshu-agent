@@ -1,0 +1,10 @@
+fastapi>=0.115.0
+langgraph>=0.2.0
+pydantic>=2.7.0
+python-multipart>=0.0.9
+uvicorn>=0.30.0
+
+[dev]
+mypy>=1.10.0
+pytest>=8.2.0
+ruff>=0.5.0
