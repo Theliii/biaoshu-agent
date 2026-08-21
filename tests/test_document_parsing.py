@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import zlib
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from io import BytesIO
 from pathlib import Path
 from typing import Any, TypedDict, cast
 from xml.sax.saxutils import escape
@@ -44,6 +47,8 @@ from domain.document import (
     DocumentFileType,
     DocumentRecord,
     DocumentStatus,
+    OcrPageText,
+    OcrTaskStatus,
     ParsedDocumentBlock,
     ParseDocumentRequest,
     ParseDocumentResult,
@@ -54,7 +59,8 @@ from domain.document import (
     RequirementRunRecord,
     RequirementRunStatus,
 )
-from infrastructure import DocumentRepository, migrate_database
+from infrastructure import SCHEMA_VERSION, DocumentRepository, migrate_database
+from providers import FakeOCRProvider, FakeOCRResponse, ProviderError, ProviderRegistry
 from providers.document_parser import DocumentParserError, LocalDocumentParserProvider
 from providers.fake_parser import FakeParserProvider
 
@@ -65,7 +71,7 @@ def _context(mode: DeploymentMode = DeploymentMode.PUBLIC_DEMO) -> ExecutionCont
         request_id="request-001",
         mode=mode,
         data_level=DataLevel.PUBLIC if mode is DeploymentMode.PUBLIC_DEMO else DataLevel.INTERNAL,
-        allowed_providers=(ProviderKind.DOCUMENT_PARSER,),
+        allowed_providers=(ProviderKind.DOCUMENT_PARSER, ProviderKind.OCR),
         network_egress_policy=(
             NetworkEgressPolicy.PUBLIC_AND_INTERNAL
             if mode is DeploymentMode.PUBLIC_DEMO
@@ -86,7 +92,7 @@ def _context(mode: DeploymentMode = DeploymentMode.PUBLIC_DEMO) -> ExecutionCont
 
 
 def _runtime_config(mode: DeploymentMode = DeploymentMode.PUBLIC_DEMO) -> RuntimeSecurityConfig:
-    provider = ProviderEndpointConfig(
+    parser_provider = ProviderEndpointConfig(
         kind=ProviderKind.DOCUMENT_PARSER,
         name="local-parser",
         endpoint="local://document-parser",
@@ -94,9 +100,17 @@ def _runtime_config(mode: DeploymentMode = DeploymentMode.PUBLIC_DEMO) -> Runtim
         data_retention=DataRetention.NONE,
         telemetry_enabled=False,
     )
+    ocr_provider = ProviderEndpointConfig(
+        kind=ProviderKind.OCR,
+        name="fake-ocr",
+        endpoint="local://fake-ocr",
+        deployment_scope=DeploymentScope.PRIVATE,
+        data_retention=DataRetention.NONE,
+        telemetry_enabled=False,
+    )
     return RuntimeSecurityConfig(
         mode=mode,
-        providers=(provider,),
+        providers=(parser_provider, ocr_provider),
         private_allowlist=NetworkAllowlist(),
         environment={},
     )
@@ -276,6 +290,12 @@ def _multi_page_pdf(page_texts: list[str]) -> bytes:
     return b"".join([b"%PDF-1.4\n", *objects, b"trailer << /Root 1 0 R >>\n%%EOF\n"])
 
 
+def _mixed_text_and_scan_pdf() -> bytes:
+    return (
+        _multi_page_pdf(["Text layer page"]) + b"4 0 obj << /Type /Page /Parent 2 0 R >> endobj\n"
+    )
+
+
 def _pdf_text_stream(text: str) -> bytes:
     parts = ["BT /F1 12 Tf 72 720 Td"]
     for index, line in enumerate(text.splitlines()):
@@ -299,6 +319,21 @@ def _scanned_pdf() -> bytes:
     )
 
 
+def _image_only_pdf() -> bytes:
+    return b"".join(
+        [
+            b"%PDF-1.4\n",
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+            b"3 0 obj << /Type /Page /Parent 2 0 R /Resources << "
+            b"/XObject << /Im1 4 0 R >> >> >> endobj\n",
+            b"4 0 obj << /Type /XObject /Subtype /Image /Width 1 "
+            b"/Height 1 /Length 1 >> stream\nx\nendstream endobj\n",
+            b"trailer << /Root 1 0 R >>\n%%EOF\n",
+        ]
+    )
+
+
 def _simple_docx(paragraph: str, rows: list[list[str]]) -> bytes:
     row_xml = "".join(
         "<w:tr>"
@@ -314,13 +349,57 @@ def _simple_docx(paragraph: str, rows: list[list[str]]) -> bytes:
   </w:body>
 </w:document>
 """.encode()
-    from io import BytesIO
-
     buffer = BytesIO()
     with ZipFile(buffer, "w", ZIP_DEFLATED) as archive:
         archive.writestr("[Content_Types].xml", "<Types></Types>")
         archive.writestr("word/document.xml", document_xml)
     return buffer.getvalue()
+
+
+def _empty_docx() -> bytes:
+    document_xml = b"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+  </w:body>
+</w:document>
+"""
+    buffer = BytesIO()
+    with ZipFile(buffer, "w", ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", "<Types></Types>")
+        archive.writestr("word/document.xml", document_xml)
+    return buffer.getvalue()
+
+
+def _docx_with_member(filename: str, content: bytes) -> bytes:
+    buffer = BytesIO()
+    with ZipFile(buffer, "w", ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", "<Types></Types>")
+        archive.writestr("word/document.xml", b'<w:document xmlns:w="x"><w:body /></w:document>')
+        archive.writestr(filename, content)
+    return buffer.getvalue()
+
+
+def _docx_with_member_count(count: int) -> bytes:
+    buffer = BytesIO()
+    with ZipFile(buffer, "w", ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", "<Types></Types>")
+        archive.writestr("word/document.xml", b'<w:document xmlns:w="x"><w:body /></w:document>')
+        for index in range(count):
+            archive.writestr(f"word/media/{index}.txt", b"x")
+    return buffer.getvalue()
+
+
+def _parse_with_provider(tmp_path: Path, content: bytes, file_type: DocumentFileType) -> Any:
+    file_path = tmp_path / f"sample.{file_type.value}"
+    file_path.write_bytes(content)
+    return LocalDocumentParserProvider().parse(
+        request=ParseDocumentRequest(
+            document_id="doc-parser-sample",
+            file_path=file_path,
+            file_type=file_type,
+        ),
+        execution_context=_context(),
+    )
 
 
 def test_parseable_pdf_upload_task_parse_query_and_delete(tmp_path: Path) -> None:
@@ -365,6 +444,110 @@ def test_parseable_pdf_upload_task_parse_query_and_delete(tmp_path: Path) -> Non
         )
         == []
     )
+
+
+def test_parser_compatibility_matrix_for_pdf_and_docx_samples(tmp_path: Path) -> None:
+    text_pdf = _parse_with_provider(
+        tmp_path,
+        _simple_pdf("Normal PDF text layer"),
+        DocumentFileType.PDF,
+    )
+    assert text_pdf.page_count == 1
+    assert len(text_pdf.blocks) == 1
+    assert text_pdf.blocks[0].text == "Normal PDF text layer"
+    assert text_pdf.tables == []
+
+    multi_page_pdf = _parse_with_provider(
+        tmp_path,
+        _multi_page_pdf(["First page text", "Second page text"]),
+        DocumentFileType.PDF,
+    )
+    assert multi_page_pdf.page_count == 2
+    assert [block.text for block in multi_page_pdf.blocks] == [
+        "First page text",
+        "Second page text",
+    ]
+    assert [block.page_number for block in multi_page_pdf.blocks] == [1, 2]
+
+    docx = _parse_with_provider(
+        tmp_path,
+        _simple_docx("Heading and paragraph", [["Item", "Score"], ["Security", "5"]]),
+        DocumentFileType.DOCX,
+    )
+    assert docx.page_count == 1
+    assert [block.block_type for block in docx.blocks] == ["text", "table"]
+    assert docx.blocks[0].text == "Heading and paragraph"
+    assert docx.tables[0].rows == [["Item", "Score"], ["Security", "5"]]
+
+
+@pytest.mark.parametrize(
+    ("content", "expected_error", "retryable"),
+    [
+        (_scanned_pdf(), ParseErrorType.OCR_REQUIRED, True),
+        (_image_only_pdf(), ParseErrorType.OCR_REQUIRED, True),
+        (_mixed_text_and_scan_pdf(), ParseErrorType.OCR_REQUIRED, True),
+        (_simple_pdf("DO-NOT-LEAK-PDF-BODY")[:-8], ParseErrorType.PARSER_ERROR, False),
+    ],
+)
+def test_parser_compatibility_matrix_for_pdf_failures(
+    tmp_path: Path,
+    content: bytes,
+    expected_error: ParseErrorType,
+    retryable: bool,
+) -> None:
+    file_path = tmp_path / "failure.pdf"
+    file_path.write_bytes(content)
+
+    with pytest.raises(DocumentParserError) as exc_info:
+        LocalDocumentParserProvider().parse(
+            request=ParseDocumentRequest(
+                document_id="doc-pdf-failure",
+                file_path=file_path,
+                file_type=DocumentFileType.PDF,
+            ),
+            execution_context=_context(),
+        )
+
+    assert exc_info.value.error_type is expected_error
+    assert exc_info.value.retryable is retryable
+    assert str(tmp_path) not in str(exc_info.value)
+    assert "DO-NOT-LEAK-PDF-BODY" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("content", "expected_error"),
+    [
+        (_empty_docx(), ParseErrorType.NO_TEXT_EXTRACTED),
+        (b"PKtruncated", ParseErrorType.PARSER_ERROR),
+        (_docx_with_member("../evil.txt", b"x"), ParseErrorType.PARSER_ERROR),
+        (_docx_with_member_count(260), ParseErrorType.PARSER_ERROR),
+        (
+            _docx_with_member("word/media/bomb.txt", b"x" * (2 * 1024 * 1024)),
+            ParseErrorType.PARSER_ERROR,
+        ),
+    ],
+)
+def test_parser_compatibility_matrix_for_docx_failures(
+    tmp_path: Path,
+    content: bytes,
+    expected_error: ParseErrorType,
+) -> None:
+    file_path = tmp_path / "failure.docx"
+    file_path.write_bytes(content)
+
+    with pytest.raises(DocumentParserError) as exc_info:
+        LocalDocumentParserProvider().parse(
+            request=ParseDocumentRequest(
+                document_id="doc-docx-failure",
+                file_path=file_path,
+                file_type=DocumentFileType.DOCX,
+            ),
+            execution_context=_context(),
+        )
+
+    assert exc_info.value.error_type is expected_error
+    assert exc_info.value.retryable is False
+    assert str(tmp_path) not in str(exc_info.value)
 
 
 def test_extract_requirements_uses_parsed_document_blocks_and_tables(tmp_path: Path) -> None:
@@ -1086,6 +1269,431 @@ def test_scanned_pdf_records_retryable_no_text_failure(tmp_path: Path) -> None:
     assert "Synthetic" not in (failed.error_message or "")
 
 
+def test_scanned_pdf_can_run_ocr_lifecycle(tmp_path: Path) -> None:
+    api = _api(tmp_path, LocalDocumentParserProvider())
+    context = _context()
+    document = api.upload_document(
+        project_id="project-public",
+        filename="scan.pdf",
+        mime_type="application/pdf",
+        content=_scanned_pdf(),
+        idempotency_key="upload-scan-ocr",
+        execution_context=context,
+    )
+    parse_task = api.create_parse_task(
+        project_id="project-public",
+        document_id=document.document_id,
+        idempotency_key="parse-scan-ocr",
+        execution_context=context,
+    )
+    failed_parse = api.run_parse_task(
+        project_id="project-public",
+        task_id=parse_task.task_id,
+        execution_context=context,
+    )
+    assert failed_parse.status is ParseTaskStatus.FAILED
+    assert failed_parse.error_type is ParseErrorType.OCR_REQUIRED
+    document_record = api.service.repository.get_document(
+        project_id="project-public",
+        document_id=document.document_id,
+    )
+    assert document_record is not None
+    assert document_record.status is DocumentStatus.OCR_REQUIRED
+
+    ocr_task = api.create_ocr_task(
+        project_id="project-public",
+        document_id=document.document_id,
+        idempotency_key="ocr-scan-ocr",
+        execution_context=context,
+    )
+    assert ocr_task.status is OcrTaskStatus.PENDING
+    assert ocr_task.source_parse_task_id == failed_parse.task_id
+    document_record = api.service.repository.get_document(
+        project_id="project-public",
+        document_id=document.document_id,
+    )
+    assert document_record is not None
+    assert document_record.status is DocumentStatus.OCR_PENDING
+
+    running = api.start_ocr_task(
+        project_id="project-public",
+        task_id=ocr_task.task_id,
+        execution_context=context,
+    )
+    assert running.status is OcrTaskStatus.RUNNING
+    document_record = api.service.repository.get_document(
+        project_id="project-public",
+        document_id=document.document_id,
+    )
+    assert document_record is not None
+    assert document_record.status is DocumentStatus.OCR_RUNNING
+
+    completed = api.complete_ocr_task(
+        project_id="project-public",
+        task_id=ocr_task.task_id,
+        execution_context=context,
+        pages=[
+            OcrPageText(page_number=1, text="Scanned tender clause"),
+            OcrPageText(page_number=2, text="Second OCR line"),
+        ],
+    )
+    assert completed.status is OcrTaskStatus.SUCCEEDED
+    assert completed.provider_name == "fake-ocr"
+    assert completed.result_json == {
+        "page_count": 2,
+        "block_count": 2,
+        "pages": [
+            {"page_number": 1, "text": "Scanned tender clause"},
+            {"page_number": 2, "text": "Second OCR line"},
+        ],
+    }
+    parsed = api.get_parsed_document(project_id="project-public", document_id=document.document_id)
+    assert parsed.document.status is DocumentStatus.PARSED
+    assert [block.block_type for block in parsed.blocks] == ["ocr_text", "ocr_text"]
+    assert [block.text for block in parsed.blocks] == ["Scanned tender clause", "Second OCR line"]
+    assert parsed.blocks[0].metadata["ocr_task_id"] == ocr_task.task_id
+    latest_ocr_task = api.get_latest_ocr_task(
+        project_id="project-public",
+        document_id=document.document_id,
+    )
+    assert latest_ocr_task is not None
+    assert latest_ocr_task.status is OcrTaskStatus.SUCCEEDED
+    repeated_completed = api.complete_ocr_task(
+        project_id="project-public",
+        task_id=ocr_task.task_id,
+        execution_context=context,
+        pages=[OcrPageText(page_number=1, text="ignored")],
+    )
+    assert repeated_completed.task_id == completed.task_id
+    assert (
+        len(
+            api.service.repository.list_blocks(
+                project_id="project-public",
+                document_id=document.document_id,
+            )
+        )
+        == 2
+    )
+    with pytest.raises(DocumentServiceError, match="cannot be started"):
+        api.start_ocr_task(
+            project_id="project-public",
+            task_id=ocr_task.task_id,
+            execution_context=context,
+        )
+    with pytest.raises(DocumentServiceError, match="cannot fail"):
+        api.fail_ocr_task(
+            project_id="project-public",
+            task_id=ocr_task.task_id,
+            execution_context=context,
+            error_code="SHOULD_NOT_APPLY",
+            error_message="succeeded tasks are terminal",
+            retryable=True,
+        )
+    with pytest.raises(DocumentServiceError, match="only failed"):
+        api.retry_ocr_task(
+            project_id="project-public",
+            task_id=ocr_task.task_id,
+            execution_context=context,
+        )
+
+    failed_document = api.upload_document(
+        project_id="project-public",
+        filename="scan-fail.pdf",
+        mime_type="application/pdf",
+        content=_scanned_pdf(),
+        idempotency_key="upload-scan-fail",
+        execution_context=context,
+    )
+    failed_parse_task = api.create_parse_task(
+        project_id="project-public",
+        document_id=failed_document.document_id,
+        idempotency_key="parse-scan-fail",
+        execution_context=context,
+    )
+    failed_parse = api.run_parse_task(
+        project_id="project-public",
+        task_id=failed_parse_task.task_id,
+        execution_context=context,
+    )
+    assert failed_parse.status is ParseTaskStatus.FAILED
+    assert failed_parse.error_type is ParseErrorType.OCR_REQUIRED
+
+    direct_failed_ocr = api.create_ocr_task(
+        project_id="project-public",
+        document_id=failed_document.document_id,
+        idempotency_key="ocr-scan-fail",
+        execution_context=context,
+    )
+    assert direct_failed_ocr.status is OcrTaskStatus.PENDING
+
+    failed = api.fail_ocr_task(
+        project_id="project-public",
+        task_id=direct_failed_ocr.task_id,
+        execution_context=context,
+        error_code="OCR_PROVIDER_UNAVAILABLE",
+        error_message="provider is down",
+        retryable=True,
+    )
+    assert failed.status is OcrTaskStatus.FAILED
+    assert failed.error_code == "OCR_PROVIDER_UNAVAILABLE"
+    assert failed.retryable is True
+
+    repeated_failed = api.fail_ocr_task(
+        project_id="project-public",
+        task_id=direct_failed_ocr.task_id,
+        execution_context=context,
+        error_code="OCR_PROVIDER_UNAVAILABLE",
+        error_message="provider is down",
+        retryable=True,
+    )
+    assert repeated_failed.status is OcrTaskStatus.FAILED
+    assert repeated_failed.task_id == direct_failed_ocr.task_id
+    failed_document_record = api.service.repository.get_document(
+        project_id="project-public",
+        document_id=failed_document.document_id,
+    )
+    assert failed_document_record is not None
+    assert failed_document_record.status is DocumentStatus.FAILED
+
+    retried = api.retry_ocr_task(
+        project_id="project-public",
+        task_id=direct_failed_ocr.task_id,
+        execution_context=context,
+    )
+    assert retried.status is OcrTaskStatus.PENDING
+    assert retried.attempt_count == failed.attempt_count
+    started_after_retry = api.start_ocr_task(
+        project_id="project-public",
+        task_id=direct_failed_ocr.task_id,
+        execution_context=context,
+    )
+    assert started_after_retry.status is OcrTaskStatus.RUNNING
+    assert started_after_retry.attempt_count == 1
+
+
+def test_parse_failure_records_existing_status_and_cleans_temp_dir(tmp_path: Path) -> None:
+    api = _api(tmp_path, LocalDocumentParserProvider())
+    context = _context()
+    document = api.upload_document(
+        project_id="project-public",
+        filename="empty.docx",
+        mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        content=_empty_docx(),
+        idempotency_key="upload-empty-docx",
+        execution_context=context,
+    )
+    task = api.create_parse_task(
+        project_id="project-public",
+        document_id=document.document_id,
+        idempotency_key="parse-empty-docx",
+        execution_context=context,
+    )
+
+    failed = api.run_parse_task(
+        project_id="project-public",
+        task_id=task.task_id,
+        execution_context=context,
+    )
+
+    assert failed.status is ParseTaskStatus.FAILED
+    assert failed.error_type is ParseErrorType.NO_TEXT_EXTRACTED
+    assert failed.retryable is False
+    assert (
+        api.service.repository.list_blocks(
+            project_id="project-public",
+            document_id=document.document_id,
+        )
+        == []
+    )
+    assert not (tmp_path / "tmp" / "project-public" / task.task_id).exists()
+
+
+def _create_ocr_required_task(
+    api: DocumentApi,
+    *,
+    context: ExecutionContext,
+    suffix: str,
+) -> tuple[str, str]:
+    document = api.upload_document(
+        project_id="project-public",
+        filename=f"{suffix}.pdf",
+        mime_type="application/pdf",
+        content=_scanned_pdf(),
+        idempotency_key=f"upload-{suffix}",
+        execution_context=context,
+    )
+    parse_task = api.create_parse_task(
+        project_id="project-public",
+        document_id=document.document_id,
+        idempotency_key=f"parse-{suffix}",
+        execution_context=context,
+    )
+    failed_parse = api.run_parse_task(
+        project_id="project-public",
+        task_id=parse_task.task_id,
+        execution_context=context,
+    )
+    assert failed_parse.status is ParseTaskStatus.FAILED
+    assert failed_parse.error_type is ParseErrorType.OCR_REQUIRED
+    ocr_task = api.create_ocr_task(
+        project_id="project-public",
+        document_id=document.document_id,
+        idempotency_key=f"ocr-{suffix}",
+        execution_context=context,
+    )
+    return document.document_id, ocr_task.task_id
+
+
+def test_ocr_duplicate_create_and_concurrent_start_are_single_task(tmp_path: Path) -> None:
+    api = _api(tmp_path, LocalDocumentParserProvider())
+    context = _context()
+    document_id, task_id = _create_ocr_required_task(api, context=context, suffix="claim")
+
+    duplicate = api.create_ocr_task(
+        project_id="project-public",
+        document_id=document_id,
+        idempotency_key="ocr-claim-second-key",
+        execution_context=context,
+    )
+    assert duplicate.task_id == task_id
+    assert duplicate.status is OcrTaskStatus.PENDING
+
+    barrier = threading.Barrier(6)
+
+    def start_once() -> OcrTaskStatus:
+        barrier.wait()
+        return api.start_ocr_task(
+            project_id="project-public",
+            task_id=task_id,
+            execution_context=context,
+        ).status
+
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        statuses = list(executor.map(lambda _: start_once(), range(6)))
+
+    assert statuses == [OcrTaskStatus.RUNNING] * 6
+    task = api.get_ocr_task(project_id="project-public", task_id=task_id)
+    assert task.status is OcrTaskStatus.RUNNING
+    assert task.attempt_count == 1
+
+
+def test_ocr_retry_respects_max_attempts_and_failed_only(tmp_path: Path) -> None:
+    api = _api(tmp_path, LocalDocumentParserProvider())
+    api.service.config = replace(api.service.config, max_ocr_attempts=1)
+    context = _context()
+    _document_id, task_id = _create_ocr_required_task(api, context=context, suffix="max-retry")
+
+    running = api.start_ocr_task(
+        project_id="project-public",
+        task_id=task_id,
+        execution_context=context,
+    )
+    assert running.attempt_count == 1
+    failed = api.fail_ocr_task(
+        project_id="project-public",
+        task_id=task_id,
+        execution_context=context,
+        error_code="OCR_PROVIDER_UNAVAILABLE",
+        error_message="provider failed",
+        retryable=True,
+    )
+    assert failed.status is OcrTaskStatus.FAILED
+    with pytest.raises(DocumentServiceError, match="exceeded max retry attempts"):
+        api.retry_ocr_task(
+            project_id="project-public",
+            task_id=task_id,
+            execution_context=context,
+        )
+
+
+def test_invalid_ocr_completion_does_not_persist_partial_blocks(tmp_path: Path) -> None:
+    api = _api(tmp_path, LocalDocumentParserProvider())
+    context = _context()
+    document_id, task_id = _create_ocr_required_task(api, context=context, suffix="invalid-ocr")
+    api.start_ocr_task(
+        project_id="project-public",
+        task_id=task_id,
+        execution_context=context,
+    )
+
+    with pytest.raises(DocumentServiceError, match="duplicate page numbers"):
+        api.complete_ocr_task(
+            project_id="project-public",
+            task_id=task_id,
+            execution_context=context,
+            pages=[
+                OcrPageText(page_number=1, text="first"),
+                OcrPageText(page_number=1, text="second"),
+            ],
+        )
+
+    assert (
+        api.service.repository.list_blocks(
+            project_id="project-public",
+            document_id=document_id,
+        )
+        == []
+    )
+    task = api.get_ocr_task(project_id="project-public", task_id=task_id)
+    assert task.status is OcrTaskStatus.RUNNING
+
+
+def test_provider_registry_resolves_fake_ocr_by_execution_mode() -> None:
+    public_ocr = FakeOCRProvider(
+        responses=[FakeOCRResponse(pages=(OcrPageText(page_number=1, text="public"),))]
+    )
+    private_ocr = FakeOCRProvider(
+        responses=[FakeOCRResponse(pages=(OcrPageText(page_number=1, text="private"),))]
+    )
+    registry = ProviderRegistry(
+        public_llm=cast(Any, object()),
+        public_ocr=public_ocr,
+        private_ocr=private_ocr,
+    )
+
+    assert registry.ocr_for(_context(DeploymentMode.PUBLIC_DEMO)) is public_ocr
+    assert registry.ocr_for(_context(DeploymentMode.PRIVATE)) is private_ocr
+
+    missing = ProviderRegistry(public_llm=cast(Any, object()))
+    with pytest.raises(ProviderError, match="ocr provider is required"):
+        missing.ocr_for(_context())
+
+
+def test_pdf_page_limit_returns_stable_parse_failure(tmp_path: Path) -> None:
+    api = _api(tmp_path, LocalDocumentParserProvider())
+    context = _context()
+    page_objects = b"".join(
+        f"{index + 3} 0 obj << /Type /Page /Parent 2 0 R >> endobj\n".encode()
+        for index in range(201)
+    )
+    content = b"%PDF-1.4\n" + page_objects + b"trailer << /Root 1 0 R >>\n%%EOF\n"
+    document = api.upload_document(
+        project_id="project-public",
+        filename="too-many-pages.pdf",
+        mime_type="application/pdf",
+        content=content,
+        idempotency_key="upload-too-many-pages",
+        execution_context=context,
+    )
+    task = api.create_parse_task(
+        project_id="project-public",
+        document_id=document.document_id,
+        idempotency_key="parse-too-many-pages",
+        execution_context=context,
+    )
+
+    failed = api.run_parse_task(
+        project_id="project-public",
+        task_id=task.task_id,
+        execution_context=context,
+    )
+
+    assert failed.status is ParseTaskStatus.FAILED
+    assert failed.error_type is ParseErrorType.PARSER_ERROR
+    assert failed.retryable is False
+    assert "page limit" in (failed.error_message or "")
+
+
 @pytest.mark.parametrize(
     ("filename", "mime_type", "content", "expected"),
     [
@@ -1347,7 +1955,7 @@ def test_database_migration_creates_structured_tables(tmp_path: Path) -> None:
         scoring_run_columns = {
             row[1] for row in connection.execute("PRAGMA table_info(scoring_runs)").fetchall()
         }
-    assert version == 5
+    assert version == SCHEMA_VERSION
     assert {
         "documents",
         "parse_tasks",

@@ -5,9 +5,9 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-from domain.document import RequirementRunStatus, ScoringRunStatus
+from domain.document import OcrTaskStatus, RequirementRunStatus, ScoringRunStatus
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 LEGACY_LEASE_OWNER = "legacy"
 
@@ -68,6 +68,28 @@ CREATE TABLE IF NOT EXISTS parse_tasks (
     retryable INTEGER NOT NULL DEFAULT 0,
     parser_name TEXT,
     parser_version TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(document_id, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS ocr_tasks (
+    task_id TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL REFERENCES documents(document_id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL,
+    source_parse_task_id TEXT NOT NULL REFERENCES parse_tasks(task_id) ON DELETE CASCADE,
+    status TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    error_code TEXT,
+    error_message TEXT,
+    retryable INTEGER NOT NULL DEFAULT 0,
+    provider_name TEXT,
+    provider_version TEXT,
+    result_json TEXT,
+    lease_owner TEXT,
+    lease_expires_at TEXT,
+    execution_context_json TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(document_id, idempotency_key)
@@ -160,6 +182,7 @@ def migrate_database(db_path: Path) -> int:
             table="scoring_runs",
             running_status=ScoringRunStatus.RUNNING.value,
         )
+        _ensure_ocr_task_columns(connection)
         connection.execute(
             "INSERT OR IGNORE INTO schema_migrations(version) VALUES (?)",
             (SCHEMA_VERSION,),
@@ -202,6 +225,11 @@ _RUN_LEASE_COLUMNS = (
 )
 
 _LEASED_RUN_TABLES = frozenset({"requirement_runs", "scoring_runs"})
+_OCR_TASK_COLUMNS = (
+    ("lease_owner", "TEXT"),
+    ("lease_expires_at", "TEXT"),
+    ("execution_context_json", "TEXT"),
+)
 
 
 def _ensure_run_lease_columns(
@@ -237,4 +265,21 @@ def _ensure_run_lease_columns(
         WHERE status = ?
         """,
         (LEGACY_LEASE_OWNER, running_status),
+    )
+
+
+def _ensure_ocr_task_columns(connection: sqlite3.Connection) -> None:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(ocr_tasks)").fetchall()}
+    for column_name, column_type in _OCR_TASK_COLUMNS:
+        if column_name not in columns:
+            connection.execute(f"ALTER TABLE ocr_tasks ADD COLUMN {column_name} {column_type}")
+    connection.execute(
+        """
+        UPDATE ocr_tasks
+        SET lease_owner = COALESCE(lease_owner, ?),
+            lease_expires_at = COALESCE(lease_expires_at, datetime('now')),
+            attempt_count = MAX(COALESCE(attempt_count, 0), 1)
+        WHERE status = ?
+        """,
+        (LEGACY_LEASE_OWNER, OcrTaskStatus.RUNNING.value),
     )

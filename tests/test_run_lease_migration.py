@@ -334,7 +334,7 @@ def test_fresh_database_defines_lease_columns_with_expected_types(tmp_path: Path
 
     version = migrate_database(db_path)
 
-    assert version == SCHEMA_VERSION == 5
+    assert version == SCHEMA_VERSION
     with _connect(db_path) as connection:
         versions = [
             int(row[0]) for row in connection.execute("SELECT version FROM schema_migrations")

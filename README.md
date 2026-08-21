@@ -1,40 +1,38 @@
 # 标书agent
 
-面向政企招投标场景的 Python 后端工程，当前重点覆盖：
+面向政企招投标场景的 Python 后端工程。当前仓库已经具备“最小可运行 HTTP 后端闭环”：可以通过 FastAPI 创建项目、上传并解析合成/公开文档、查询 blocks/tables、执行项目级关键词检索、接入配置驱动的 OCR provider，并在注入 `ScoringExtractionService` 后创建和查询评分运行。
 
-- 招标文档上传、解析、结构化落库
-- 项目级检索与混合检索编排
-- 数据分级、模式路由和安全校验
-- 评分项抽取与结果校验
-- 公开/合成数据的评测入口
+这仍然不是完整产品。仓库目前聚焦后端核心链路和安全边界，不包含前端工作台、真实 LLM 配置、Embedding、VectorStore、异步队列、Docker 部署、响应矩阵、人工审核或 Word/Excel 导出。
 
-这个仓库目前还不是完整产品闭环。它更接近一个可验证的后端骨架，已经把最关键的安全边界和部分文档处理链路做实了，但项目创建、完整 HTTP 服务、前端工作台、响应矩阵、审核流、导出和真实 OCR/向量库等能力仍未完成。
-
-## 现状概览
+## 当前能力
 
 已实现并有测试覆盖的能力：
 
+- `api/`
+  - FastAPI 启动入口：`api.main:app`
+  - 统一错误响应：`code`、`message`、`request_id`、可选 `details`
+  - HTTP request id 透传：`x-request-id`
+  - 项目、文档、OCR、检索、评分运行的最小 REST 路由
 - `domain/`
   - `DataLevel`、`DeploymentMode`、`ProviderKind` 等基础枚举
   - 不可变 `ExecutionContext`
   - 确定性 `PolicyEngine`
+  - 评分结果、证据引用和状态约束
 - `application/`
-  - 上传前文件校验
-  - PRIVATE 启动/任务安全校验
+  - 项目创建与策略校验
+  - 文件上传前校验
   - 文档上传、解析、删除
-  - 基于 SQLite 的项目级检索编排
-  - 评分抽取服务
+  - 项目级关键词检索
+  - 评分抽取服务、幂等和 lease 恢复逻辑
 - `providers/`
   - LLM 抽象和 Fake Provider
   - 本地文档解析 Provider
+  - OCR HTTP Adapter 和 Fake Provider
   - 测试用 Fake Parser
 - `infrastructure/`
-  - SQLite 文档仓库
+  - SQLite 持久化
   - 项目隔离查询
-  - 解析块、表格、任务、评分运行记录的持久化
-- `api/`
-  - 版本化 API 语义门面
-  - 当前以可测试 facade 形式存在，不是 FastAPI 路由
+  - 文档、解析块、表格、任务、需求运行和评分运行记录
 - `workflow/`
   - 评分项抽取节点
   - 节点级安全校验
@@ -43,51 +41,30 @@
   - 文档解析与结构化入库
   - 检索服务
   - 评分抽取
-  - 需求解析输出校验
+  - HTTP 全链路、安全边界、幂等和错误响应
 
-未完成或只完成局部的能力：
+## HTTP 接口
 
-- 真实 FastAPI 服务入口
-- `project` 创建与执行编排闭环
-- OCR、Embedding、Reranker、ObjectStorage、VectorStore、Trace Provider 的真实实现
-- 完整 LangGraph 状态机
-- `RequirementAgent`、`TechnicalResponseAgent`、`ReviewAgent`
-- 响应矩阵
-- 人工审核
-- Word / Excel 导出
-- 前端工作台
-- Docker Compose
-- Alembic 迁移
+当前最小后端注册以下路由：
 
-## 设计原则
+- `GET /health`
+- `POST /v1/projects`
+- `GET /v1/projects/{project_id}`
+- `POST /v1/projects/{project_id}/documents`
+- `POST /v1/documents/{document_id}/parse`
+- `POST /v1/documents/{document_id}/ocr-tasks`
+- `POST /v1/ocr-tasks/{task_id}:start`
+- `POST /v1/ocr-tasks/{task_id}:complete`
+- `POST /v1/ocr-tasks/{task_id}:retry`
+- `POST /v1/ocr-tasks/{task_id}:fail`
+- `GET /v1/documents/{document_id}/blocks`
+- `GET /v1/documents/{document_id}/tables`
+- `DELETE /v1/documents/{document_id}`
+- `POST /v1/projects/{project_id}/search`
+- `POST /v1/projects/{project_id}/scoring-runs`
+- `GET /v1/scoring-runs/{run_id}`
 
-本仓库遵循以下约束：
-
-- `PUBLIC_DEMO` 与 `PRIVATE` 必须严格隔离
-- 数据等级由 `PolicyEngine` 决定，不能由 Agent 或 LLM 决定
-- `ExecutionContext` 创建后不可变
-- 文档内容始终视为不可信输入
-- Agent 之间只传结构化且最小必要的数据
-- 日志、Trace、checkpoint 不能泄露正文
-- 所有重要结论必须可回链到 `document_id`、`page_number`、`block_id`、`quote`
-
-对应设计说明见：
-
-- `docs/architecture.md`
-- `docs/security.md`
-- `docs/roadmap.md`
-
-## 目录说明
-
-- `domain/`：领域模型、策略、上下文、检索结果等核心对象
-- `application/`：用例编排、校验、解析、检索、评分服务
-- `providers/`：外部能力抽象接口和本地/Fake 实现
-- `infrastructure/`：SQLite 仓库和迁移
-- `api/`：文档 API 门面
-- `workflow/`：LangGraph 节点
-- `tests/`：单元测试和集成测试
-- `cli/`：评测 CLI
-- `docs/`：架构、安全、路线图、验收记录
+路由层只负责参数校验、项目/文档/OCR run 归属查找、`ExecutionContext` 构建、service 调用和响应包装。检索、评分、证据校验、数据策略和幂等逻辑复用 `DocumentApi`、`application/` 和 `domain/` 中的现有实现。
 
 ## 快速开始
 
@@ -101,23 +78,168 @@
 python -m pip install -e ".[dev]"
 ```
 
-### 运行测试
+如果本机只提供 `python3`，可以使用：
+
+```bash
+python3 -m pip install -e ".[dev]"
+```
+
+### 启动本地 HTTP 服务
+
+```bash
+uvicorn api.main:app --reload
+```
+
+默认数据目录为当前工作目录下的 `.bid-agent-data/`。测试中通常通过 `create_app(data_dir=...)` 注入临时目录和临时 SQLite，避免依赖固定开发机路径。
+
+### 健康检查
+
+```bash
+curl http://127.0.0.1:8000/health
+```
+
+预期返回：
+
+```json
+{"status":"ok"}
+```
+
+## 常见流程
+
+### 项目生命周期
+
+创建项目：
+
+```bash
+curl -X POST http://127.0.0.1:8000/v1/projects \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Synthetic tender project","data_level":"PUBLIC","deployment_mode":"PUBLIC_DEMO"}'
+```
+
+查询项目：
+
+```bash
+curl http://127.0.0.1:8000/v1/projects/{project_id}
+```
+
+`data_level` 和 `deployment_mode` 会经过 `PolicyEngine`，例如 `INTERNAL` 数据不能被路由到 `PUBLIC_DEMO`。
+
+### 文档上传与解析
+
+上传 DOCX/PDF：
+
+```bash
+curl -X POST http://127.0.0.1:8000/v1/projects/{project_id}/documents \
+  -F "file=@sample.docx;type=application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+```
+
+解析文档：
+
+```bash
+curl -X POST "http://127.0.0.1:8000/v1/documents/{document_id}/parse?project_id={project_id}"
+```
+
+查询解析块：
+
+```bash
+curl "http://127.0.0.1:8000/v1/documents/{document_id}/blocks?project_id={project_id}"
+```
+
+查询表格：
+
+```bash
+curl "http://127.0.0.1:8000/v1/documents/{document_id}/tables?project_id={project_id}"
+```
+
+删除文档：
+
+```bash
+curl -X DELETE "http://127.0.0.1:8000/v1/documents/{document_id}?project_id={project_id}"
+```
+
+删除会清理解析块、表格、解析任务、需求运行和评分运行，并将文档标记为 deleted。后续 HTTP 查询不应再暴露已删除内容。
+
+### 项目级关键词检索
+
+```bash
+curl -X POST http://127.0.0.1:8000/v1/projects/{project_id}/search \
+  -H "Content-Type: application/json" \
+  -d '{"query":"评分办法","top_k":10}'
+```
+
+当前 HTTP 路径只暴露基于已解析 blocks 的项目级关键词检索。向量检索和混合检索的服务编排存在于应用层，但 HTTP 最小闭环不配置真实 Embedding 或 VectorStore。
+
+### OCR Provider
+
+OCR 现在支持显式 provider 装配：
+
+- `BID_AGENT_OCR_PROVIDER_KIND=http`
+- `BID_AGENT_OCR_PROVIDER_KIND=fake`
+
+`http` provider 需要显式配置 endpoint、provider name、provider version、model name 和 timeout；`fake` 仅用于测试和本地边界检查。服务层对 OCR 执行做有界重试，只重试 timeout、network failure、429 和部分可恢复 5xx，401/403、配置错误和非法响应不会重试。失败后的 task 会进入 `FAILED`，不会写入半截 blocks。
+
+OCR 执行日志只记录 `task_id`、`project_id`、`provider`、`attempt`、`duration_ms` 和 `result`，不会写入正文、凭据、绝对路径、原始响应或 traceback。
+
+### 评分运行
+
+评分 HTTP 接口复用 `DocumentApi.extract_scoring(...)` 和 `DocumentApi.get_scoring_result(...)`，并要求应用已注入 `ScoringExtractionService`。默认 `api.main:app` 不配置真实 LLM provider，因此生产化评分配置仍需后续补齐。
+
+创建评分运行：
+
+```bash
+curl -X POST http://127.0.0.1:8000/v1/projects/{project_id}/scoring-runs \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: score-run-key" \
+  -d '{"requirement_run_id":"req-run-001","model_name":"score-model","prompt_version":"score-v1","max_retries":0}'
+```
+
+查询评分运行：
+
+```bash
+curl "http://127.0.0.1:8000/v1/scoring-runs/{run_id}?project_id={project_id}"
+```
+
+`GET /v1/scoring-runs/{run_id}` 会从持久化记录反查真实项目归属；如果客户端传入不匹配的 `project_id`，返回统一 404，不暴露跨项目数据。
+
+## 安全边界
+
+当前最小后端保留以下安全约束：
+
+- `PUBLIC_DEMO` 只应处理公开、合成或不可逆脱敏数据。
+- `PRIVATE` 仍通过 `PolicyEngine` 创建 `ExecutionContext`，并使用内部网络/Tracing/导出审批策略。
+- `ExecutionContext` 是 frozen dataclass，创建后不可变。
+- HTTP 请求体不能覆盖 Provider 配置、运行时安全配置或任意数据等级。
+- 文档本地绝对存储路径不出现在 HTTP 响应中。
+- 错误响应不返回 SQLite traceback、完整正文、完整 prompt、Provider 原始响应或敏感配置。
+- 跨项目访问统一按不存在处理，避免通过错误差异泄露资源归属。
+- 未解析文档不会产生检索候选，也不会产生伪造评分证据。
+
+## 测试与验收
+
+建议的最低验证顺序：
 
 ```bash
 python -m pytest
-```
-
-### 代码检查
-
-```bash
 python -m ruff check .
 python -m ruff format --check .
 python -m mypy .
 ```
 
-## 常见操作
+如果本机只提供 `python3`，使用：
 
-### 运行公开/合成数据评测
+```bash
+python3 -m pytest
+python3 -m ruff check .
+python3 -m ruff format --check .
+python3 -m mypy .
+```
+
+仓库中的验收记录和阶段结论见：
+
+- `docs/acceptance-report.md`
+- `docs/tasks.md`
+
+## 公开/合成数据评测
 
 ```bash
 python -m cli.evaluate
@@ -139,79 +261,33 @@ python -m cli.evaluate \
   --output-dir reports/evaluation
 ```
 
-### 文档上传与解析
+## 目录说明
 
-当前仓库提供的是可测试的 API facade，不是 Web 服务器。典型流程是：
-
-1. 上传公开或合成 PDF/DOCX
-2. 创建解析任务
-3. 执行解析任务
-4. 查询解析块和表格
-5. 删除文档并清理本地数据
-
-对应语义由 `api/document_api.py` 暴露，实际解析逻辑在 `application/document_service.py`。
-
-### 检索
-
-当前支持两类检索：
-
-- 基于已解析块的项目级关键词检索
-- 注入 `EmbeddingProvider` / `VectorStoreProvider` 后的向量检索
-- 混合检索编排
-
-对应实现位于 `application/retrieval_service.py`。
-
-### 评分抽取
-
-评分项抽取由 `application/scoring_service.py` 和 `workflow/scoring_node.py` 驱动，特点是：
-
-- 依赖 `ExecutionContext`
-- 依赖 `ProviderRegistry`
-- 模型输出必须先过 Schema 校验
-- 结果必须带证据引用
-- 无效 JSON、假引用、缺分值、重复项都会被拒绝或降级
-
-## 配置与运行说明
-
-目前仓库没有完整的应用启动器、`.env` 示例或 Docker Compose 文件，因此还不能直接按“启动一个完整服务”的方式验收。
-
-当前最可靠的验证方式是：
-
-- 跑测试
-- 跑静态检查
-- 运行评测 CLI
-
-如果后续补齐 Web 服务入口，这里再补启动命令和部署说明。
+- `api/`：FastAPI 路由和 `DocumentApi` façade
+- `application/`：用例编排、校验、解析、检索、评分服务
+- `domain/`：领域模型、策略、上下文、检索结果、评分结果
+- `providers/`：外部能力抽象接口和本地/Fake 实现
+- `infrastructure/`：SQLite 仓库和迁移
+- `workflow/`：评分工作流节点
+- `tests/`：单元测试和集成测试
+- `cli/`：评测 CLI
+- `docs/`：架构、安全、路线图、验收记录
 
 ## 已知限制
 
-- 没有真实 FastAPI 路由
-- 没有前端工程
-- 没有真实 OCR、Embedding、Reranker、对象存储、向量库、Trace provider
-- 没有完整响应矩阵与审核流
-- 没有 Word / Excel 导出模块
-- 没有 Alembic 迁移
+- 没有前端工作台。
+- 没有真实 OCR、Embedding、Reranker、对象存储、向量库或 Trace provider。
+- 没有异步队列、Redis、Celery、分布式锁、KMS/密钥管理服务或真实生产环境验证。
+- 默认 HTTP app 没有真实 LLM provider 配置。
+- 没有完整响应矩阵与人工审核流。
+- 没有 Word / Excel 导出模块。
+- 没有 Docker Compose 或生产部署配置。
+- 数据库迁移由仓库内 SQLite migration 代码管理，当前没有 Alembic 迁移链。
 
-这些不是文档遗漏，而是当前仓库真实的实现状态。
-
-## 测试与验收
-
-建议的最低验证顺序：
-
-```bash
-python -m pytest
-python -m ruff check .
-python -m ruff format --check .
-python -m mypy .
-```
-
-仓库中的验收记录和阶段结论见：
-
-- `docs/acceptance-report.md`
-- `docs/tasks.md`
+这些限制是当前实现边界，不是文档遗漏。
 
 ## 许可与边界
 
 这个仓库面向招投标辅助分析，不做自动报价决策、不生成法律意见、不替代商务承诺。
 
-PUBLIC_DEMO 只应处理公开、合成或不可逆脱敏文件。PRIVATE 只应处理经授权的一般内部敏感文件，且必须满足内网 Provider 和默认无网络出口的要求。
+PUBLIC_DEMO 只应处理公开、合成或不可逆脱敏文件。PRIVATE 只应处理经授权的一般内部敏感文件，且必须满足内网 Provider 和默认无网络出口的要求。当前实现不宣称支持国家秘密环境。

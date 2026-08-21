@@ -128,6 +128,30 @@ class DocumentParserProvider(Protocol):
         """Parse a document into page blocks and tables."""
 
 
+class OCRProvider(Protocol):
+    """Protocol for OCR providers that produce structured page text."""
+
+    @property
+    def provider_name(self) -> str:
+        """Stable provider name for audit metadata."""
+
+    @property
+    def provider_version(self) -> str:
+        """Stable provider version for audit metadata."""
+
+    @property
+    def endpoint(self) -> str:
+        """Configured provider endpoint used by security validation."""
+
+    def recognize(
+        self,
+        *,
+        request: Any,
+        execution_context: ExecutionContext,
+    ) -> Any:
+        """Return OCR text or layout metadata in a serializable shape."""
+
+
 class ProviderError(RuntimeError):
     """Base exception for provider failures."""
 
@@ -152,9 +176,12 @@ class ProviderRegistry:
     private_vector_store: VectorStoreProvider | None = None
     public_document_parser: DocumentParserProvider | None = None
     private_document_parser: DocumentParserProvider | None = None
+    public_ocr: OCRProvider | None = None
+    private_ocr: OCRProvider | None = None
     embedding: EmbeddingProvider | None = None
     vector_store: VectorStoreProvider | None = None
     document_parser: DocumentParserProvider | None = None
+    ocr: OCRProvider | None = None
 
     def llm_for(self, context: ExecutionContext) -> LLMProvider:
         if context.mode == DeploymentMode.PRIVATE:
@@ -195,3 +222,14 @@ class ProviderRegistry:
         if self.document_parser is not None:
             return self.document_parser
         raise ProviderError("document parser provider is required for document parsing")
+
+    def ocr_for(self, context: ExecutionContext) -> OCRProvider:
+        if context.mode == DeploymentMode.PRIVATE:
+            if self.private_ocr is not None:
+                return self.private_ocr
+        else:
+            if self.public_ocr is not None:
+                return self.public_ocr
+        if self.ocr is not None:
+            return self.ocr
+        raise ProviderError("ocr provider is required for OCR execution")

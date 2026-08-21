@@ -27,6 +27,8 @@ from domain import ExecutionContext
 from domain.document import (
     DocumentRecord,
     DocumentUploadInput,
+    OcrPageText,
+    OcrTaskView,
     ParsedDocumentBlock,
     ParsedTable,
     ParseTaskRecord,
@@ -149,6 +151,113 @@ class DocumentApi:
             task_id=task_id,
             execution_context=execution_context,
         )
+
+    def create_ocr_task(
+        self,
+        *,
+        project_id: str,
+        document_id: str,
+        idempotency_key: str,
+        execution_context: ExecutionContext,
+    ) -> OcrTaskView:
+        """POST /v1/projects/{project_id}/documents/{document_id}/ocr-tasks"""
+        return self.service.create_ocr_task(
+            project_id=project_id,
+            document_id=document_id,
+            idempotency_key=idempotency_key,
+            execution_context=execution_context,
+        )
+
+    def start_ocr_task(
+        self,
+        *,
+        project_id: str,
+        task_id: str,
+        execution_context: ExecutionContext,
+    ) -> OcrTaskView:
+        """POST /v1/ocr-tasks/{task_id}:start"""
+        return self.service.start_ocr_task(
+            project_id=project_id,
+            task_id=task_id,
+            execution_context=execution_context,
+        )
+
+    def run_ocr_task(
+        self,
+        *,
+        project_id: str,
+        task_id: str,
+        execution_context: ExecutionContext,
+    ) -> OcrTaskView:
+        """POST /v1/ocr-tasks/{task_id}:run"""
+        return self.service.run_ocr_task(
+            project_id=project_id,
+            task_id=task_id,
+            execution_context=execution_context,
+        )
+
+    def complete_ocr_task(
+        self,
+        *,
+        project_id: str,
+        task_id: str,
+        execution_context: ExecutionContext,
+        pages: list[OcrPageText],
+    ) -> OcrTaskView:
+        """POST /v1/ocr-tasks/{task_id}:complete"""
+        return self.service.complete_ocr_task(
+            project_id=project_id,
+            task_id=task_id,
+            execution_context=execution_context,
+            pages=pages,
+        )
+
+    def retry_ocr_task(
+        self,
+        *,
+        project_id: str,
+        task_id: str,
+        execution_context: ExecutionContext,
+    ) -> OcrTaskView:
+        """POST /v1/ocr-tasks/{task_id}:retry"""
+        return self.service.retry_ocr_task(
+            project_id=project_id,
+            task_id=task_id,
+            execution_context=execution_context,
+        )
+
+    def fail_ocr_task(
+        self,
+        *,
+        project_id: str,
+        task_id: str,
+        execution_context: ExecutionContext,
+        error_code: str,
+        error_message: str,
+        retryable: bool,
+    ) -> OcrTaskView:
+        """POST /v1/ocr-tasks/{task_id}:fail"""
+        return self.service.fail_ocr_task(
+            project_id=project_id,
+            task_id=task_id,
+            execution_context=execution_context,
+            error_code=error_code,
+            error_message=error_message,
+            retryable=retryable,
+        )
+
+    def get_ocr_task(self, *, project_id: str, task_id: str) -> OcrTaskView:
+        """GET /v1/ocr-tasks/{task_id}"""
+        return self.service.get_ocr_task(project_id=project_id, task_id=task_id)
+
+    def get_latest_ocr_task(
+        self,
+        *,
+        project_id: str,
+        document_id: str,
+    ) -> OcrTaskView | None:
+        """GET /v1/documents/{document_id}/ocr-tasks/latest"""
+        return self.service.get_latest_ocr_task(project_id=project_id, document_id=document_id)
 
     def get_parse_task(self, *, project_id: str, task_id: str) -> ParseTaskRecord:
         """GET /v1/projects/{project_id}/parse-tasks/{task_id}"""

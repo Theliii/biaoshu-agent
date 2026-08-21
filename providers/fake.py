@@ -6,9 +6,20 @@ from dataclasses import dataclass, field
 from threading import Lock
 
 from domain import ExecutionContext
+from domain.document import OcrPageText
 from domain.retrieval import RetrievalQuery, RetrievalResult
 
 from .interfaces import EmbeddingRequest, EmbeddingResponse, LLMRequest, LLMResponse
+
+
+@dataclass(frozen=True, slots=True)
+class FakeOCRRequest:
+    document_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class FakeOCRResponse:
+    pages: tuple[OcrPageText, ...]
 
 
 @dataclass(slots=True)
@@ -31,6 +42,33 @@ class FakeLLMProvider:
             else:
                 response = self.responses[self._index]
                 self._index += 1
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
+@dataclass(slots=True)
+class FakeOCRProvider:
+    responses: list[FakeOCRResponse | Exception]
+    provider_name: str = "fake-ocr"
+    provider_version: str = "test-only"
+    endpoint: str = "local://fake-ocr"
+    requests: list[tuple[FakeOCRRequest, ExecutionContext]] = field(default_factory=list)
+    _lock: Lock = field(default_factory=Lock, init=False, repr=False)
+    _index: int = field(default=0, init=False, repr=False)
+
+    def recognize(
+        self,
+        *,
+        request: FakeOCRRequest,
+        execution_context: ExecutionContext,
+    ) -> FakeOCRResponse:
+        with self._lock:
+            self.requests.append((request, execution_context))
+            if self._index >= len(self.responses):
+                raise RuntimeError("FakeOCRProvider has no more responses")
+            response = self.responses[self._index]
+            self._index += 1
         if isinstance(response, Exception):
             raise response
         return response

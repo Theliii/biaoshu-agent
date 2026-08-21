@@ -8,6 +8,11 @@ from .document import (
     DocumentRecord,
     DocumentStatus,
     DocumentUploadInput,
+    OcrPageText,
+    OcrRecognitionResult,
+    OcrTaskRecord,
+    OcrTaskStatus,
+    OcrTaskView,
     ParsedDocumentBlock,
     ParseDocumentRequest,
     ParseDocumentResult,
@@ -30,8 +35,8 @@ from .document import (
     ScoringRunStatus,
     ScoringRunView,
 )
-from .project import ProjectCreateInput, ProjectRecord, ProjectStatus
 from .policy_engine import PolicyDecision, PolicyEngine, PolicyError, PolicyViolationError
+from .project import ProjectCreateInput, ProjectRecord, ProjectStatus
 from .retrieval import (
     RetrievalCandidate,
     RetrievalMethod,
@@ -58,6 +63,11 @@ __all__ = [
     "DocumentRecord",
     "DocumentStatus",
     "DocumentUploadInput",
+    "OcrPageText",
+    "OcrRecognitionResult",
+    "OcrTaskRecord",
+    "OcrTaskStatus",
+    "OcrTaskView",
     "ExecutionContext",
     "ExportApprovalPolicy",
     "NetworkEgressPolicy",

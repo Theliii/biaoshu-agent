@@ -17,6 +17,9 @@ class DocumentFileType(StrEnum):
 class DocumentStatus(StrEnum):
     UPLOADED = "uploaded"
     PARSING = "parsing"
+    OCR_REQUIRED = "ocr_required"
+    OCR_PENDING = "ocr_pending"
+    OCR_RUNNING = "ocr_running"
     PARSED = "parsed"
     FAILED = "failed"
     DELETED = "deleted"
@@ -173,6 +176,115 @@ class ParseTaskRecord(BaseModel):
     retryable: bool = False
     parser_name: str | None = None
     parser_version: str | None = None
+
+
+class OcrTaskStatus(StrEnum):
+    PENDING = "pending"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+
+
+class OcrPageText(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    page_number: int = Field(ge=1)
+    text: str
+
+    @field_validator("text")
+    @classmethod
+    def _clean_text(cls, value: str) -> str:
+        return value.strip()
+
+
+class OcrRecognitionResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str
+    pages: list[OcrPageText]
+    blocks: list[ParsedDocumentBlock]
+    provider_name: str
+    provider_version: str
+    request_id: str | None = None
+
+    @field_validator("document_id", "provider_name", "provider_version")
+    @classmethod
+    def _non_empty(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be empty")
+        return value.strip()
+
+
+class OcrTaskRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str
+    document_id: str
+    project_id: str
+    source_parse_task_id: str
+    status: OcrTaskStatus
+    idempotency_key: str
+    attempt_count: int = Field(ge=0)
+    error_code: str | None = None
+    error_message: str | None = None
+    retryable: bool = False
+    provider_name: str | None = None
+    provider_version: str | None = None
+    result_json: dict[str, Any] | None = None
+    lease_owner: str | None = None
+    lease_expires_at: str | None = None
+    execution_context_json: dict[str, Any] | None = None
+
+    @field_validator(
+        "task_id",
+        "document_id",
+        "project_id",
+        "source_parse_task_id",
+        "idempotency_key",
+    )
+    @classmethod
+    def _non_empty(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be empty")
+        return value.strip()
+
+
+class OcrTaskView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str
+    document_id: str
+    project_id: str
+    source_parse_task_id: str
+    status: OcrTaskStatus
+    idempotency_key: str
+    attempt_count: int = Field(ge=0)
+    error_code: str | None = None
+    error_message: str | None = None
+    retryable: bool = False
+    provider_name: str | None = None
+    provider_version: str | None = None
+    created_at: str
+    updated_at: str
+    result_json: dict[str, Any] | None = None
+    lease_owner: str | None = None
+    lease_expires_at: str | None = None
+    execution_context_json: dict[str, Any] | None = None
+
+    @field_validator(
+        "task_id",
+        "document_id",
+        "project_id",
+        "source_parse_task_id",
+        "idempotency_key",
+        "created_at",
+        "updated_at",
+    )
+    @classmethod
+    def _non_empty(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be empty")
+        return value.strip()
 
 
 class RequirementRunRecord(BaseModel):

@@ -1,6 +1,12 @@
 """Application-level services."""
 
-from .document_service import DocumentParsingService, DocumentServiceConfig, DocumentServiceError
+from .document_service import (
+    DocumentParsingService,
+    DocumentServiceConfig,
+    DocumentServiceError,
+    ParsedDocumentView,
+)
+from .ocr_worker import OcrTaskWorker, OcrWorkerConfig
 from .project_service import ProjectService
 from .requirement_service import RequirementExtractionService
 from .retrieval_service import (
@@ -38,6 +44,9 @@ __all__ = [
     "DocumentRetrievalService",
     "DocumentServiceConfig",
     "DocumentServiceError",
+    "ParsedDocumentView",
+    "OcrTaskWorker",
+    "OcrWorkerConfig",
     "ProjectService",
     "RequirementExtractionService",
     "HybridFailurePolicy",

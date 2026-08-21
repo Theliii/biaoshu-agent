@@ -12,6 +12,9 @@ from domain.document import (
     DocumentFileType,
     DocumentRecord,
     DocumentStatus,
+    OcrTaskRecord,
+    OcrTaskStatus,
+    OcrTaskView,
     ParsedDocumentBlock,
     ParsedTable,
     ParsedTableCell,
@@ -196,6 +199,291 @@ class DocumentRepository:
         if row is None:
             raise RuntimeError("parse task insert did not produce a readable row")
         return _task_from_row(row)
+
+    def get_latest_parse_task(
+        self,
+        *,
+        project_id: str,
+        document_id: str,
+    ) -> ParseTaskRecord | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT *
+                FROM parse_tasks
+                WHERE project_id = ? AND document_id = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 1
+                """,
+                (project_id, document_id),
+            ).fetchone()
+        return _task_from_row(row) if row is not None else None
+
+    def insert_ocr_task_if_absent(self, record: OcrTaskRecord) -> OcrTaskRecord:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO ocr_tasks(
+                    task_id,
+                    document_id,
+                    project_id,
+                    source_parse_task_id,
+                    status,
+                    idempotency_key,
+                    attempt_count,
+                    error_code,
+                    error_message,
+                    retryable,
+                    provider_name,
+                    provider_version,
+                    result_json,
+                    lease_owner,
+                    lease_expires_at,
+                    execution_context_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.task_id,
+                    record.document_id,
+                    record.project_id,
+                    record.source_parse_task_id,
+                    record.status.value,
+                    record.idempotency_key,
+                    record.attempt_count,
+                    record.error_code,
+                    record.error_message,
+                    int(record.retryable),
+                    record.provider_name,
+                    record.provider_version,
+                    json.dumps(record.result_json, sort_keys=True) if record.result_json is not None else None,
+                    record.lease_owner,
+                    record.lease_expires_at,
+                    _json_payload(record.execution_context_json),
+                ),
+            )
+            row = connection.execute(
+                """
+                SELECT *
+                FROM ocr_tasks
+                WHERE project_id = ? AND document_id = ? AND idempotency_key = ?
+                """,
+                (record.project_id, record.document_id, record.idempotency_key),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("ocr task insert did not produce a readable row")
+        return _ocr_task_from_row(row)
+
+    def get_active_ocr_task(
+        self,
+        *,
+        project_id: str,
+        document_id: str,
+    ) -> OcrTaskView | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT *
+                FROM ocr_tasks
+                WHERE project_id = ?
+                  AND document_id = ?
+                  AND status IN (?, ?)
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 1
+                """,
+                (
+                    project_id,
+                    document_id,
+                    OcrTaskStatus.PENDING.value,
+                    OcrTaskStatus.RUNNING.value,
+                ),
+            ).fetchone()
+        return _ocr_task_view_from_row(row) if row is not None else None
+
+    def get_ocr_task(self, *, project_id: str, task_id: str) -> OcrTaskView | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM ocr_tasks WHERE project_id = ? AND task_id = ?",
+                (project_id, task_id),
+            ).fetchone()
+        return _ocr_task_view_from_row(row) if row is not None else None
+
+    def get_ocr_task_project_id(self, *, task_id: str) -> str | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT project_id FROM ocr_tasks WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+        return row["project_id"] if row is not None else None
+
+    def get_latest_ocr_task(
+        self,
+        *,
+        project_id: str,
+        document_id: str,
+    ) -> OcrTaskView | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT *
+                FROM ocr_tasks
+                WHERE project_id = ? AND document_id = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 1
+                """,
+                (project_id, document_id),
+            ).fetchone()
+        return _ocr_task_view_from_row(row) if row is not None else None
+
+    def list_ready_ocr_tasks(
+        self,
+        *,
+        limit: int,
+    ) -> list[OcrTaskView]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT *
+                FROM ocr_tasks
+                WHERE status = ?
+                   OR (
+                        status = ?
+                        AND lease_owner IS NOT NULL
+                        AND lease_expires_at IS NOT NULL
+                        AND lease_expires_at <= datetime('now')
+                   )
+                ORDER BY created_at ASC, rowid ASC
+                LIMIT ?
+                """,
+                (
+                    OcrTaskStatus.PENDING.value,
+                    OcrTaskStatus.RUNNING.value,
+                    limit,
+                ),
+            ).fetchall()
+        return [_ocr_task_view_from_row(row) for row in rows]
+
+    def claim_ocr_task_running(
+        self,
+        *,
+        project_id: str,
+        task_id: str,
+        lease_owner: str,
+        lease_seconds: int = RUN_LEASE_SECONDS_DEFAULT,
+    ) -> OcrTaskView | None:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE ocr_tasks
+                SET status = ?,
+                    lease_owner = ?,
+                    lease_expires_at = datetime('now', ?),
+                    attempt_count = attempt_count + 1,
+                    error_code = NULL,
+                    error_message = NULL,
+                    retryable = 0,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ? AND task_id = ? AND status = ?
+                """,
+                (
+                    OcrTaskStatus.RUNNING.value,
+                    lease_owner,
+                    _lease_modifier(lease_seconds),
+                    project_id,
+                    task_id,
+                    OcrTaskStatus.PENDING.value,
+                ),
+            )
+            if cursor.rowcount == 0:
+                return None
+            row = connection.execute(
+                "SELECT * FROM ocr_tasks WHERE project_id = ? AND task_id = ?",
+                (project_id, task_id),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("ocr task not found after claiming running")
+        return _ocr_task_view_from_row(row)
+
+    def takeover_ocr_task_running(
+        self,
+        *,
+        project_id: str,
+        task_id: str,
+        lease_owner: str,
+        lease_seconds: int = RUN_LEASE_SECONDS_DEFAULT,
+        max_attempts: int = RUN_MAX_ATTEMPTS_DEFAULT,
+    ) -> OcrTaskView | None:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE ocr_tasks
+                SET lease_owner = ?,
+                    lease_expires_at = datetime('now', ?),
+                    attempt_count = attempt_count + 1,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND task_id = ?
+                  AND status = ?
+                  AND lease_owner IS NOT NULL
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at <= datetime('now')
+                  AND attempt_count < ?
+                """,
+                (
+                    lease_owner,
+                    _lease_modifier(lease_seconds),
+                    project_id,
+                    task_id,
+                    OcrTaskStatus.RUNNING.value,
+                    max_attempts,
+                ),
+            )
+            if cursor.rowcount == 0:
+                return None
+            row = connection.execute(
+                "SELECT * FROM ocr_tasks WHERE project_id = ? AND task_id = ?",
+                (project_id, task_id),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("ocr task not found after taking over")
+        return _ocr_task_view_from_row(row)
+
+    def fail_ocr_task_after_exhausted_recovery(
+        self,
+        *,
+        project_id: str,
+        task_id: str,
+        error_code: str,
+        error_message: str,
+        max_attempts: int = RUN_MAX_ATTEMPTS_DEFAULT,
+    ) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE ocr_tasks
+                SET status = ?,
+                    error_code = ?,
+                    error_message = ?,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND task_id = ?
+                  AND status = ?
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at <= datetime('now')
+                  AND attempt_count >= ?
+                """,
+                (
+                    OcrTaskStatus.FAILED.value,
+                    error_code,
+                    error_message,
+                    project_id,
+                    task_id,
+                    OcrTaskStatus.RUNNING.value,
+                    max_attempts,
+                ),
+            )
+        return cursor.rowcount > 0
 
     def get_requirement_run(
         self,
@@ -583,6 +871,19 @@ class DocumentRepository:
             ).fetchone()
         return _scoring_run_view_from_row(row) if row is not None else None
 
+    def get_scoring_run_project_id(self, *, run_id: str) -> str | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT s.project_id
+                FROM scoring_runs s
+                JOIN documents d ON d.document_id = s.document_id
+                WHERE s.run_id = ? AND d.status != ?
+                """,
+                (run_id, DocumentStatus.DELETED.value),
+            ).fetchone()
+        return str(row["project_id"]) if row is not None else None
+
     def get_latest_scoring_run_for_requirement(
         self,
         *,
@@ -939,6 +1240,11 @@ class DocumentRepository:
         retryable: bool,
     ) -> ParseTaskRecord:
         with self._connect() as connection:
+            document_status = (
+                DocumentStatus.OCR_REQUIRED.value
+                if error_type is ParseErrorType.OCR_REQUIRED
+                else DocumentStatus.FAILED.value
+            )
             connection.execute(
                 """
                 UPDATE parse_tasks
@@ -964,7 +1270,7 @@ class DocumentRepository:
                 SET status = ?, updated_at = CURRENT_TIMESTAMP
                 WHERE project_id = ? AND document_id = ?
                 """,
-                (DocumentStatus.FAILED.value, project_id, document_id),
+                (document_status, project_id, document_id),
             )
             row = connection.execute(
                 "SELECT * FROM parse_tasks WHERE project_id = ? AND task_id = ?",
@@ -973,6 +1279,432 @@ class DocumentRepository:
         if row is None:
             raise RuntimeError("parse task not found after marking failed")
         return _task_from_row(row)
+
+    def claim_ocr_task_running(
+        self,
+        *,
+        project_id: str,
+        task_id: str,
+        lease_owner: str,
+        lease_seconds: int = RUN_LEASE_SECONDS_DEFAULT,
+    ) -> OcrTaskView | None:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE ocr_tasks
+                SET status = ?,
+                    lease_owner = ?,
+                    lease_expires_at = datetime('now', ?),
+                    attempt_count = attempt_count + 1,
+                    error_code = NULL,
+                    error_message = NULL,
+                    retryable = 0,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ? AND task_id = ? AND status = ?
+                """,
+                (
+                    OcrTaskStatus.RUNNING.value,
+                    lease_owner,
+                    _lease_modifier(lease_seconds),
+                    project_id,
+                    task_id,
+                    OcrTaskStatus.PENDING.value,
+                ),
+            )
+            if cursor.rowcount == 0:
+                return None
+            connection.execute(
+                """
+                UPDATE documents
+                SET status = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = (
+                    SELECT project_id FROM ocr_tasks WHERE project_id = ? AND task_id = ?
+                )
+                  AND document_id = (
+                    SELECT document_id FROM ocr_tasks WHERE project_id = ? AND task_id = ?
+                )
+                """,
+                (
+                    DocumentStatus.OCR_RUNNING.value,
+                    project_id,
+                    task_id,
+                    project_id,
+                    task_id,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM ocr_tasks WHERE project_id = ? AND task_id = ?",
+                (project_id, task_id),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("ocr task not found after marking running")
+        return _ocr_task_view_from_row(row)
+
+    def takeover_ocr_task_running(
+        self,
+        *,
+        project_id: str,
+        task_id: str,
+        lease_owner: str,
+        lease_seconds: int = RUN_LEASE_SECONDS_DEFAULT,
+        max_attempts: int = RUN_MAX_ATTEMPTS_DEFAULT,
+    ) -> OcrTaskView | None:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE ocr_tasks
+                SET lease_owner = ?,
+                    lease_expires_at = datetime('now', ?),
+                    attempt_count = attempt_count + 1,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND task_id = ?
+                  AND status = ?
+                  AND lease_owner IS NOT NULL
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at <= datetime('now')
+                  AND attempt_count < ?
+                """,
+                (
+                    lease_owner,
+                    _lease_modifier(lease_seconds),
+                    project_id,
+                    task_id,
+                    OcrTaskStatus.RUNNING.value,
+                    max_attempts,
+                ),
+            )
+            if cursor.rowcount == 0:
+                return None
+            row = connection.execute(
+                "SELECT * FROM ocr_tasks WHERE project_id = ? AND task_id = ?",
+                (project_id, task_id),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("ocr task not found after taking over")
+        return _ocr_task_view_from_row(row)
+
+    def fail_ocr_task_after_exhausted_recovery(
+        self,
+        *,
+        project_id: str,
+        task_id: str,
+        error_code: str,
+        error_message: str,
+        max_attempts: int = RUN_MAX_ATTEMPTS_DEFAULT,
+    ) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE ocr_tasks
+                SET status = ?,
+                    error_code = ?,
+                    error_message = ?,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND task_id = ?
+                  AND status = ?
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at <= datetime('now')
+                  AND attempt_count >= ?
+                """,
+                (
+                    OcrTaskStatus.FAILED.value,
+                    error_code,
+                    error_message,
+                    project_id,
+                    task_id,
+                    OcrTaskStatus.RUNNING.value,
+                    max_attempts,
+                ),
+            )
+        return cursor.rowcount > 0
+
+    def reset_ocr_task_for_retry(self, *, project_id: str, task_id: str) -> OcrTaskView:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE ocr_tasks
+                SET status = ?,
+                    error_code = NULL,
+                    error_message = NULL,
+                    retryable = 0,
+                    provider_name = NULL,
+                    provider_version = NULL,
+                    result_json = NULL,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ? AND task_id = ? AND status = ?
+                """,
+                (
+                    OcrTaskStatus.PENDING.value,
+                    project_id,
+                    task_id,
+                    OcrTaskStatus.FAILED.value,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE documents
+                SET status = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = (
+                    SELECT project_id FROM ocr_tasks WHERE project_id = ? AND task_id = ?
+                )
+                  AND document_id = (
+                    SELECT document_id FROM ocr_tasks WHERE project_id = ? AND task_id = ?
+                )
+                """,
+                (
+                    DocumentStatus.OCR_PENDING.value,
+                    project_id,
+                    task_id,
+                    project_id,
+                    task_id,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM ocr_tasks WHERE project_id = ? AND task_id = ?",
+                (project_id, task_id),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("ocr task not found after resetting for retry")
+        return _ocr_task_view_from_row(row)
+
+    def mark_ocr_task_failed(
+        self,
+        *,
+        project_id: str,
+        task_id: str,
+        error_code: str,
+        error_message: str,
+        retryable: bool,
+        lease_owner: str | None = None,
+    ) -> OcrTaskView:
+        with self._connect() as connection:
+            if lease_owner is None:
+                connection.execute(
+                    """
+                    UPDATE ocr_tasks
+                    SET status = ?,
+                        error_code = ?,
+                        error_message = ?,
+                        retryable = ?,
+                        lease_owner = NULL,
+                        lease_expires_at = NULL,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE project_id = ? AND task_id = ?
+                    """,
+                    (
+                        OcrTaskStatus.FAILED.value,
+                        error_code,
+                        error_message,
+                        int(retryable),
+                        project_id,
+                        task_id,
+                    ),
+                )
+            else:
+                cursor = connection.execute(
+                    """
+                    UPDATE ocr_tasks
+                    SET status = ?,
+                        error_code = ?,
+                        error_message = ?,
+                        retryable = ?,
+                        lease_owner = NULL,
+                        lease_expires_at = NULL,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE project_id = ? AND task_id = ? AND lease_owner = ?
+                    """,
+                    (
+                        OcrTaskStatus.FAILED.value,
+                        error_code,
+                        error_message,
+                        int(retryable),
+                        project_id,
+                        task_id,
+                        lease_owner,
+                    ),
+                )
+                if cursor.rowcount == 0:
+                    raise RunLeaseLostError("ocr task lease is no longer held")
+            connection.execute(
+                """
+                UPDATE documents
+                SET status = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = (
+                    SELECT project_id FROM ocr_tasks WHERE project_id = ? AND task_id = ?
+                )
+                  AND document_id = (
+                    SELECT document_id FROM ocr_tasks WHERE project_id = ? AND task_id = ?
+                )
+                """,
+                (
+                    DocumentStatus.FAILED.value,
+                    project_id,
+                    task_id,
+                    project_id,
+                    task_id,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM ocr_tasks WHERE project_id = ? AND task_id = ?",
+                (project_id, task_id),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("ocr task not found after marking failed")
+        return _ocr_task_view_from_row(row)
+
+    def replace_ocr_result(
+        self,
+        *,
+        project_id: str,
+        task_id: str,
+        document_id: str,
+        page_count: int,
+        provider_name: str,
+        provider_version: str,
+        blocks: list[ParsedDocumentBlock],
+        tables: list[ParsedTable],
+        result_json: dict[str, object],
+        lease_owner: str | None = None,
+    ) -> OcrTaskView:
+        with self._connect() as connection:
+            connection.execute("DELETE FROM document_tables WHERE document_id = ?", (document_id,))
+            connection.execute("DELETE FROM document_blocks WHERE document_id = ?", (document_id,))
+            for block in blocks:
+                connection.execute(
+                    """
+                    INSERT INTO document_blocks(
+                        document_id,
+                        page_number,
+                        block_id,
+                        block_type,
+                        text,
+                        bounding_box_json,
+                        parser_name,
+                        parser_version,
+                        metadata_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        block.document_id,
+                        block.page_number,
+                        block.block_id,
+                        block.block_type,
+                        block.text,
+                        _model_json(block.bounding_box),
+                        block.parser_name,
+                        block.parser_version,
+                        json.dumps(block.metadata, sort_keys=True),
+                    ),
+                )
+            for table in tables:
+                connection.execute(
+                    """
+                    INSERT INTO document_tables(
+                        document_id,
+                        table_id,
+                        page_number,
+                        rows_json,
+                        cells_json,
+                        bounding_box_json
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        document_id,
+                        table.table_id,
+                        table.page_number,
+                        json.dumps(table.rows, sort_keys=True),
+                        json.dumps(
+                            [cell.model_dump(mode="json") for cell in table.cells],
+                            sort_keys=True,
+                        ),
+                        _model_json(table.bounding_box),
+                    ),
+                )
+            connection.execute(
+                """
+                UPDATE documents
+                SET status = ?,
+                    page_count = ?,
+                    parser_name = ?,
+                    parser_version = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ? AND document_id = ?
+                """,
+                (
+                    DocumentStatus.PARSED.value,
+                    page_count,
+                    provider_name,
+                    provider_version,
+                    project_id,
+                    document_id,
+                ),
+            )
+            if lease_owner is None:
+                connection.execute(
+                    """
+                    UPDATE ocr_tasks
+                    SET status = ?,
+                        error_code = NULL,
+                        error_message = NULL,
+                        retryable = 0,
+                        provider_name = ?,
+                        provider_version = ?,
+                        result_json = ?,
+                        lease_owner = NULL,
+                        lease_expires_at = NULL,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE project_id = ? AND task_id = ?
+                    """,
+                    (
+                        OcrTaskStatus.SUCCEEDED.value,
+                        provider_name,
+                        provider_version,
+                        json.dumps(result_json, sort_keys=True),
+                        project_id,
+                        task_id,
+                    ),
+                )
+            else:
+                cursor = connection.execute(
+                    """
+                    UPDATE ocr_tasks
+                    SET status = ?,
+                        error_code = NULL,
+                        error_message = NULL,
+                        retryable = 0,
+                        provider_name = ?,
+                        provider_version = ?,
+                        result_json = ?,
+                        lease_owner = NULL,
+                        lease_expires_at = NULL,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE project_id = ? AND task_id = ? AND lease_owner = ?
+                    """,
+                    (
+                        OcrTaskStatus.SUCCEEDED.value,
+                        provider_name,
+                        provider_version,
+                        json.dumps(result_json, sort_keys=True),
+                        project_id,
+                        task_id,
+                        lease_owner,
+                    ),
+                )
+                if cursor.rowcount == 0:
+                    raise RunLeaseLostError("ocr task lease is no longer held")
+            row = connection.execute(
+                "SELECT * FROM ocr_tasks WHERE project_id = ? AND task_id = ?",
+                (project_id, task_id),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("ocr task not found after saving ocr result")
+        return _ocr_task_view_from_row(row)
 
     def replace_parse_result(
         self,
@@ -1100,9 +1832,9 @@ class DocumentRepository:
                 "SELECT b.*",
                 "FROM document_blocks b",
                 "JOIN documents d ON d.document_id = b.document_id",
-                "WHERE d.project_id = ? AND d.status != ?",
+                "WHERE d.project_id = ? AND d.status = ?",
             ]
-            params: list[Any] = [project_id, DocumentStatus.DELETED.value]
+            params: list[Any] = [project_id, DocumentStatus.PARSED.value]
             if document_id is not None:
                 sql.append("AND b.document_id = ?")
                 params.append(document_id)
@@ -1134,14 +1866,14 @@ class DocumentRepository:
                   AND b.document_id = ?
                   AND b.page_number = ?
                   AND b.block_id = ?
-                  AND d.status != ?
+                  AND d.status = ?
                 """,
                 (
                     project_id,
                     document_id,
                     page_number,
                     block_id,
-                    DocumentStatus.DELETED.value,
+                    DocumentStatus.PARSED.value,
                 ),
             ).fetchone()
         return _block_from_row(row) if row is not None else None
@@ -1153,10 +1885,10 @@ class DocumentRepository:
                 SELECT t.*
                 FROM document_tables t
                 JOIN documents d ON d.document_id = t.document_id
-                WHERE d.project_id = ? AND t.document_id = ? AND d.status != ?
+                WHERE d.project_id = ? AND t.document_id = ? AND d.status = ?
                 ORDER BY t.page_number, t.id
                 """,
-                (project_id, document_id, DocumentStatus.DELETED.value),
+                (project_id, document_id, DocumentStatus.PARSED.value),
             ).fetchall()
         return [_table_from_row(row) for row in rows]
 
@@ -1228,6 +1960,51 @@ def _task_from_row(row: sqlite3.Row) -> ParseTaskRecord:
         retryable=bool(row["retryable"]),
         parser_name=row["parser_name"],
         parser_version=row["parser_version"],
+    )
+
+
+def _ocr_task_from_row(row: sqlite3.Row) -> OcrTaskRecord:
+    result_json_raw = row["result_json"]
+    return OcrTaskRecord(
+        task_id=row["task_id"],
+        document_id=row["document_id"],
+        project_id=row["project_id"],
+        source_parse_task_id=row["source_parse_task_id"],
+        status=OcrTaskStatus(row["status"]),
+        idempotency_key=row["idempotency_key"],
+        attempt_count=row["attempt_count"],
+        error_code=row["error_code"],
+        error_message=row["error_message"],
+        retryable=bool(row["retryable"]),
+        provider_name=row["provider_name"],
+        provider_version=row["provider_version"],
+        result_json=json.loads(result_json_raw) if result_json_raw is not None else None,
+    )
+
+
+def _ocr_task_view_from_row(row: sqlite3.Row) -> OcrTaskView:
+    result_json_raw = row["result_json"]
+    return OcrTaskView(
+        task_id=row["task_id"],
+        document_id=row["document_id"],
+        project_id=row["project_id"],
+        source_parse_task_id=row["source_parse_task_id"],
+        status=OcrTaskStatus(row["status"]),
+        idempotency_key=row["idempotency_key"],
+        attempt_count=row["attempt_count"],
+        error_code=row["error_code"],
+        error_message=row["error_message"],
+        retryable=bool(row["retryable"]),
+        provider_name=row["provider_name"],
+        provider_version=row["provider_version"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        result_json=json.loads(result_json_raw) if result_json_raw is not None else None,
+        lease_owner=row["lease_owner"],
+        lease_expires_at=row["lease_expires_at"],
+        execution_context_json=json.loads(row["execution_context_json"])
+        if row["execution_context_json"] is not None
+        else None,
     )
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import zlib
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 
@@ -27,6 +28,12 @@ class DocumentParserError(RuntimeError):
         self.retryable = retryable
 
 
+MAX_PDF_PAGES = 200
+MAX_DOCX_MEMBERS = 256
+MAX_DOCX_UNCOMPRESSED_BYTES = 25 * 1024 * 1024
+MAX_DOCX_COMPRESSION_RATIO = 100
+
+
 @dataclass(frozen=True, slots=True)
 class LocalDocumentParserProvider:
     """Pure local parser for text PDFs and OOXML Word documents.
@@ -37,7 +44,7 @@ class LocalDocumentParserProvider:
     """
 
     parser_name: str = "local-stdlib-document-parser"
-    parser_version: str = "1.0.0"
+    parser_version: str = "1.1.0"
     endpoint: str = "local://document-parser"
 
     def parse(
@@ -58,8 +65,14 @@ class LocalDocumentParserProvider:
 
     def _parse_pdf(self, request: ParseDocumentRequest) -> ParseDocumentResult:
         data = request.file_path.read_bytes()
-        page_count = max(1, len(re.findall(rb"/Type\s*/Page\b", data)))
-        page_texts = self._extract_pdf_stream_texts(data)
+        page_count = self._pdf_page_count(data)
+        page_texts = self._extract_pdf_page_texts(data, page_count=page_count)
+        if len(page_texts) < page_count:
+            raise DocumentParserError(
+                ParseErrorType.OCR_REQUIRED,
+                "PDF contains pages without extractable text and requires OCR",
+                retryable=True,
+            )
         page_lines = [_body_lines(text) for text in page_texts]
         header_footer_lines = _repeated_margin_lines(page_lines)
         blocks: list[ParsedDocumentBlock] = []
@@ -191,6 +204,32 @@ class LocalDocumentParserProvider:
             parser_version=self.parser_version,
         )
 
+    def _pdf_page_count(self, data: bytes) -> int:
+        if not data.startswith(b"%PDF-") or b"%%EOF" not in data[-2048:]:
+            raise DocumentParserError(
+                ParseErrorType.PARSER_ERROR,
+                "PDF structure is invalid or truncated",
+                retryable=False,
+            )
+        page_count = max(1, len(re.findall(rb"/Type\s*/Page\b", data)))
+        if page_count > MAX_PDF_PAGES:
+            raise DocumentParserError(
+                ParseErrorType.PARSER_ERROR,
+                "PDF exceeds the supported page limit",
+                retryable=False,
+            )
+        return page_count
+
+    def _extract_pdf_page_texts(self, data: bytes, *, page_count: int) -> list[str]:
+        page_texts = self._extract_pdf_stream_texts(data)
+        if not page_texts and _pdf_has_image_only_content(data):
+            raise DocumentParserError(
+                ParseErrorType.OCR_REQUIRED,
+                "PDF contains image-only pages and requires OCR",
+                retryable=True,
+            )
+        return page_texts[:page_count]
+
     def _extract_pdf_stream_texts(self, data: bytes) -> list[str]:
         texts: list[str] = []
         for match in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", data, flags=re.DOTALL):
@@ -221,6 +260,7 @@ class LocalDocumentParserProvider:
     def _parse_docx(self, request: ParseDocumentRequest) -> ParseDocumentResult:
         try:
             with ZipFile(request.file_path) as archive:
+                _validate_docx_archive(archive)
                 xml_bytes = archive.read("word/document.xml")
         except (BadZipFile, KeyError) as exc:
             raise DocumentParserError(
@@ -228,8 +268,17 @@ class LocalDocumentParserProvider:
                 "DOCX package is invalid or missing document.xml",
                 retryable=False,
             ) from exc
+        except DocumentParserError:
+            raise
 
-        root = ElementTree.fromstring(xml_bytes)
+        try:
+            root = ElementTree.fromstring(xml_bytes)
+        except ElementTree.ParseError as exc:
+            raise DocumentParserError(
+                ParseErrorType.PARSER_ERROR,
+                "DOCX document.xml is not well-formed XML",
+                retryable=False,
+            ) from exc
         namespace = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
         blocks: list[ParsedDocumentBlock] = []
         tables: list[ParsedTable] = []
@@ -327,6 +376,49 @@ def _decode_pdf_literal(value: str) -> str:
     for source, target in replacements.items():
         value = value.replace(source, target)
     return value
+
+
+def _pdf_has_image_only_content(data: bytes) -> bool:
+    return bool(re.search(rb"/Subtype\s*/Image\b|/XObject\b", data))
+
+
+def _validate_docx_archive(archive: ZipFile) -> None:
+    infos = archive.infolist()
+    if len(infos) > MAX_DOCX_MEMBERS:
+        raise DocumentParserError(
+            ParseErrorType.PARSER_ERROR,
+            "DOCX package exceeds the supported member count",
+            retryable=False,
+        )
+    total_uncompressed = 0
+    for info in infos:
+        _validate_docx_member_name(info.filename)
+        total_uncompressed += info.file_size
+        if total_uncompressed > MAX_DOCX_UNCOMPRESSED_BYTES:
+            raise DocumentParserError(
+                ParseErrorType.PARSER_ERROR,
+                "DOCX package exceeds the supported uncompressed size",
+                retryable=False,
+            )
+        if (
+            info.compress_size > 0
+            and info.file_size / info.compress_size > MAX_DOCX_COMPRESSION_RATIO
+        ):
+            raise DocumentParserError(
+                ParseErrorType.PARSER_ERROR,
+                "DOCX package compression ratio exceeds the supported limit",
+                retryable=False,
+            )
+
+
+def _validate_docx_member_name(filename: str) -> None:
+    path = PurePosixPath(filename.replace("\\", "/"))
+    if path.is_absolute() or ".." in path.parts:
+        raise DocumentParserError(
+            ParseErrorType.PARSER_ERROR,
+            "DOCX package contains an unsafe member path",
+            retryable=False,
+        )
 
 
 def _normalize_text(value: str) -> str:
