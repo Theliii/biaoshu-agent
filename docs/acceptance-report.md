@@ -337,3 +337,37 @@ PRIVATE：
 - Reranker 评测使用合成候选，不使用真实企业标书、客户材料或内部文件。
 - Reranker 分数只用于候选排序，不能转换为 `SATISFIED`、`PARTIAL` 或其他业务结论。
 - `T11 - 证据检索与匹配` 仍保持 `PENDING`，因为完整证据检索基础设施和业务匹配闭环尚未完成。
+
+## 14. 2026-08-24 部署演练与运维验收
+
+本轮验收聚焦部署入口、数据库初始化、启动期安全校验、健康探针、OCR worker 生命周期以及 lease/takeover/fencing 的代码级验证。
+
+已真实实现并验证：
+
+- 新增部署入口 `api.launch:create_deployment_app --factory`，会先从环境变量构造 `RuntimeSecurityConfig`，再运行 `validate_startup_security(...)`，最后创建 FastAPI 应用。
+- `BID_AGENT_DEPLOYMENT_MODE` 必须显式提供，未设置会在启动阶段拒绝。
+- OCR Provider 可以通过环境变量选择 `fake` 或 `http`，并可从注入的环境映射中读取配置，便于部署和测试复用同一条路径。
+- `DocumentRepository` 与 `ProjectRepository` 在启动时仍会自动执行 SQLite migration；数据库初始化与升级路径不依赖手工脚本。
+- `GET /health` 与 `GET /ready` 的探针语义保持稳定，`/ready` 只返回数据库状态和 OCR worker 最小运行态。
+- `BID_AGENT_ENABLE_OCR_WORKER=1` 时，worker 会在 FastAPI `lifespan` 中启动并在退出时停止。
+- 单 worker、重启恢复、lease takeover、attempt 计数和 fencing 语义仍由现有测试覆盖。
+
+本轮实际执行并通过的命令：
+
+- `python3 -m pytest tests/test_launch.py tests/test_http_api.py tests/test_ocr_worker.py tests/test_run_lease_migration.py tests/test_repository_concurrency.py tests/test_security_validation.py`
+  - 结果：通过，`63 passed`。
+- `python3 -m ruff check .`
+  - 结果：通过，`All checks passed!`。
+- `python3 -m mypy .`
+  - 结果：通过，`Success: no issues found in 65 source files`。
+- `python3 -m pytest`
+  - 结果：通过，`298 passed`。
+
+未验证原因：
+
+- 真实 Docker Compose 启停：仓库没有 Compose 文件。
+- 真实 Kubernetes readiness/liveness：仓库没有集群清单。
+- 真实多实例滚动升级：没有部署编排和共享存储环境。
+- 真实 PRIVATE 网络出口阻断：只能通过安全校验和测试覆盖，未接入真实网络策略。
+
+原因不是代码缺失，而是仓库当前没有对应的基础设施配置。

@@ -49,6 +49,7 @@
 当前最小后端注册以下路由：
 
 - `GET /health`
+- `GET /ready`
 - `POST /v1/projects`
 - `GET /v1/projects/{project_id}`
 - `POST /v1/projects/{project_id}/documents`
@@ -93,6 +94,16 @@ uvicorn api.main:app --reload
 
 默认数据目录为当前工作目录下的 `.bid-agent-data/`。测试中通常通过 `create_app(data_dir=...)` 注入临时目录和临时 SQLite，避免依赖固定开发机路径。
 
+如果要走部署入口和启动期安全校验，使用：
+
+```bash
+export BID_AGENT_DEPLOYMENT_MODE=PUBLIC_DEMO
+export BID_AGENT_OCR_PROVIDER_KIND=fake
+uvicorn api.launch:create_deployment_app --factory --host 127.0.0.1 --port 8000
+```
+
+部署和探针口径见 `docs/deployment.md`。
+
 ### 健康检查
 
 ```bash
@@ -104,6 +115,30 @@ curl http://127.0.0.1:8000/health
 ```json
 {"status":"ok"}
 ```
+
+### 就绪检查与运行状态
+
+```bash
+curl http://127.0.0.1:8000/ready
+```
+
+预期返回：
+
+```json
+{
+  "status":"ready",
+  "database":"ok",
+  "ocr_worker":{
+    "enabled":false,
+    "running":false,
+    "thread_alive":false,
+    "stop_requested":false,
+    "last_error_type":null
+  }
+}
+```
+
+`/ready` 只暴露最小运行态快照，不会返回正文、堆栈或 provider 原始响应。`/health` 继续保持最小活性探针语义。
 
 ## 常见流程
 
@@ -179,7 +214,7 @@ OCR 现在支持显式 provider 装配：
 
 `http` provider 需要显式配置 endpoint、provider name、provider version、model name 和 timeout；`fake` 仅用于测试和本地边界检查。服务层对 OCR 执行做有界重试，只重试 timeout、network failure、429 和部分可恢复 5xx，401/403、配置错误和非法响应不会重试。失败后的 task 会进入 `FAILED`，不会写入半截 blocks。
 
-OCR worker 是默认关闭的 opt-in 组件。开启后，它会在应用进程内用 SQLite 轮询 `ocr_tasks`，对 `PENDING` task 做原子 claim，对过期 `RUNNING` task 做 takeover，并用 `lease_owner` 做写回 fencing。worker 重启后会优先复用 task 里持久化的 `execution_context_json`，只有缺失时才回退到 `PolicyEngine`。这里不依赖 Redis、Celery、外部队列或 broker。
+OCR worker 是默认关闭的 opt-in 组件。开启后，它会在 FastAPI `lifespan` 中随应用启动，在进程内用 SQLite 轮询 `ocr_tasks`，对 `PENDING` task 做原子 claim，对过期 `RUNNING` task 做 takeover，并用 `lease_owner` 做写回 fencing。worker 重启后会优先复用 task 里持久化的 `execution_context_json`，只有缺失时才回退到 `PolicyEngine`。这里不依赖 Redis、Celery、外部队列或 broker。
 
 OCR 执行日志只记录 `task_id`、`project_id`、`provider`、`attempt`、`duration_ms` 和 `result`，不会写入正文、凭据、绝对路径、原始响应或 traceback。
 

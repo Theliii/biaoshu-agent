@@ -7,6 +7,7 @@ import json
 import os
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from math import isfinite
@@ -111,16 +112,18 @@ class OCRProviderConfig:
         cls,
         *,
         prefix: str = "BID_AGENT_OCR_",
+        environment: Mapping[str, str] | None = None,
     ) -> OCRProviderConfig:
-        endpoint = os.getenv(f"{prefix}ENDPOINT", "").strip()
-        provider_name = os.getenv(f"{prefix}PROVIDER_NAME", "").strip()
-        provider_version = os.getenv(f"{prefix}PROVIDER_VERSION", "").strip()
-        model_name = os.getenv(f"{prefix}MODEL_NAME", "").strip()
-        timeout_raw = os.getenv(f"{prefix}TIMEOUT_SECONDS", "").strip()
-        request_path = os.getenv(f"{prefix}REQUEST_PATH", "/v1/ocr/recognize").strip()
-        region = os.getenv(f"{prefix}REGION", "").strip() or None
-        api_key = os.getenv(f"{prefix}API_KEY", "").strip() or None
-        allow_http = _is_truthy(os.getenv(f"{prefix}ALLOW_HTTP"))
+        env = os.environ if environment is None else environment
+        endpoint = env.get(f"{prefix}ENDPOINT", "").strip()
+        provider_name = env.get(f"{prefix}PROVIDER_NAME", "").strip()
+        provider_version = env.get(f"{prefix}PROVIDER_VERSION", "").strip()
+        model_name = env.get(f"{prefix}MODEL_NAME", "").strip()
+        timeout_raw = env.get(f"{prefix}TIMEOUT_SECONDS", "").strip()
+        request_path = env.get(f"{prefix}REQUEST_PATH", "/v1/ocr/recognize").strip()
+        region = env.get(f"{prefix}REGION", "").strip() or None
+        api_key = env.get(f"{prefix}API_KEY", "").strip() or None
+        allow_http = _is_truthy(env.get(f"{prefix}ALLOW_HTTP"))
         if not endpoint:
             raise RuntimeError("ocr endpoint configuration is required")
         if not provider_name:
@@ -509,12 +512,17 @@ class HttpOCRProviderAdapter:
         )
 
 
-def build_ocr_provider_from_environment(*, prefix: str = "BID_AGENT_OCR_") -> OCRProvider:
-    kind = os.getenv(f"{prefix}PROVIDER_KIND", "").strip().lower()
+def build_ocr_provider_from_environment(
+    *,
+    prefix: str = "BID_AGENT_OCR_",
+    environment: Mapping[str, str] | None = None,
+) -> OCRProvider:
+    env = os.environ if environment is None else environment
+    kind = env.get(f"{prefix}PROVIDER_KIND", "").strip().lower()
     if kind == "fake":
         return FakeOCRProvider(responses=[])
     if kind in {"http", "vendor"}:
-        config = OCRProviderConfig.from_environment(prefix=prefix)
+        config = OCRProviderConfig.from_environment(prefix=prefix, environment=env)
         return HttpOCRProviderAdapter(config=config)
     raise RuntimeError("ocr provider kind must be explicitly configured as http or fake")
 

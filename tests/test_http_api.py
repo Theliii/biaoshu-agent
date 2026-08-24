@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import sqlite3
 from dataclasses import FrozenInstanceError
 from io import BytesIO
@@ -18,6 +19,7 @@ from application import (
     DataRetention,
     DeploymentScope,
     NetworkAllowlist,
+    OcrWorkerConfig,
     ProviderEndpointConfig,
     RuntimeSecurityConfig,
     ScoringExtractionService,
@@ -132,21 +134,87 @@ def test_ocr_worker_is_opt_in_and_validated(
         enable_ocr_worker=True,
         ocr_worker_poll_interval_seconds=0.25,
     )
-    assert worker_app.state.ocr_worker is not None
+    assert worker_app.state.ocr_worker is None
 
     with TestClient(worker_app):
-        pass
+        assert worker_app.state.ocr_worker is not None
+        assert start_calls == [worker_app.state.ocr_worker.worker_id]
 
-    assert start_calls == [worker_app.state.ocr_worker.worker_id]
+    assert worker_app.state.ocr_worker is not None
     assert stop_calls == [worker_app.state.ocr_worker.worker_id]
 
-    with pytest.raises(ValueError, match="poll_interval_seconds must be positive"):
-        create_app(
-            data_dir=tmp_path / "invalid-worker-data",
-            ocr_provider=FakeOCRProvider(responses=[]),
-            enable_ocr_worker=True,
-            ocr_worker_poll_interval_seconds=0,
-        )
+    with TestClient(worker_app):
+        assert worker_app.state.ocr_worker is not None
+
+    assert start_calls == [
+        worker_app.state.ocr_worker.worker_id,
+        worker_app.state.ocr_worker.worker_id,
+    ]
+    assert stop_calls == [
+        worker_app.state.ocr_worker.worker_id,
+        worker_app.state.ocr_worker.worker_id,
+    ]
+
+    with pytest.raises(
+        ValueError,
+        match="lease_seconds must be greater than poll_interval_seconds",
+    ):
+        OcrWorkerConfig(poll_interval_seconds=1.0, lease_seconds=1)
+
+
+def test_ocr_worker_startup_failure_propagates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _start(self: Any) -> None:
+        raise RuntimeError("worker startup boom")
+
+    monkeypatch.setattr("application.ocr_worker.OcrTaskWorker.start", _start)
+
+    worker_app = create_app(
+        data_dir=tmp_path / "startup-failure",
+        ocr_provider=FakeOCRProvider(responses=[]),
+        enable_ocr_worker=True,
+    )
+
+    with pytest.raises(RuntimeError, match="worker startup boom"):
+        with TestClient(worker_app):
+            pass
+
+
+def test_ocr_worker_background_exception_is_logged(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _run_once(self: Any) -> int:
+        raise RuntimeError("background worker boom")
+
+    monkeypatch.setattr("application.ocr_worker.OcrTaskWorker.run_once", _run_once)
+    caplog.set_level(logging.ERROR, logger="application.ocr_worker")
+
+    worker_app = create_app(
+        data_dir=tmp_path / "background-error",
+        ocr_provider=FakeOCRProvider(responses=[]),
+        enable_ocr_worker=True,
+        ocr_worker_poll_interval_seconds=0.01,
+    )
+
+    with TestClient(worker_app):
+        worker = cast(Any, worker_app.state.ocr_worker)
+        assert worker is not None
+        thread = worker._thread
+        assert thread is not None
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+
+    records = [
+        record for record in caplog.records if getattr(record, "event", None) == "worker_error"
+    ]
+    assert records
+    assert any(getattr(record, "error_type", None) == "RuntimeError" for record in records)
+    assert "background worker boom" not in caplog.text
+    assert "Traceback" not in caplog.text
 
 
 def _create_project(
@@ -254,6 +322,20 @@ def test_health_and_project_lifecycle(tmp_path: Path) -> None:
     assert health_response.status_code == 200
     assert _response_json(health_response) == {"status": "ok"}
 
+    ready_response = client.get("/ready")
+    assert ready_response.status_code == 200
+    assert _response_json(ready_response) == {
+        "status": "ready",
+        "database": "ok",
+        "ocr_worker": {
+            "enabled": False,
+            "running": False,
+            "thread_alive": False,
+            "stop_requested": False,
+            "last_error_type": None,
+        },
+    }
+
     create_response = client.post(
         "/v1/projects",
         json={
@@ -293,6 +375,7 @@ def test_http_routes_are_registered(tmp_path: Path) -> None:
 
     assert {
         ("GET", "/health"),
+        ("GET", "/ready"),
         ("POST", "/v1/projects"),
         ("GET", "/v1/projects/{project_id}"),
         ("POST", "/v1/projects/{project_id}/documents"),

@@ -99,7 +99,9 @@ HTTP adapter 会把 provider 失败稳定映射为可诊断错误码：
 - 失败后不会写入半截 blocks
 - 只有任务不存在、状态非法或策略未授权这类前置错误才直接抛出异常
 
-OCR worker 是一个默认关闭的、进程内的 SQLite polling worker。启用后，它会轮询 `ocr_tasks`，对 `PENDING` 任务做原子 claim，对过期 `RUNNING` 任务做 takeover，并用 `lease_owner` 和 `lease_expires_at` fencing 写回结果。worker 重启后会优先恢复 task 自带的 `execution_context_json`，只有历史记录缺失该字段时才回退到 `PolicyEngine` 重新构建上下文。worker 的异常日志只保留结构化字段，不记录 traceback、正文或 provider 原始响应。这里没有 Redis、Celery、外部队列或 broker。
+OCR worker 是一个默认关闭的、进程内的 SQLite polling worker。启用后，它会在 FastAPI `lifespan` 中启动并退出，轮询 `ocr_tasks`，对 `PENDING` 任务做原子 claim，对过期 `RUNNING` 任务做 takeover，并用 `lease_owner` 和 `lease_expires_at` fencing 写回结果。worker 重启后会优先恢复 task 自带的 `execution_context_json`，只有历史记录缺失该字段时才回退到 `PolicyEngine` 重新构建上下文。worker 的异常日志只保留结构化字段，不记录 traceback、正文或 provider 原始响应。这里没有 Redis、Celery、外部队列或 broker。
+
+应用同时暴露一个轻量 `GET /ready` 就绪检查，用来查看数据库初始化是否完成以及 OCR worker 是否处于运行、停止或最近失败状态。这个接口只返回结构化快照，不包含正文、堆栈、SQL 或 provider 细节。
 
 执行日志只记录这些结构化字段：
 

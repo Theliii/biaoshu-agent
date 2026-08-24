@@ -159,6 +159,71 @@ def _build_worker(
     )
 
 
+def test_worker_config_rejects_too_short_lease() -> None:
+    with pytest.raises(
+        ValueError,
+        match="lease_seconds must be greater than poll_interval_seconds",
+    ):
+        OcrWorkerConfig(poll_interval_seconds=2.0, lease_seconds=2)
+
+
+def test_worker_lifecycle_logs_start_and_stop(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app = create_app(
+        data_dir=tmp_path / "data",
+        ocr_provider=_SuccessfulOCRProvider(
+            result=_ocr_result(
+                document_id="placeholder",
+                task_id="placeholder",
+                block_text="Lifecycle OCR text",
+                block_id="lifecycle-block",
+            )
+        ),
+        enable_ocr_worker=True,
+        ocr_worker_poll_interval_seconds=0.01,
+    )
+    caplog.set_level(logging.INFO, logger="application.ocr_worker")
+
+    with TestClient(app):
+        worker = cast(Any, app.state.ocr_worker)
+        assert worker is not None
+
+    events = [getattr(record, "event", None) for record in caplog.records]
+    assert "worker_started" in events
+    assert "worker_stopped" in events
+    assert "Lifecycle OCR text" not in caplog.text
+
+
+def test_worker_runtime_status_reflects_lifecycle(
+    tmp_path: Path,
+) -> None:
+    app = create_app(
+        data_dir=tmp_path / "status",
+        ocr_provider=_SuccessfulOCRProvider(
+            result=_ocr_result(
+                document_id="placeholder",
+                task_id="placeholder",
+                block_text="Status OCR text",
+                block_id="status-block",
+            )
+        ),
+        enable_ocr_worker=True,
+        ocr_worker_poll_interval_seconds=0.01,
+    )
+
+    with TestClient(app):
+        worker = cast(Any, app.state.ocr_worker)
+        assert worker is not None
+        status = worker.runtime_status()
+        assert status.worker_id == worker.worker_id
+        assert status.running
+        assert status.thread_alive
+        assert not status.stop_requested
+        assert status.last_error_type is None
+
+
 def test_worker_recovers_expired_running_task_from_persisted_context(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -266,7 +331,7 @@ def test_worker_failure_logs_do_not_leak_sensitive_text(
     ]
     assert records
     assert all(record.exc_text is None for record in records)
-    assert any(getattr(record, "event", None) == "ocr_task_failed" for record in records)
+    assert any(getattr(record, "event", None) == "worker_error" for record in records)
     assert all("raw provider failure" not in record.getMessage() for record in records)
     assert "raw provider failure" not in caplog.text
     assert "secret token" not in caplog.text

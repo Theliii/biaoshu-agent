@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, cast
@@ -188,7 +189,33 @@ def create_app(
         ocr_provider_version=selected_ocr_provider.provider_version,
     )
 
-    app = FastAPI(title="bid-policy-engine", version="0.1.0")
+    def _build_ocr_worker() -> OcrTaskWorker:
+        return OcrTaskWorker(
+            document_repository=document_repository,
+            project_repository=project_repository,
+            policy_engine=policy_engine,
+            document_service_config=document_service_config,
+            document_parser=document_parser,
+            ocr_provider=selected_ocr_provider,
+            config=OcrWorkerConfig(poll_interval_seconds=ocr_worker_poll_interval_seconds),
+        )
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if enable_ocr_worker:
+            worker = cast(OcrTaskWorker | None, app.state.ocr_worker)
+            if worker is None:
+                worker = _build_ocr_worker()
+                app.state.ocr_worker = worker
+            worker.start()
+        try:
+            yield
+        finally:
+            worker = cast(OcrTaskWorker | None, app.state.ocr_worker)
+            if worker is not None:
+                worker.stop()
+
+    app = FastAPI(title="bid-policy-engine", version="0.1.0", lifespan=lifespan)
     app.state.bundle = AppBundle(
         project_repository=project_repository,
         document_repository=document_repository,
@@ -201,28 +228,6 @@ def create_app(
         scoring_service=scoring_service,
     )
     app.state.ocr_worker = None
-    if enable_ocr_worker:
-        app.state.ocr_worker = OcrTaskWorker(
-            document_repository=document_repository,
-            project_repository=project_repository,
-            policy_engine=policy_engine,
-            document_service_config=document_service_config,
-            document_parser=document_parser,
-            ocr_provider=selected_ocr_provider,
-            config=OcrWorkerConfig(poll_interval_seconds=ocr_worker_poll_interval_seconds),
-        )
-
-        @app.on_event("startup")
-        def _start_ocr_worker() -> None:
-            worker = app.state.ocr_worker
-            if worker is not None:
-                worker.start()
-
-        @app.on_event("shutdown")
-        def _stop_ocr_worker() -> None:
-            worker = app.state.ocr_worker
-            if worker is not None:
-                worker.stop()
 
     @app.middleware("http")
     async def assign_request_id(
@@ -276,6 +281,32 @@ def create_app(
     @app.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.get("/ready")
+    def ready(request: Request) -> dict[str, object]:
+        worker = cast(OcrTaskWorker | None, request.app.state.ocr_worker)
+        worker_status = worker.runtime_status() if worker is not None else None
+        if worker_status is None:
+            worker_payload: dict[str, object] = {
+                "enabled": False,
+                "running": False,
+                "thread_alive": False,
+                "stop_requested": False,
+                "last_error_type": None,
+            }
+        else:
+            worker_payload = {
+                "enabled": True,
+                "running": worker_status.running,
+                "thread_alive": worker_status.thread_alive,
+                "stop_requested": worker_status.stop_requested,
+                "last_error_type": worker_status.last_error_type,
+            }
+        return {
+            "status": "ready",
+            "database": "ok",
+            "ocr_worker": worker_payload,
+        }
 
     @app.post("/v1/projects")
     def create_project(payload: ProjectCreateRequest, request: Request) -> dict[str, object]:
