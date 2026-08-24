@@ -4,19 +4,18 @@ from __future__ import annotations
 
 import logging
 import threading
-import time
 from dataclasses import dataclass, field
 from uuid import uuid4
 
-from domain import ExecutionContext, PolicyEngine, execution_context_from_json
+from domain import ExecutionContext, PolicyEngine, ProviderKind, execution_context_from_json
 from domain.document import OcrTaskStatus, OcrTaskView
+from infrastructure import ProjectRepository
 from infrastructure.document_repository import (
     RUN_LEASE_SECONDS_DEFAULT,
     RUN_MAX_ATTEMPTS_DEFAULT,
     DocumentRepository,
     RunLeaseLostError,
 )
-from infrastructure import ProjectRepository
 from providers.document_parser import LocalDocumentParserProvider
 from providers.interfaces import OCRProvider
 
@@ -28,7 +27,6 @@ from .security_validation import (
     ProviderEndpointConfig,
     RuntimeSecurityConfig,
 )
-from domain import ProviderKind
 
 logger = logging.getLogger(__name__)
 
@@ -87,7 +85,10 @@ class OcrTaskWorker:
             acquired = self._acquire_task(task.project_id, task.task_id, task.status)
             if acquired is None:
                 continue
-            execution_context = self._resolve_execution_context(acquired.project_id, acquired.task_id)
+            execution_context = self._resolve_execution_context(
+                acquired.project_id,
+                acquired.task_id,
+            )
             service = self._service_for(acquired.project_id)
             try:
                 service.run_ocr_task(
@@ -101,19 +102,23 @@ class OcrTaskWorker:
                 logger.info(
                     "ocr task lease lost during execution",
                     extra={
+                        "event": "ocr_task_lease_lost",
                         "task_id": acquired.task_id,
                         "project_id": acquired.project_id,
                         "worker_id": self.worker_id,
                     },
                 )
-            except Exception:
-                logger.exception(
+            except Exception as exc:
+                logger.error(
                     "ocr worker failed to execute task",
                     extra={
+                        "event": "ocr_task_failed",
+                        "error_type": type(exc).__name__,
                         "task_id": acquired.task_id,
                         "project_id": acquired.project_id,
                         "worker_id": self.worker_id,
                     },
+                    exc_info=False,
                 )
         return processed
 

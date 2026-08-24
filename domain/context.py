@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
-from collections.abc import Mapping
 
 from .types import (
     DataLevel,
@@ -129,13 +129,9 @@ def execution_context_from_json(payload: Mapping[str, object]) -> ExecutionConte
         ProviderKind(_require_text(provider, "allowed_providers"))
         for provider in allowed_providers_raw
     )
-    network_egress_policy = NetworkEgressPolicy(
-        _require_str(payload, "network_egress_policy")
-    )
+    network_egress_policy = NetworkEgressPolicy(_require_str(payload, "network_egress_policy"))
     tracing_policy = TracingPolicy(_require_str(payload, "tracing_policy"))
-    export_approval_policy = ExportApprovalPolicy(
-        _require_str(payload, "export_approval_policy")
-    )
+    export_approval_policy = ExportApprovalPolicy(_require_str(payload, "export_approval_policy"))
     retention_days_raw = payload.get("retention_days")
     if not isinstance(retention_days_raw, int) or retention_days_raw <= 0:
         raise ValueError("retention_days must be a positive integer")

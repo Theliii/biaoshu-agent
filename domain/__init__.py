@@ -1,6 +1,12 @@
 """Domain primitives for the tender policy engine."""
 
-from .context import ExecutionContext, PolicyAuditMetadata, RetentionPolicy
+from .context import (
+    ExecutionContext,
+    PolicyAuditMetadata,
+    RetentionPolicy,
+    execution_context_from_json,
+    execution_context_to_json,
+)
 from .document import (
     SCORING_RUBRIC_VERSION,
     BoundingBox,
@@ -109,4 +115,6 @@ __all__ = [
     "RetrievalQuery",
     "RetrievalResult",
     "TracingPolicy",
+    "execution_context_from_json",
+    "execution_context_to_json",
 ]

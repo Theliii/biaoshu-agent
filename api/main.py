@@ -24,9 +24,9 @@ from application import (
     DocumentRetrievalService,
     DocumentServiceConfig,
     DocumentServiceError,
+    NetworkAllowlist,
     OcrTaskWorker,
     OcrWorkerConfig,
-    NetworkAllowlist,
     ParsedDocumentView,
     ProjectService,
     ProviderEndpointConfig,
@@ -979,9 +979,6 @@ def _ocr_task_payload(task: OcrTaskView) -> dict[str, object]:
                 "created_at": task.created_at,
                 "updated_at": task.updated_at,
                 "result_json": task.result_json,
-                "lease_owner": task.lease_owner,
-                "lease_expires_at": task.lease_expires_at,
-                "execution_context_json": task.execution_context_json,
             }
         ),
     )

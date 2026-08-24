@@ -1,8 +1,8 @@
 # 标书agent
 
-面向政企招投标场景的 Python 后端工程。当前仓库已经具备“最小可运行 HTTP 后端闭环”：可以通过 FastAPI 创建项目、上传并解析合成/公开文档、查询 blocks/tables、执行项目级关键词检索、接入配置驱动的 OCR provider，并在注入 `ScoringExtractionService` 后创建和查询评分运行。
+面向政企招投标场景的 Python 后端工程。当前仓库已经具备“最小可运行 HTTP 后端闭环”：可以通过 FastAPI 创建项目、上传并解析合成/公开文档、查询 blocks/tables、执行项目级关键词检索、接入配置驱动的 OCR provider，并在注入 `ScoringExtractionService` 后创建和查询评分运行。OCR 还带有一个默认关闭的、基于 SQLite 的 polling worker，用来在本地进程内回收和执行待处理任务。
 
-这仍然不是完整产品。仓库目前聚焦后端核心链路和安全边界，不包含前端工作台、真实 LLM 配置、Embedding、VectorStore、异步队列、Docker 部署、响应矩阵、人工审核或 Word/Excel 导出。
+这仍然不是完整产品。仓库目前聚焦后端核心链路和安全边界，不包含前端工作台、真实 LLM 配置、Embedding、VectorStore、Redis/Celery 式外部异步队列、Docker 部署、响应矩阵、人工审核或 Word/Excel 导出。
 
 ## 当前能力
 
@@ -24,6 +24,7 @@
   - 文档上传、解析、删除
   - 项目级关键词检索
   - 评分抽取服务、幂等和 lease 恢复逻辑
+  - OCR task 的 lease claim / takeover / fencing 和 DB-backed polling worker
 - `providers/`
   - LLM 抽象和 Fake Provider
   - 本地文档解析 Provider
@@ -177,6 +178,8 @@ OCR 现在支持显式 provider 装配：
 - `BID_AGENT_OCR_PROVIDER_KIND=fake`
 
 `http` provider 需要显式配置 endpoint、provider name、provider version、model name 和 timeout；`fake` 仅用于测试和本地边界检查。服务层对 OCR 执行做有界重试，只重试 timeout、network failure、429 和部分可恢复 5xx，401/403、配置错误和非法响应不会重试。失败后的 task 会进入 `FAILED`，不会写入半截 blocks。
+
+OCR worker 是默认关闭的 opt-in 组件。开启后，它会在应用进程内用 SQLite 轮询 `ocr_tasks`，对 `PENDING` task 做原子 claim，对过期 `RUNNING` task 做 takeover，并用 `lease_owner` 做写回 fencing。worker 重启后会优先复用 task 里持久化的 `execution_context_json`，只有缺失时才回退到 `PolicyEngine`。这里不依赖 Redis、Celery、外部队列或 broker。
 
 OCR 执行日志只记录 `task_id`、`project_id`、`provider`、`attempt`、`duration_ms` 和 `result`，不会写入正文、凭据、绝对路径、原始响应或 traceback。
 

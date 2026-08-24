@@ -20,13 +20,19 @@ from domain.document import (
     DocumentFileType,
     DocumentRecord,
     DocumentStatus,
+    OcrTaskRecord,
+    OcrTaskStatus,
+    ParsedDocumentBlock,
+    ParseErrorType,
+    ParseTaskRecord,
+    ParseTaskStatus,
     RequirementRunRecord,
     RequirementRunStatus,
     ScoringRunRecord,
     ScoringRunStatus,
 )
 from infrastructure import DocumentRepository
-from infrastructure.document_repository import RunLeaseLostError
+from infrastructure.document_repository import RUN_MAX_ATTEMPTS_DEFAULT, RunLeaseLostError
 from infrastructure.migrations import SQLITE_BUSY_TIMEOUT_SECONDS
 
 _WORKERS = 8
@@ -38,6 +44,7 @@ _KEY = "contended-key"
 _FINGERPRINT = "fingerprint-contended"
 _REQUIREMENT_RUN_ID = "reqrun-contended"
 _SCORING_RUN_ID = "scorerun-contended"
+_OCR_TASK_ID = "ocrtask-contended"
 _EXPIRED_LEASE_SECONDS = 0
 
 
@@ -101,6 +108,60 @@ def _seed_pending_scoring_run(repository: DocumentRepository) -> None:
     )
 
 
+def _ocr_execution_context_json() -> dict[str, object]:
+    return {
+        "project_id": _PROJECT_ID,
+        "request_id": "request-ocr",
+        "mode": "PUBLIC_DEMO",
+        "data_level": "PUBLIC",
+        "allowed_providers": ["DOCUMENT_PARSER", "OCR"],
+        "network_egress_policy": "PUBLIC_AND_INTERNAL",
+        "tracing_policy": "PUBLIC_ALLOWED",
+        "export_approval_policy": "OPTIONAL",
+        "retention_days": 7,
+    }
+
+
+def _seed_ocr_task(
+    repository: DocumentRepository,
+    *,
+    status: OcrTaskStatus = OcrTaskStatus.PENDING,
+    lease_owner: str | None = None,
+    lease_expires_at: str | None = None,
+    attempt_count: int = 0,
+) -> None:
+    repository.insert_parse_task_if_absent(
+        ParseTaskRecord(
+            task_id="parsetask-contended",
+            document_id=_DOCUMENT_ID,
+            project_id=_PROJECT_ID,
+            status=ParseTaskStatus.FAILED,
+            idempotency_key=_KEY,
+            attempt_count=1,
+            error_type=ParseErrorType.OCR_REQUIRED,
+            error_message="ocr required",
+            retryable=True,
+        )
+    )
+    repository.insert_ocr_task_if_absent(
+        OcrTaskRecord(
+            task_id=_OCR_TASK_ID,
+            document_id=_DOCUMENT_ID,
+            project_id=_PROJECT_ID,
+            source_parse_task_id="parsetask-contended",
+            status=status,
+            idempotency_key=_KEY,
+            attempt_count=attempt_count,
+            provider_name=None,
+            provider_version=None,
+            result_json=None,
+            lease_owner=lease_owner,
+            lease_expires_at=lease_expires_at,
+            execution_context_json=_ocr_execution_context_json(),
+        )
+    )
+
+
 class _LeaseRow(TypedDict):
     status: str
     lease_owner: str | None
@@ -137,6 +198,20 @@ def _scoring_lease_row(repository: DocumentRepository) -> _LeaseRow:
     return _lease_row_from_row(row)
 
 
+def _ocr_lease_row(repository: DocumentRepository) -> _LeaseRow:
+    with repository._connect() as connection:
+        row = connection.execute(
+            """
+            SELECT status, lease_owner, attempt_count, result_json, error_code
+            FROM ocr_tasks
+            WHERE project_id = ? AND task_id = ?
+            """,
+            (_PROJECT_ID, _OCR_TASK_ID),
+        ).fetchone()
+    assert row is not None
+    return _lease_row_from_row(row)
+
+
 def _lease_row_from_row(row: sqlite3.Row) -> _LeaseRow:
     return _LeaseRow(
         status=str(row["status"]),
@@ -153,6 +228,10 @@ def _result_payload(row: _LeaseRow) -> dict[str, object]:
     payload = json.loads(result_json)
     assert isinstance(payload, dict)
     return payload
+
+
+def _ocr_result_payload(row: _LeaseRow) -> dict[str, object]:
+    return _result_payload(row)
 
 
 def _race(
@@ -427,6 +506,147 @@ def test_concurrent_scoring_takeover_of_expired_lease_has_single_winner(tmp_path
     assert row["status"] == ScoringRunStatus.RUNNING.value
     assert row["lease_owner"] == f"owner-{winner}"
     assert row["attempt_count"] == 2
+
+
+def test_concurrent_ocr_claim_has_single_winner(tmp_path: Path) -> None:
+    repository = _repository(tmp_path)
+    _seed_ocr_task(repository)
+
+    def claim(index: int) -> bool:
+        return (
+            repository.claim_ocr_task_running(
+                project_id=_PROJECT_ID,
+                task_id=_OCR_TASK_ID,
+                lease_owner=f"owner-{index}",
+            )
+            is not None
+        )
+
+    results, errors = _race(claim)
+
+    assert errors == [None] * _WORKERS
+    winner = _winner_index(results)
+    row = _ocr_lease_row(repository)
+    assert row["status"] == OcrTaskStatus.RUNNING.value
+    assert row["lease_owner"] == f"owner-{winner}"
+    assert row["attempt_count"] == 1
+
+
+def test_concurrent_ocr_takeover_of_expired_lease_has_single_winner(tmp_path: Path) -> None:
+    repository = _repository(tmp_path)
+    _seed_ocr_task(
+        repository,
+        status=OcrTaskStatus.RUNNING,
+        lease_owner="owner-stale",
+        lease_expires_at="2000-01-01 00:00:00",
+        attempt_count=1,
+    )
+
+    def takeover(index: int) -> bool:
+        return (
+            repository.takeover_ocr_task_running(
+                project_id=_PROJECT_ID,
+                task_id=_OCR_TASK_ID,
+                lease_owner=f"owner-{index}",
+            )
+            is not None
+        )
+
+    results, errors = _race(takeover)
+
+    assert errors == [None] * _WORKERS
+    winner = _winner_index(results)
+    row = _ocr_lease_row(repository)
+    assert row["status"] == OcrTaskStatus.RUNNING.value
+    assert row["lease_owner"] == f"owner-{winner}"
+    assert row["attempt_count"] == 2
+
+
+def test_stale_ocr_worker_cannot_overwrite_after_takeover(tmp_path: Path) -> None:
+    repository = _repository(tmp_path)
+    _seed_ocr_task(
+        repository,
+        status=OcrTaskStatus.RUNNING,
+        lease_owner="owner-stale",
+        lease_expires_at="2000-01-01 00:00:00",
+        attempt_count=1,
+    )
+    assert repository.takeover_ocr_task_running(
+        project_id=_PROJECT_ID,
+        task_id=_OCR_TASK_ID,
+        lease_owner="owner-fresh",
+    )
+
+    def finish(index: int) -> object:
+        owner = "owner-stale" if index % 2 == 0 else "owner-fresh"
+        return repository.replace_ocr_result(
+            project_id=_PROJECT_ID,
+            task_id=_OCR_TASK_ID,
+            document_id=_DOCUMENT_ID,
+            page_count=1,
+            provider_name="fake-ocr",
+            provider_version="test-only",
+            blocks=[
+                ParsedDocumentBlock(
+                    document_id=_DOCUMENT_ID,
+                    page_number=1,
+                    block_id=f"block-{owner}",
+                    block_type="ocr_text",
+                    text=owner,
+                    bounding_box=None,
+                    parser_name="fake-ocr",
+                    parser_version="test-only",
+                    metadata={"owner": owner},
+                )
+            ],
+            tables=[],
+            result_json={"pages": [{"page_number": 1, "text": owner}], "owner": owner},
+            lease_owner=owner,
+        )
+
+    results, errors = _race(finish)
+
+    completed = [index for index, result in enumerate(results) if result is not None]
+    assert len(completed) == 1
+    assert completed[0] % 2 == 1
+    assert all(
+        isinstance(error, RunLeaseLostError)
+        for index, error in enumerate(errors)
+        if index != completed[0]
+    )
+    row = _ocr_lease_row(repository)
+    assert row["status"] == OcrTaskStatus.SUCCEEDED.value
+    assert row["lease_owner"] is None
+    assert _ocr_result_payload(row)["owner"] == "owner-fresh"
+
+
+def test_concurrent_ocr_exhausted_recovery_finalizes_once(tmp_path: Path) -> None:
+    repository = _repository(tmp_path)
+    _seed_ocr_task(
+        repository,
+        status=OcrTaskStatus.RUNNING,
+        lease_owner="owner-stale",
+        lease_expires_at="2000-01-01 00:00:00",
+        attempt_count=RUN_MAX_ATTEMPTS_DEFAULT,
+    )
+
+    def exhaust(index: int) -> bool:
+        return repository.fail_ocr_task_after_exhausted_recovery(
+            project_id=_PROJECT_ID,
+            task_id=_OCR_TASK_ID,
+            error_code="ocr_recovery_exhausted",
+            error_message=f"worker-{index}",
+            max_attempts=RUN_MAX_ATTEMPTS_DEFAULT,
+        )
+
+    results, errors = _race(exhaust)
+
+    assert errors == [None] * _WORKERS
+    _winner_index(results)
+    row = _ocr_lease_row(repository)
+    assert row["status"] == OcrTaskStatus.FAILED.value
+    assert row["lease_owner"] is None
+    assert row["error_code"] == "ocr_recovery_exhausted"
 
 
 def test_stale_scoring_worker_cannot_overwrite_after_takeover(tmp_path: Path) -> None:

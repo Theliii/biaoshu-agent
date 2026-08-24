@@ -99,6 +99,8 @@ HTTP adapter 会把 provider 失败稳定映射为可诊断错误码：
 - 失败后不会写入半截 blocks
 - 只有任务不存在、状态非法或策略未授权这类前置错误才直接抛出异常
 
+OCR worker 是一个默认关闭的、进程内的 SQLite polling worker。启用后，它会轮询 `ocr_tasks`，对 `PENDING` 任务做原子 claim，对过期 `RUNNING` 任务做 takeover，并用 `lease_owner` 和 `lease_expires_at` fencing 写回结果。worker 重启后会优先恢复 task 自带的 `execution_context_json`，只有历史记录缺失该字段时才回退到 `PolicyEngine` 重新构建上下文。worker 的异常日志只保留结构化字段，不记录 traceback、正文或 provider 原始响应。这里没有 Redis、Celery、外部队列或 broker。
+
 执行日志只记录这些结构化字段：
 
 - `task_id`
@@ -178,5 +180,5 @@ repository 在单个 SQLite 事务里写入：
 - `tests/test_ocr_adapter.py` 覆盖 HTTP 转换、错误映射、失败落库和策略拒绝
 - `FakeOCRProvider` 只用于测试或明确的本地注入
 - 不要在测试里连接真实厂商服务
-- 生产实现目前还没有异步队列、分布式锁、KMS/密钥管理服务或真实生产环境验证
+- 生产实现目前还没有 Redis/Celery 式异步队列、KMS/密钥管理服务或真实生产环境验证
 - 文档不应声称已实现更完整的隐私、区域、审计或合规能力

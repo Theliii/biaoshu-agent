@@ -95,12 +95,58 @@ def _app(
     data_dir: Path,
     *,
     scoring_service: ScoringExtractionService | None = None,
+    enable_ocr_worker: bool = False,
+    ocr_worker_poll_interval_seconds: float = 1.0,
 ) -> FastAPI:
     return create_app(
         data_dir=data_dir,
         scoring_service=scoring_service,
         ocr_provider=FakeOCRProvider(responses=[]),
+        enable_ocr_worker=enable_ocr_worker,
+        ocr_worker_poll_interval_seconds=ocr_worker_poll_interval_seconds,
     )
+
+
+def test_ocr_worker_is_opt_in_and_validated(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = _app(tmp_path / "data")
+    assert app.state.ocr_worker is None
+
+    start_calls: list[str] = []
+    stop_calls: list[str] = []
+
+    def _start(self: Any) -> None:
+        start_calls.append(self.worker_id)
+
+    def _stop(self: Any) -> None:
+        stop_calls.append(self.worker_id)
+
+    monkeypatch.setattr("application.ocr_worker.OcrTaskWorker.start", _start)
+    monkeypatch.setattr("application.ocr_worker.OcrTaskWorker.stop", _stop)
+
+    worker_app = create_app(
+        data_dir=tmp_path / "worker-data",
+        ocr_provider=FakeOCRProvider(responses=[]),
+        enable_ocr_worker=True,
+        ocr_worker_poll_interval_seconds=0.25,
+    )
+    assert worker_app.state.ocr_worker is not None
+
+    with TestClient(worker_app):
+        pass
+
+    assert start_calls == [worker_app.state.ocr_worker.worker_id]
+    assert stop_calls == [worker_app.state.ocr_worker.worker_id]
+
+    with pytest.raises(ValueError, match="poll_interval_seconds must be positive"):
+        create_app(
+            data_dir=tmp_path / "invalid-worker-data",
+            ocr_provider=FakeOCRProvider(responses=[]),
+            enable_ocr_worker=True,
+            ocr_worker_poll_interval_seconds=0,
+        )
 
 
 def _create_project(
@@ -414,6 +460,9 @@ def test_ocr_http_lifecycle_and_project_isolation(tmp_path: Path) -> None:
     created = _response_json(create_response)
     ocr_task_id = cast(str, created["ocr_task"]["task_id"])
     assert created["ocr_task"]["status"] == "pending"
+    assert "lease_owner" not in created["ocr_task"]
+    assert "lease_expires_at" not in created["ocr_task"]
+    assert "execution_context_json" not in created["ocr_task"]
     assert created["parse_task"]["status"] == "failed"
     assert created["document"]["status"] == "ocr_pending"
 
@@ -453,7 +502,14 @@ def test_ocr_http_lifecycle_and_project_isolation(tmp_path: Path) -> None:
 
     get_response = client.get(f"/v1/ocr-tasks/{ocr_task_id}")
     assert get_response.status_code == 200
-    assert _response_json(get_response)["ocr_task"]["status"] == "succeeded"
+    get_payload = _response_json(get_response)
+    assert get_payload["ocr_task"]["status"] == "succeeded"
+    assert "lease_owner" not in get_payload["ocr_task"]
+    assert "lease_expires_at" not in get_payload["ocr_task"]
+    assert "execution_context_json" not in get_payload["ocr_task"]
+    assert "lease_owner" not in created["ocr_task"]
+    assert "lease_expires_at" not in created["ocr_task"]
+    assert "execution_context_json" not in created["ocr_task"]
     repeated_complete_response = client.post(
         f"/v1/ocr-tasks/{ocr_task_id}:complete",
         json={"pages": [{"page_number": 1, "text": "ignored"}]},
