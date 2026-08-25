@@ -371,3 +371,219 @@ PRIVATE：
 - 真实 PRIVATE 网络出口阻断：只能通过安全校验和测试覆盖，未接入真实网络策略。
 
 原因不是代码缺失，而是仓库当前没有对应的基础设施配置。
+
+## 15. 2026-08-25 Docker Compose 部署方案验收
+
+本轮新增容器化部署方案，并明确 API、OCR worker、数据库和迁移执行之间的边界。业务代码、API 契约、数据库模型、任务状态和并发语义未变更。
+
+新增文件：
+
+- `Dockerfile`：单镜像多角色，非 root 用户 `bidagent`，数据目录 `/var/lib/bid-agent`。
+- `docker-compose.yml`：`migrate` / `api` / `worker` 三个角色，共用 named volume `bid-agent-data`。
+- `.dockerignore`、`.env.example`：镜像瘦身与配置模板。
+- `cli/migrate.py`：显式迁移入口，复用已有 `infrastructure.migrate_database`。
+- `tests/test_deployment_compose.py`：部署拓扑契约测试。
+
+对既有代码的唯一改动是在 `api/main.py` 中抽出 `DEFAULT_DATA_DIR`、`DATABASE_FILENAME`、`resolve_data_root()` 和 `resolve_database_path()`，让 `create_app` 和迁移入口共用同一条路径解析逻辑，避免数据库文件名重复硬编码。行为等价。
+
+### 已真实验证
+
+- `BID_AGENT_DATA_DIR=var/compose-rehearsal python3 -m cli.migrate` 实际输出 `{"action": "migrate", "database_filename": "app.sqlite3", "result": "succeeded", "schema_version": 7}`。
+- 迁移幂等；作为独立子进程执行成功；输出不含绝对路径。
+- 真实启动两个 uvicorn 进程共享同一数据目录：
+  - API 角色（`BID_AGENT_ENABLE_OCR_WORKER=0`，端口 8071）`/ready` 返回 `"ocr_worker":{"enabled":false,"running":false,...}`。
+  - worker 角色（`=1`，端口 8072）`/ready` 返回 `"ocr_worker":{"enabled":true,"running":true,"thread_alive":true,...}`。
+- 停止 worker 进程后，API 进程 `/health` 与 `/ready` 仍然正常，worker 端口关闭；两个进程日志都出现 `Application shutdown complete`，无正文或凭据泄漏。
+- 双 worker 副本竞争同一 `PENDING` task：只有一个执行成功，provider 只被调用一次，`attempt_count = 1`。
+- 崩溃副本的过期 lease 被重启副本接管并完成，`attempt_count = 2`。
+- 被 fence 的副本无法 claim 或 takeover 活跃 lease，也不会写入 blocks。
+- `Dockerfile`、`docker-compose.yml`、`.env.example` 中不存在被赋值的密钥变量。
+
+### 本轮实际执行并通过的命令
+
+- `python3 -m pytest tests/test_deployment_compose.py`
+  - 结果：通过，`9 passed`。
+- `python3 -m ruff check .`
+  - 结果：通过，`All checks passed!`。
+- `python3 -m ruff format --check .`
+  - 结果：通过，`79 files already formatted`。
+- `python3 -m mypy .`
+  - 结果：通过，`Success: no issues found in 67 source files`。
+- `python3 -m pytest`
+  - 结果：通过，`307 passed`。
+
+### 未验证及原因
+
+- `docker compose build` / `up` / `--scale worker=2` / `run --rm migrate` / `stop` / `start` 的真实执行：**未验证**。当前开发机没有 `docker` CLI，`docker version` 返回 `command not found`，无法构建镜像或启动容器。Compose 命令与拓扑来自配置文件本身和结构断言，尚未在真机跑通。
+- 容器 healthcheck 真实生效、`depends_on.service_completed_successfully` 真实阻塞、`restart: unless-stopped` 真实重启：**未验证**，同上原因。多副本竞争、takeover 与 fencing 是按进程级共享 SQLite 验证的，不是容器级。
+- Docker named volume 上的 SQLite 文件锁行为：**未验证**，本轮验证运行在宿主机文件系统上。
+- Kubernetes 探针与多实例滚动升级：**未验证**，本阶段按约定只落地 Compose。
+- 真实 PRIVATE 网络出口阻断：**未验证**，只有应用级启动校验。
+- 真实 OCR 厂商 Provider：**未验证**，本轮只用 `fake` provider 和合成 PDF。
+
+部署口径、升级、停止、恢复和排障流程见 `docs/deployment.md`。
+
+## 16. 2026-08-25 Docker Compose 真实验收尝试
+
+本轮目标是在具备 Docker 的环境中完成真实 Compose 验收。**该目标未达成**，原因是本机不存在任何容器运行时。未修改任何业务代码、worker、lease、takeover、fencing、retry、health、ready 或 runtime status 实现。
+
+### 容器运行时探测结果
+
+- `docker version` 与 `docker compose version` 均返回 `command not found`。
+- `docker`、`docker-compose`、`podman`、`nerdctl`、`colima`、`lima`、`finch`、`orb` 均不在 `PATH`。
+- Docker Desktop、OrbStack、Rancher Desktop 的常见安装路径均不存在。
+- `/var/run/docker.sock` 与 `~/.docker/run/docker.sock` 均不存在。
+
+因此本轮没有执行任何 `docker` 或 `docker compose` 命令，也没有把任何 Compose 行为记为通过。
+
+### 改为执行的静态验证（本轮新增）
+
+- **构建上下文模拟**：把 `Dockerfile` 中 `COPY` 的那一组路径（且仅这一组）复制到临时目录，在其中执行真实 `pip install`，`agents`、`api`、`application`、`cli`、`domain`、`evaluation`、`infrastructure`、`providers`、`workflow` 9 个包全部安装成功。这证明 `RUN pip install --no-cache-dir .` 不会因为漏 `COPY` 而失败。
+- **容器命令可执行性**：在仓库目录之外、只把安装产物加入 `PYTHONPATH` 的条件下执行两个容器命令：
+  - `python -m cli.migrate` 输出 `{"action": "migrate", "database_filename": "app.sqlite3", "result": "succeeded", "schema_version": 7}`，重复执行结果一致；
+  - `api.launch:create_deployment_app` 工厂可导入，暴露 `/health` 与 `/ready`，`BID_AGENT_ENABLE_OCR_WORKER=0` 时 `app.state.ocr_worker` 为 `None`。
+  - 这证明镜像里被 `COPY` 的内容足够支撑两个角色启动。
+- **Compose 配置结构化断言**：把原先基于字符串匹配的两条断言升级为真实 YAML 解析，新增 6 个测试，覆盖三个角色、`migrate` 的 `command` 与 `restart: "no"`、`api` 与 `worker` 的 `service_completed_successfully` 门控、worker 角色开关互斥、只有 `api` 发布主机端口、三角色共用同一 volume 与同一 `BID_AGENT_DATA_DIR`、探针路径、`restart: unless-stopped`。
+- **Dockerfile COPY 路径存在性**断言。
+- 密钥不落盘断言保持不变。
+
+Compose 结构断言依赖 PyYAML。PyYAML 当前只是传递依赖、未声明在 dev 依赖中，因此这些断言使用 `pytest.importorskip`，在缺少 PyYAML 的环境会 skip 而非误报通过。
+
+### 本轮实际执行并通过的命令
+
+- `python3 -m pytest tests/test_deployment_compose.py -v`
+  - 结果：通过，`14 passed`。
+- `python3 -m ruff check .`
+  - 结果：通过，`All checks passed!`。
+- `python3 -m ruff format --check .`
+  - 结果：通过，`79 files already formatted`。
+- `python3 -m mypy .`
+  - 结果：通过，`Success: no issues found in 67 source files`。
+- `python3 -m pytest`
+  - 结果：通过，`312 passed`。
+
+### 仍未验证（需要有 Docker 的环境）
+
+- `docker compose build`：镜像能否真实构建，包括基础镜像拉取、`useradd`、在 linux/slim 下安装依赖。
+- `docker compose up -d` 与 `--scale worker=2`：服务能否真实启动。
+- `depends_on.condition: service_completed_successfully` 在运行时是否真实阻塞 API 与 worker。
+- Compose healthcheck 在容器内是否真实通过。
+- `restart: unless-stopped` 在副本被 kill 后是否真实重启。
+- Docker named volume 上的 SQLite 文件锁行为。
+- 容器级双 worker 竞争、容器级 lease takeover 与 fencing（当前只有进程级验证）。
+- `docker compose run --rm migrate`、`stop`、`start`、`down` 的实际行为。
+
+结论：第十六阶段的部署**配置与镜像内容**已具备可执行的静态证据，但**容器运行时行为整体未验收**。在有 Docker 的环境跑通第 6 节命令之前，不应把 Compose 部署视为已验证。
+
+### 附带发现
+
+`.gitignore` 本阶段新增了 `.bid-agent-data/`，但 `.bid-agent-data/app.sqlite3` 在更早提交中已被 git 跟踪，`.gitignore` 不影响已跟踪文件。该问题已在本阶段之后单独处理，处理结果见第 17 节。
+
+## 17. 2026-08-25 免 Docker 复核与 SQLite 跟踪状态更正
+
+本轮没有修改任何实现、配置或测试，只执行不依赖 Docker 的验证，并更正文档中已经过期的事实描述。未创建 commit。
+
+### 17.1 本地 SQLite 的版本控制状态（更正第 16 节附带发现）
+
+- 已通过索引删除（`git rm --cached`）取消跟踪，`git ls-files .bid-agent-data` 输出为空。
+- 该删除记录目前仍停留在暂存区，`git diff --cached --name-status` 只有一条 `D .bid-agent-data/app.sqlite3`，**尚未提交**。
+- 本地文件仍然保留且内容未变：sha256 `ac3527aa929f8f737b247491e915a5c1e7859b6f9d12efbe2b8e6511b9c5b827`，`106496 bytes`，`PRAGMA integrity_check` 为 `ok`，`schema_migrations` 最大版本为 7，与 `infrastructure/migrations.py` 的 `SCHEMA_VERSION = 7` 一致。访问全程使用 `mode=ro` 只读连接。
+- 历史提交中仍然存在该文件内容。本轮**没有**执行任何历史重写（`git filter-repo` / BFG / force push）。
+- `.DS_Store` 本轮未处理。
+
+### 17.2 本轮实际执行并通过的命令
+
+- `python3 -m pytest tests/test_deployment_compose.py -q` → `14 passed`。PyYAML 6.0.3 在位，6 条 Compose 结构断言真实执行，未被 `importorskip` 跳过。
+- `python3 -m pytest` → `312 passed`。
+- `python3 -m ruff check .` → `All checks passed!`
+- `python3 -m ruff format --check .` → `79 files already formatted`
+- `python3 -m mypy .` → `Success: no issues found in 67 source files`
+- `git diff --check` → 通过。
+
+### 17.3 进程级与静态验证（真实执行）
+
+构建上下文模拟全部在 `/tmp` 临时目录内完成并已清理，未写入仓库：
+
+- 把 `Dockerfile` 的 COPY 集合（`pyproject.toml`、`README.md` 加 9 个包目录，且仅这些）复制到临时目录并清除 `__pycache__`，在仓库不在 `sys.path` 的条件下运行两个容器角色命令。
+- migrate 角色：`python3 -m cli.migrate` 输出 `{"action": "migrate", "database_filename": "app.sqlite3", "result": "succeeded", "schema_version": 7}`，重复执行输出一致。
+- 两个真实 uvicorn 进程共享同一数据目录：API 角色（worker 开关为 `0`）`/health` 返回 `{"status":"ok"}`、`/ready` 中 `ocr_worker.enabled` 为 `false`；worker 角色（开关为 `1`）`/ready` 中 `enabled`、`running`、`thread_alive` 均为 `true`，`last_error_type` 为 `null`。
+- 只停止 worker 进程：worker 端口关闭，API `/health` 仍正常；两个进程日志都出现 `Application shutdown complete`，对 `api_key`、`BID_AGENT_OCR_API_KEY`、`Traceback` 的扫描命中数均为 0。
+- 镜像内容一致性交叉检查：11 个 COPY 路径没有任何一条被 `.dockerignore` 排除；COPY 目录内没有 `*.sqlite3`、`.env`、`.env.*`，也没有嵌套的 `tests/` 或 `docs/`。
+
+### 17.4 因 Docker 环境阻塞而未验证（BLOCKED）
+
+本机没有 Docker CLI，也没有任何替代容器运行时：`docker version` 与 `docker compose version` 均返回 `command not found`；`docker`、`docker-compose`、`podman`、`nerdctl`、`colima`、`lima`、`finch`、`orb` 均不在 `PATH`；`/var/run/docker.sock` 与 `~/.docker/run/docker.sock` 均不存在。本轮不安装软件，因此下列项目**全部 BLOCKED / NOT VERIFIED**，不得记为通过：
+
+- `docker compose config`（配置渲染与校验本身也未执行）。
+- `docker compose build`、`up -d`、`--scale worker=2`、`run --rm migrate`、`stop`、`start`。
+- 容器 healthcheck 是否真实通过。
+- `depends_on.condition: service_completed_successfully` 是否真实阻塞 API 与 worker。
+- Docker named volume 上的 SQLite 文件锁行为。
+- 容器级双 worker 并发、容器级 lease takeover 与 fencing。现有证据只到进程级。
+
+### 17.5 部署前置条件：`.env` 缺失（未解决）
+
+- 仓库当前**不存在** `.env`，只有 `.env.example`。本轮按约束没有创建 `.env`。
+- `docker-compose.yml` 三个服务都声明 `env_file: - .env` 且没有 `required: false`，因此 `.env` 是启动的硬前置条件。
+- 真实部署前必须先按 `docs/deployment.md` 第 6.2 节执行 `cp .env.example .env` 并补齐配置，凭据从 secret store 注入。
+- 这一项属于未满足的前置条件，不能视为已解决。
+
+### 17.6 观察与后续维护项（本轮不改代码或配置）
+
+- `pyproject.toml` 的 `[tool.setuptools.packages.find].include` 含 `export*`，但 `Dockerfile` 不 COPY `export/`。当前无影响：`export/` 是空目录、未被 git 跟踪，镜像内容中没有任何 `import export`。若 `export/` 将来落地代码，镜像会静默缺包。
+- `.dockerignore` 的 `__pycache__/` 是根级 pattern，Docker 不做隐式递归匹配，9 个包目录内的嵌套 `__pycache__` 仍会进入镜像。仅为体积噪音，需要 `**/__pycache__` 才能排掉。
+
+### 17.7 结论
+
+进程级与静态证据在本轮全部复核通过，容器运行时行为仍然整体未验收。在具备 Docker 的环境跑通 `docs/deployment.md` 第 6 节命令之前，Compose 部署不得视为已验证。（该限制已在第 18 节的真实容器运行时验收中解除，本节结论只反映当时的环境。）
+
+## 18. 2026-08-25 Docker Compose 容器运行时真实验收
+
+本轮在 Docker Desktop 4.87.0（Engine 29.7.2，Compose v5.4.0，darwin/arm64）上完成了第 15–17 节一直 BLOCKED 的容器运行时验收。未修改任何应用实现、`Dockerfile`、`docker-compose.yml`、`.dockerignore`、`cli/migrate.py` 或测试；未创建 commit；未执行 `docker compose down`、`down -v`、`docker system prune`、`docker volume prune`。宿主机 `.bid-agent-data/app.sqlite3` 全程未被访问写入，sha256 仍为 `ac3527aa929f8f737b247491e915a5c1e7859b6f9d12efbe2b8e6511b9c5b827`、`106496 bytes`。
+
+按 6.2 节先由 `.env.example` 生成本地 `.env`（gitignored、未提交、不含真实凭据），这是启动的硬前置条件。
+
+### 18.1 环境与前置
+
+- `docker version`：Client 29.7.2 / Server Docker Desktop 4.87.0，Engine 29.7.2，linux/arm64。
+- `docker compose version`：v5.4.0。
+- `docker info --format '{{.ServerVersion}}'`：29.7.2。
+- 起始状态为干净：无 `bid-agent` 相关 volume，无本项目容器，因此首次部署是真正的全新库初始化。
+
+### 18.2 已真实验证并通过
+
+- `docker compose config`：渲染通过，三个服务、`service_completed_successfully` 门控、`127.0.0.1:8000` 端口、共享 volume、探针与 `restart` 策略均与配置文件一致。
+- `docker compose build`：构建出 `bid-agent:local`（`sha256:973a6dfe0bd6…`，304MB）。构建上下文 345.2kB，证明 `.dockerignore` 真实生效。
+- `docker compose up -d`：创建 volume `agent_bid-agent-data` 并完成首次部署。`migrate` 输出 `{"action": "migrate", "database_filename": "app.sqlite3", "result": "succeeded", "schema_version": 7}`，`Exited (0)`。
+- 迁移门控真实阻塞：`up` 日志中 API 与 worker 先 `Waiting`，`migrate` `Exited` 之后才 `Starting`。
+- Compose healthcheck 真实通过：`api`（探 `/health`）与 `worker`（探 `/ready`）均 `healthy`，`FailingStreak=0`，`Health.Log` 累积 5 次实际检查。
+- 角色边界：宿主机 `curl 127.0.0.1:8000/ready` → `"ocr_worker":{"enabled":false,...}`；worker 容器内 `/ready` → `enabled`、`running`、`thread_alive` 均 `true`，`last_error_type` 为 `null`。
+- `docker compose up -d --scale worker=2`：两个副本均 `healthy`，无端口冲突。
+- 容器级并发 claim：通过宿主机 HTTP 播种一个 `PENDING` OCR task（创建项目 → 上传合成扫描 PDF → parse 得 `OCR_REQUIRED` → 建 OCR task）后，只有一个副本取到，`attempt_count=1`，另一副本无执行记录。
+- 容器级 lease takeover：`docker kill` 掉持有 lease 的副本并重新拉起，过期 lease 被接管，`attempt_count` 由 1 变 2，`lease_owner` 更换为新的 worker id。
+- 容器级 fencing：`docker compose run --rm --no-deps worker` 起一次性容器，以陈旧 owner 对活跃 lease 调用 `claim_ocr_task_running` 与 `takeover_ocr_task_running`，两者均返回 `None`，`lease_owner`、`status`、`attempt_count` 均未变。
+- named volume 上的 SQLite 并发：3 个容器同时读写同一 volume 上的 `app.sqlite3`，claim 互斥成立，`PRAGMA integrity_check` 为 `ok`。
+- `docker compose run --rm migrate`：在已有 volume 上重复执行，输出与首次完全一致（幂等）。
+- `docker compose stop` → `docker compose start`：容器全部停止后重启仍 `healthy`，`/health` 正常，volume 数据保留（`projects=1`、`ocr_tasks=1`、schema 版本 7、完整性 `ok`）。
+- 日志卫生：4 个容器日志对 `api_key`、`BID_AGENT_OCR_API_KEY`、`Traceback`、`password`、`secret` 的命中数均为 0。
+
+本轮 OCR 用 `fake` provider 且未配置预置响应，`FakeOCRProvider` 会抛 `RuntimeError`，task 因此按预期失败。验证到的是容器级 claim 互斥、attempt 计数、takeover 与 fencing，**不是**成功的 OCR 产出；worker 日志只有 `ocr worker failed to execute task` 一行，无正文与 traceback。
+
+### 18.3 仍未验证（NOT VERIFIED）及原因
+
+- `restart: unless-stopped` 在**异常退出**后自动重启：本环境无法构造。`docker kill` 属于用户主动停止，按 Docker 语义 `unless-stopped` 有意不重启（实测 `exit=137`、`RestartCount=0`，符合预期而非缺陷）；容器内 `kill -9 1` 对 PID namespace 的 init 进程无效。`docker inspect` 已确认策略为 `unless-stopped`，但策略在异常退出路径上的实际行为未被触发验证。
+- `docker compose down`：按本轮约束未执行。
+- Kubernetes 探针与滚动升级：本阶段按约定只落地 Compose。
+- 真实 PRIVATE 网络出口阻断：仍只有应用级启动校验。
+- 真实 OCR 厂商 Provider：仍只用 `fake` provider 与合成 PDF。
+- BuildKit（`docker buildx`）构建路径：失败，见 18.4。本轮镜像由 classic builder 用同一个 `Dockerfile` 构建。
+
+### 18.4 本轮遇到的环境问题（均为工具链/网络问题，未改仓库配置）
+
+- `docker-credential-desktop` 不在非交互 shell 的 `PATH` 中，导致构建报 `error listing credentials`。把 `~/.docker/bin` 加入 `PATH` 解决。
+- BuildKit 报 `failed to dial gRPC: ... header key "x-docker-expose-session-sharedkey" contains value with non-printable ASCII characters`：BuildKit 把构建上下文绝对路径写进 HTTP/2 header，而仓库目录名含非 ASCII 字符（`标书agent`）。改用 `DOCKER_BUILDKIT=0 COMPOSE_DOCKER_CLI_BUILD=0` 的 classic builder 后构建成功。根治需把仓库放到纯 ASCII 路径，与 `Dockerfile` 无关。
+- 拉取 `python:3.12-slim` 时两次出现 `failed to fetch anonymous token: ... context deadline exceeded`，第 3 次重试成功。属于到 `auth.docker.io` 的出口不稳定。
+
+### 18.5 结论
+
+Compose 部署的容器运行时行为已可判定为通过，仅剩 18.3 列出的项目保持 NOT VERIFIED。第 15–17 节中标为 BLOCKED 的容器运行时条目由本节取代；`docs/deployment.md` 第 7.3 与 7.6 节已同步为同一口径。

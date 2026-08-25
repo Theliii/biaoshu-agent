@@ -1,0 +1,29 @@
+# Python bytecode and tooling caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# VCS and CI metadata
+.git/
+.github/
+
+# Local state that must never enter the image
+.bid-agent-data/
+var/
+reports/
+*.sqlite3
+
+# Test and demo material
+tests/
+demo_data/
+docs/
+
+# Secrets must be injected at runtime, never baked into the image
+.env
+.env.*
+!.env.example
+
+# macOS
+.DS_Store

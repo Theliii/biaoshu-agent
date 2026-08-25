@@ -149,6 +149,20 @@ class ErrorResponse(BaseModel):
     details: dict[str, object] | None = None
 
 
+DEFAULT_DATA_DIR = ".bid-agent-data"
+DATABASE_FILENAME = "app.sqlite3"
+
+
+def resolve_data_root(data_dir: Path | str | None) -> Path:
+    """Resolve the deployment data directory shared by the API, worker and migrations."""
+    return Path(data_dir or DEFAULT_DATA_DIR).expanduser().resolve()
+
+
+def resolve_database_path(data_dir: Path | str | None) -> Path:
+    """Resolve the SQLite database path for a given data directory."""
+    return resolve_data_root(data_dir) / DATABASE_FILENAME
+
+
 @dataclass(frozen=True, slots=True)
 class AppBundle:
     project_repository: ProjectRepository
@@ -170,12 +184,12 @@ def create_app(
     enable_ocr_worker: bool = False,
     ocr_worker_poll_interval_seconds: float = 1.0,
 ) -> FastAPI:
-    root = Path(data_dir or ".bid-agent-data").expanduser().resolve()
+    root = resolve_data_root(data_dir)
     root.mkdir(parents=True, exist_ok=True)
 
     selected_ocr_provider = ocr_provider or build_ocr_provider_from_environment()
 
-    database_path = root / "app.sqlite3"
+    database_path = root / DATABASE_FILENAME
     project_repository = ProjectRepository(database_path)
     document_repository = DocumentRepository(database_path)
     retrieval_service = DocumentRetrievalService(repository=document_repository)

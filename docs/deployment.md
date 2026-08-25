@@ -27,6 +27,8 @@ uvicorn api.launch:create_deployment_app --factory --host 127.0.0.1 --port 8000
 
 如果要接真实 OCR Provider，把 `BID_AGENT_OCR_PROVIDER_KIND` 改成 `http` 或 `vendor`，并补齐下面的 OCR 配置。
 
+容器化部署见第 6 节 Docker Compose。
+
 ## 2. OCR Provider 环境变量
 
 当 `BID_AGENT_OCR_PROVIDER_KIND=http` 时，需要配置：
@@ -58,15 +60,21 @@ export BID_AGENT_PRIVATE_ALLOWED_CIDRS="10.0.0.0/8,192.168.0.0/16"
 
 ## 3. 数据目录与数据库初始化
 
-默认数据目录是 `.bid-agent-data/`。仓库里的 `ProjectRepository` 和 `DocumentRepository` 在实例化时会自动执行 SQLite migration，所以启动应用本身就会把数据库初始化到当前 schema。
+默认数据目录是 `.bid-agent-data/`，容器部署中是 `/var/lib/bid-agent`。仓库里的 `ProjectRepository` 和 `DocumentRepository` 在实例化时会自动执行 SQLite migration，所以启动应用本身就会把数据库初始化到当前 schema。
 
-如果需要在启动前单独预热或验证 schema，可执行：
+容器部署应该把迁移作为显式前置步骤，不要依赖应用启动时的隐式迁移，避免 API 和 worker 同时首启时互相竞争建表：
 
 ```bash
-python -c 'from pathlib import Path; from infrastructure import migrate_database; print(migrate_database(Path(".bid-agent-data/app.sqlite3")))'
+BID_AGENT_DATA_DIR=.bid-agent-data python -m cli.migrate
 ```
 
-这条命令会在目标数据库文件上执行迁移并输出当前 schema version。
+输出是一行 JSON，例如：
+
+```json
+{"action": "migrate", "database_filename": "app.sqlite3", "result": "succeeded", "schema_version": 7}
+```
+
+这条输出只包含 schema 版本、数据库文件名和结果，不包含绝对路径、连接串或凭据。也可以用 `--data-dir` 显式覆盖目录。
 
 ## 4. 探针配置
 
@@ -115,25 +123,174 @@ uvicorn api.launch:create_deployment_app --factory --host 127.0.0.1 --port 8000
 
 然后检查：
 
-- `/ready` 中 `ocr_worker.enabled` 为 `true`
-- 进程退出时日志出现 `worker_started` 和 `worker_stopped`
+- `/ready` 中 `ocr_worker.enabled` 为 `true`、`running` 为 `true`、`thread_alive` 为 `true`
+- 进程退出时出现 uvicorn 的 `Application shutdown complete`，且退出后 `/ready` 不再可达
 - `SIGTERM` 后不会在日志里泄漏正文或 provider 原始响应
 
-## 6. 单 worker 与多 worker 说明
+关于日志判据：`worker_started` 与 `worker_stopped` 是 `application/ocr_worker.py` 用 `logger.info` 输出的结构化事件。uvicorn 只配置自己的 logger，应用 logger 沿用根 logger 的默认 `WARNING` 级别，因此**默认配置下这两条 INFO 事件不会出现在 stdout / 容器日志里**；只有 `logger.warning` / `logger.error` 级别的事件（例如 `ocr worker stop timed out`、`ocr worker failed to execute task`）默认可见。要把这两条事件作为判据，必须先显式把应用 logger 调到 `INFO`（例如通过 `logging.basicConfig(level=logging.INFO)` 或 uvicorn 的 `--log-config`），这属于部署方自己的日志配置，仓库不预设。所以本文档统一以 `/ready` 的运行态快照作为 worker 生命周期判据。
 
-- API-only 实例建议保持 `BID_AGENT_ENABLE_OCR_WORKER=0`。
-- 需要跑 OCR 时，建议单独起一个 worker 实例，把 `BID_AGENT_ENABLE_OCR_WORKER=1`。
-- SQLite lease/takeover/fencing 已经由测试覆盖，多个进程共享同一个数据目录时不会重复确认同一任务。
-- 当前仓库没有 Docker Compose、Kubernetes、Ingress 或真实多实例编排，因此跨主机、多副本滚动升级和故障转移只做了代码级和测试级验证，未做完整实机验收。
+## 6. Docker Compose 部署
 
-## 7. 未验证原因
+仓库提供 `Dockerfile` 和 `docker-compose.yml`，把部署拆成三个角色，共用同一个镜像 `bid-agent:local` 和同一个 named volume `bid-agent-data`。
 
-以下内容仍未做真实环境验收：
+### 6.1 角色边界
 
-- 真实多实例编排
-- Kubernetes readiness/liveness 探针接入
-- Docker Compose 启停
-- 生产对象存储和外部消息系统
-- 真实 PRIVATE 网络出口隔离
+- `migrate`：一次性任务，执行 `python -m cli.migrate`，`restart: "no"`。API 和 worker 都通过 `depends_on.condition: service_completed_successfully` 等它成功退出。
+- `api`：`BID_AGENT_ENABLE_OCR_WORKER=0`，只提供 HTTP 接口，映射到 `127.0.0.1:8000`，healthcheck 打 `/health`。
+- `worker`：`BID_AGENT_ENABLE_OCR_WORKER=1`，跑同一个 ASGI 应用但只用于承载 OCR worker 和自身探针，不发布主机端口，healthcheck 打 `/ready`。
 
-原因是仓库当前没有对应的部署清单、Compose 文件或集群配置。
+数据库和文档存储都在 `bid-agent-data` 这一个 volume 上，三个角色挂到同一路径 `/var/lib/bid-agent`，所以 lease、takeover 和 fencing 对所有副本可见。
+
+### 6.2 配置与 Secret 注入
+
+```bash
+cp .env.example .env
+```
+
+`.env` 已被 `.gitignore` 排除，仓库里只提供 `.env.example`。三个服务都声明了 `env_file: - .env` 且没有 `required: false`，所以 `.env` 是启动的硬前置条件：不先执行上面的 `cp` 命令，`docker compose` 会因为缺少 `.env` 直接失败。2026-08-25 的容器运行时验收就是按这一步先在本地生成 `.env`（未提交、无真实凭据）后才启动的。
+
+规则：
+
+- 镜像里不写任何密钥；`Dockerfile` 和 `docker-compose.yml` 都不出现 `BID_AGENT_OCR_API_KEY`。
+- `.env.example` 只列出变量名并注释掉，不赋值。
+- 真实密钥通过编排平台的 secret 机制注入进程环境，或写入未提交的本地 `.env`。
+- `/health`、`/ready`、迁移输出和 worker 日志都不回显凭据。
+
+### 6.3 首次部署
+
+```bash
+docker compose build
+docker compose up -d
+docker compose up -d --scale worker=2
+```
+
+检查：
+
+```bash
+docker compose ps
+curl -s http://127.0.0.1:8000/health
+curl -s http://127.0.0.1:8000/ready
+docker compose logs migrate
+docker compose logs worker
+```
+
+预期：`migrate` 已退出且 exit code 为 0，`api` 的 `/ready` 中 `ocr_worker.enabled` 为 `false`，两个 worker 副本各自 `healthy` 且容器内 `/ready` 的 `ocr_worker.running` 为 `true`。不要用容器日志里的 `worker_started` 作为判据，原因见第 5 节末尾：该事件是 INFO 级，默认日志配置下不输出。
+
+worker 副本的运行态可以这样确认：
+
+```bash
+docker compose exec worker python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3).read().decode())"
+```
+
+### 6.4 升级
+
+```bash
+docker compose build
+docker compose run --rm migrate
+docker compose up -d --no-deps --scale worker=2 api worker
+```
+
+先构建，再单独跑一次迁移，最后滚动替换 API 和 worker。迁移是幂等的，重复执行返回同一 schema 版本。
+
+### 6.5 停止与恢复
+
+```bash
+docker compose stop
+docker compose start
+```
+
+`docker compose down` 会删除容器但保留 `bid-agent-data` volume；只有显式 `docker compose down -v` 才会删除数据，这是不可逆操作，执行前必须确认。
+
+worker 副本被 kill 后，`restart: unless-stopped` 会重启它。重启后的副本会接管自己或其他副本留下的过期 `RUNNING` lease，`attempt_count` 递增，旧持有者的写回被 fencing 拒绝。
+
+### 6.6 排障
+
+- `migrate` 失败：先看 `docker compose logs migrate`。常见原因是 volume 权限或 `BID_AGENT_DATA_DIR` 不一致。
+- `api` 或 `worker` 启动即退出：通常是启动期安全校验拒绝。`BID_AGENT_DEPLOYMENT_MODE` 未设置会直接失败；PRIVATE 模式下 OCR endpoint 不在 `BID_AGENT_PRIVATE_ALLOWED_DOMAINS` / `BID_AGENT_PRIVATE_ALLOWED_CIDRS` 内会抛 `PRIVATE_ENDPOINT_NOT_ALLOWED`。
+- `/ready` 里 `ocr_worker.last_error_type` 非空：worker 线程遇到过异常。日志里只有结构化字段和错误类型，不含正文或 provider 原始响应。
+- OCR 任务长期停在 `RUNNING`：确认至少有一个 worker 副本 `running` 为 `true`，并检查 lease 是否已过期待接管。
+- 任务重复执行：确认所有副本挂的是同一个 volume；不同 volume 会让 lease 失去互斥意义。
+- `docker compose build` 报 `error listing credentials - err: exec: "docker-credential-desktop": executable file not found in $PATH`：Docker Desktop 的凭据助手不在当前 shell 的 `PATH` 里。把 `~/.docker/bin` 加入 `PATH` 后即可，不需要改仓库配置。
+- `docker compose build` 报 `failed to dial gRPC: ... header key "x-docker-expose-session-sharedkey" contains value with non-printable ASCII characters`：BuildKit 会把构建上下文的绝对路径放进 HTTP/2 header，而本仓库目录名含非 ASCII 字符（`标书agent`）。绕过方式是用 classic builder：`DOCKER_BUILDKIT=0 COMPOSE_DOCKER_CLI_BUILD=0 docker compose build`；根治方式是把仓库放到纯 ASCII 路径下。这是工具链限制，不是 `Dockerfile` 的问题。
+- 拉取 `python:3.12-slim` 报 `failed to fetch anonymous token: ... context deadline exceeded`：到 `auth.docker.io` 的出口不稳定，重试即可（本轮第 3 次重试成功），或改用内网镜像仓库。
+
+## 7. 已验证与未验证
+
+### 7.1 进程级已真实验证
+
+- `python -m cli.migrate` 在全新数据目录上创建数据库并返回 `schema_version = 7`；重复执行结果一致；作为独立子进程命令执行成功。
+- 迁移输出不含绝对路径。
+- 两个进程分别以 API 角色和 worker 角色启动、共享同一数据目录：API 的 `/ready` 显示 `ocr_worker.enabled = false`，worker 的 `/ready` 显示 `enabled = true`、`running = true`。
+- 停止 worker 进程后 API 进程的 `/health` 和 `/ready` 仍然正常，worker 端口关闭；两个进程都走完 `Application shutdown complete`。
+- 两个 worker 副本竞争同一个 `PENDING` task 时只有一个成功执行，provider 只被调用一次，`attempt_count = 1`。
+- 崩溃副本留下的过期 lease 被重启副本接管并完成，`attempt_count = 2`。
+- 被 fence 的副本无法再 claim 或 takeover 活跃 lease，不会写入 blocks。
+
+### 7.2 镜像内容与 Compose 配置已静态验证
+
+在没有 Docker 的前提下，用以下方式验证了镜像和 Compose 配置本身，而不是容器运行时：
+
+- **构建上下文模拟**：把 `Dockerfile` 中 `COPY` 的那一组路径（且仅这一组）复制到临时目录，在其中执行真实的 `pip install`，9 个包全部安装成功。这说明 `RUN pip install --no-cache-dir .` 不会因为漏 `COPY` 而失败。
+- **容器命令可执行性**：在仓库目录之外、只把上述安装产物加入 `PYTHONPATH` 的条件下执行两个容器命令：
+  - `python -m cli.migrate` 输出 `schema_version = 7` 并建库，重复执行结果一致；
+  - `api.launch:create_deployment_app` 工厂可导入并暴露 `/health` 与 `/ready`，`BID_AGENT_ENABLE_OCR_WORKER=0` 时 `app.state.ocr_worker` 为 `None`。
+  - 这说明镜像里被 `COPY` 的内容足够支撑两个角色启动，不依赖仓库中未进入镜像的文件。
+- **Compose 配置结构**：`docker-compose.yml` 可被 YAML 解析，且断言了三个角色、`migrate` 的 `restart: "no"` 与 `command`、`api` 与 `worker` 的 `service_completed_successfully` 门控、worker 角色开关互斥、只有 `api` 发布主机端口、三个角色挂同一 volume 与同一 `BID_AGENT_DATA_DIR`、探针路径与 `restart: unless-stopped`。
+- **Dockerfile COPY 路径**：全部存在于仓库中。
+- `Dockerfile`、`docker-compose.yml`、`.env.example` 不包含被赋值的密钥变量。
+
+对应测试：`tests/test_deployment_compose.py`。Compose 结构断言依赖 PyYAML；PyYAML 当前只是传递依赖，未声明在 dev 依赖里，因此这几条断言在缺少 PyYAML 的环境会被 skip 而不是失败。最近一轮复核的环境中 PyYAML 6.0.3 在位，这 6 条断言真实执行、未被 skip。
+
+进程级与静态复核的完整命令记录见 `docs/acceptance-report.md` 第 17 节。
+
+### 7.3 仍未验证及原因
+
+容器运行时已在 Docker Desktop 4.87.0 / Engine 29.7.2（darwin/arm64）上真实验收，结果见 7.6。截至该轮，仍未验证的只剩：
+
+- `restart: unless-stopped` 在**异常退出**后的自动重启：无法在本环境触发。`docker kill` / `docker stop` 属于用户主动停止，按 Docker 语义 `unless-stopped` 有意不重启（实测 exit 137、`RestartCount=0`，符合预期）；而容器内 `kill -9 1` 对 PID namespace 的 init 进程无效，因此构造不出真正的异常退出。策略本身已在 `docker inspect` 中确认为 `unless-stopped`。
+- `docker compose down`：本轮按约束未执行，避免误删容器与 volume。
+- Kubernetes 探针与滚动升级：本阶段按约定只落地 Compose。
+- 真实 PRIVATE 网络出口阻断：只有应用级启动校验。
+- 真实 OCR 厂商 Provider：本轮只用 `fake` provider 和合成 PDF。
+- BuildKit（`docker buildx`）构建路径：见 6.6 排障最后一条，因仓库绝对路径含非 ASCII 字符而失败，本轮改用 classic builder 构建同一 `Dockerfile`。
+
+### 7.4 本地 SQLite 的版本控制状态
+
+`.bid-agent-data/app.sqlite3` 曾在更早的提交中被 git 跟踪，`.gitignore` 新增的 `.bid-agent-data/` 对已跟踪文件无效。现状：
+
+- 已通过索引删除（`git rm --cached`）取消跟踪，`git ls-files .bid-agent-data` 输出为空。
+- 该删除记录目前仍停留在暂存区，**尚未提交**。
+- 本地 SQLite 文件仍然保留，内容未被修改、覆盖或重建。
+- 历史提交中仍然存在该文件内容；本轮没有执行任何历史重写（`git filter-repo` / BFG / force push）。
+
+要让取消跟踪生效到远端仍需一次提交；要从历史中彻底移除该 blob 则需要历史重写，属于不可逆操作，需单独评估。
+
+### 7.5 观察与后续维护项
+
+以下两项只是观察，本轮未修改任何代码或配置：
+
+- `pyproject.toml` 的 `[tool.setuptools.packages.find].include` 含 `export*`，但 `Dockerfile` 不 COPY `export/`。当前无影响：`export/` 是空目录、未被 git 跟踪，且镜像内容中没有任何 `import export`。一旦 `export/` 落地代码，镜像会静默缺包，运行时才暴露 ImportError。
+- `.dockerignore` 的 `__pycache__/` 是根级 pattern，Docker 不做隐式递归匹配，因此 9 个包目录内的嵌套 `__pycache__` 仍会进入镜像。只是体积噪音，不影响构建或运行；要排掉需写成 `**/__pycache__`。
+
+### 7.6 容器运行时已真实验证（2026-08-25，Docker Desktop 4.87.0 / Engine 29.7.2，darwin/arm64）
+
+以下每一条都由实际执行的命令与输出支撑，命令记录见 `docs/acceptance-report.md` 第 18 节：
+
+- `docker compose config` 渲染通过，三个服务、门控、端口、volume 与探针与配置文件一致。
+- `docker compose build` 构建出 `bid-agent:local`（304MB）。构建上下文 345.2kB，说明 `.dockerignore` 生效。
+- `docker compose up -d` 在全新 volume `agent_bid-agent-data` 上完成首次部署：`migrate` 先运行并以 exit code 0 退出，输出 `{"action": "migrate", "database_filename": "app.sqlite3", "result": "succeeded", "schema_version": 7}`。
+- `depends_on.condition: service_completed_successfully` 真实生效：`up` 过程中 API 与 worker 处于 `Waiting`，直到 `migrate` 退出后才 `Starting`。
+- Compose healthcheck 真实通过：`api` 与 `worker` 均为 `healthy`，`FailingStreak=0`，`Health.Log` 有多次实际执行记录。
+- 角色边界在容器内成立：宿主机 `curl 127.0.0.1:8000/ready` 显示 `ocr_worker.enabled=false`；worker 容器内 `/ready` 显示 `enabled/running/thread_alive` 均为 `true`。
+- `docker compose up -d --scale worker=2` 起两个 worker 副本，都是 `healthy`，未发生端口冲突（worker 不发布主机端口）。
+- 容器级并发与 lease：通过宿主机 HTTP 接口播种一个 `PENDING` OCR task 后，只有一个副本 claim 到（`attempt_count=1`，另一副本无执行记录）。
+- 容器级 takeover：kill 掉持有 lease 的副本、重新拉起后，过期 lease 被接管，`attempt_count` 从 1 变为 2，`lease_owner` 换成新的 worker id。
+- 容器级 fencing：用 `docker compose run --rm --no-deps worker` 起一个一次性容器，以陈旧 owner 身份对活跃 lease 调用 `claim_ocr_task_running` 与 `takeover_ocr_task_running`，两者都返回 `None`，`lease_owner` 未变。
+- Docker named volume 上的 SQLite 并发：3 个容器同时读写同一 volume 上的 `app.sqlite3`，claim 互斥成立，`PRAGMA integrity_check` 为 `ok`。
+- `docker compose run --rm migrate` 在已有 volume 上重复执行，输出与首次一致（幂等）。
+- `docker compose stop` / `docker compose start`：全部容器停止后重启仍 `healthy`，volume 数据保留（`projects=1`、`ocr_tasks=1`、schema 版本 7、完整性 `ok`）。
+- 容器日志无凭据与正文泄漏：4 个容器的 `api_key` / `BID_AGENT_OCR_API_KEY` / `Traceback` / `password` / `secret` 命中数均为 0。
+
+本轮 OCR 执行使用 `fake` provider 且未配置任何预置响应，因此 task 会按预期以失败结束——验证到的是容器级的 claim 互斥、attempt 计数、takeover 与 fencing，**不是**成功的 OCR 产出。
+
+本轮全程未执行 `docker compose down`、`down -v`、`docker system prune` 或 `docker volume prune`。

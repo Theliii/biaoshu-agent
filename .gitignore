@@ -7,5 +7,14 @@ __pycache__/
 .ruff_cache/
 .mypy_cache/
 
+# Local runtime state
+.bid-agent-data/
+var/
+
+# Local secrets and deployment overrides
+.env
+.env.*
+!.env.example
+
 # macOS
 .DS_Store

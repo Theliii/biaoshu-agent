@@ -1,0 +1,99 @@
+services:
+  # One-shot schema migration. API and worker containers must not race this step.
+  migrate:
+    build:
+      context: .
+    image: bid-agent:local
+    command:
+      - python
+      - -m
+      - cli.migrate
+    env_file:
+      - .env
+    environment:
+      BID_AGENT_DATA_DIR: /var/lib/bid-agent
+    volumes:
+      - bid-agent-data:/var/lib/bid-agent
+    restart: "no"
+
+  api:
+    build:
+      context: .
+    image: bid-agent:local
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    command:
+      - python
+      - -m
+      - uvicorn
+      - api.launch:create_deployment_app
+      - --factory
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    env_file:
+      - .env
+    environment:
+      BID_AGENT_DATA_DIR: /var/lib/bid-agent
+      # The API role never runs the OCR worker; the worker service owns that lifecycle.
+      BID_AGENT_ENABLE_OCR_WORKER: "0"
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - bid-agent-data:/var/lib/bid-agent
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  # Scale with: docker compose up -d --scale worker=2
+  # No host port is published so replicas do not collide.
+  worker:
+    build:
+      context: .
+    image: bid-agent:local
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    command:
+      - python
+      - -m
+      - uvicorn
+      - api.launch:create_deployment_app
+      - --factory
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    env_file:
+      - .env
+    environment:
+      BID_AGENT_DATA_DIR: /var/lib/bid-agent
+      BID_AGENT_ENABLE_OCR_WORKER: "1"
+    expose:
+      - "8000"
+    volumes:
+      - bid-agent-data:/var/lib/bid-agent
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  bid-agent-data:

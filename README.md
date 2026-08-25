@@ -2,7 +2,7 @@
 
 面向政企招投标场景的 Python 后端工程。当前仓库已经具备“最小可运行 HTTP 后端闭环”：可以通过 FastAPI 创建项目、上传并解析合成/公开文档、查询 blocks/tables、执行项目级关键词检索、接入配置驱动的 OCR provider，并在注入 `ScoringExtractionService` 后创建和查询评分运行。OCR 还带有一个默认关闭的、基于 SQLite 的 polling worker，用来在本地进程内回收和执行待处理任务。
 
-这仍然不是完整产品。仓库目前聚焦后端核心链路和安全边界，不包含前端工作台、真实 LLM 配置、Embedding、VectorStore、Redis/Celery 式外部异步队列、Docker 部署、响应矩阵、人工审核或 Word/Excel 导出。
+这仍然不是完整产品。仓库目前聚焦后端核心链路和安全边界，不包含前端工作台、真实 LLM 配置、Embedding、VectorStore、Redis/Celery 式外部异步队列、响应矩阵、人工审核或 Word/Excel 导出。容器化部署已有 Docker Compose 配置，并已在真机完成运行时验收。
 
 ## 当前能力
 
@@ -103,6 +103,18 @@ uvicorn api.launch:create_deployment_app --factory --host 127.0.0.1 --port 8000
 ```
 
 部署和探针口径见 `docs/deployment.md`。
+
+容器化部署使用仓库内的 `Dockerfile` 和 `docker-compose.yml`，把部署拆成 `migrate`、`api`、`worker` 三个角色：
+
+```bash
+cp .env.example .env
+docker compose build
+docker compose up -d --scale worker=2
+```
+
+`.env` 是硬前置条件：三个服务都声明了 `env_file: - .env`，缺失时 `docker compose` 会直接失败。
+
+该流程已于 2026-08-25 在 Docker Desktop 4.87.0（Engine 29.7.2，Compose v5.4.0，darwin/arm64）上真实跑通：迁移门控、探针、双 worker 副本、容器级 claim 互斥 / lease takeover / fencing、`run --rm migrate` 幂等、`stop` / `start` 数据保留均通过。仍未验证的项目（`restart: unless-stopped` 的异常退出重启、Kubernetes、真实 PRIVATE 出口阻断、真实 OCR 厂商 Provider）见 `docs/deployment.md` 第 7.3 节，已验证清单见第 7.6 节。
 
 ### 健康检查
 
@@ -308,8 +320,8 @@ python -m cli.evaluate \
 - `infrastructure/`：SQLite 仓库和迁移
 - `workflow/`：评分工作流节点
 - `tests/`：单元测试和集成测试
-- `cli/`：评测 CLI
-- `docs/`：架构、安全、路线图、验收记录
+- `cli/`：评测 CLI 和数据库迁移入口
+- `docs/`：架构、安全、路线图、验收记录、部署说明
 
 ## 已知限制
 
@@ -319,8 +331,8 @@ python -m cli.evaluate \
 - 默认 HTTP app 没有真实 LLM provider 配置。
 - 没有完整响应矩阵与人工审核流。
 - 没有 Word / Excel 导出模块。
-- 没有 Docker Compose 或生产部署配置。
-- 数据库迁移由仓库内 SQLite migration 代码管理，当前没有 Alembic 迁移链。
+- Docker Compose 部署已在真机验收通过；`restart: unless-stopped` 的异常退出重启未验证，也未提供 Kubernetes 清单。
+- 数据库迁移由仓库内 SQLite migration 代码管理，入口是 `python -m cli.migrate`，当前没有 Alembic 迁移链。
 
 这些限制是当前实现边界，不是文档遗漏。
 
