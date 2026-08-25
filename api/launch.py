@@ -33,9 +33,7 @@ def _parse_mode(value: str | None) -> DeploymentMode:
     try:
         return DeploymentMode(normalized)
     except ValueError as exc:
-        raise RuntimeError(
-            "BID_AGENT_DEPLOYMENT_MODE must be PUBLIC_DEMO or PRIVATE"
-        ) from exc
+        raise RuntimeError("BID_AGENT_DEPLOYMENT_MODE must be PUBLIC_DEMO or PRIVATE") from exc
 
 
 def _parse_bool(value: str | None, *, default: bool = False) -> bool:
