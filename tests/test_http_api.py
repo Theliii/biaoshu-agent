@@ -318,6 +318,10 @@ def test_health_and_project_lifecycle(tmp_path: Path) -> None:
     db_path = data_dir / "app.sqlite3"
     client = TestClient(_app(data_dir))
 
+    list_response = client.get("/v1/projects")
+    assert list_response.status_code == 200
+    assert _response_json(list_response) == {"projects": [], "total": 0}
+
     health_response = client.get("/health")
     assert health_response.status_code == 200
     assert _response_json(health_response) == {"status": "ok"}
@@ -352,6 +356,12 @@ def test_health_and_project_lifecycle(tmp_path: Path) -> None:
     assert project["deployment_mode"] == "PUBLIC_DEMO"
     assert project["created_at"]
 
+    projects_response = client.get("/v1/projects")
+    assert projects_response.status_code == 200
+    projects_payload = _response_json(projects_response)
+    assert projects_payload["total"] == 1
+    assert [item["project_id"] for item in projects_payload["projects"]] == [project_id]
+
     get_response = client.get(f"/v1/projects/{project_id}")
     assert get_response.status_code == 200
     assert _response_json(get_response)["project_id"] == project_id
@@ -377,8 +387,10 @@ def test_http_routes_are_registered(tmp_path: Path) -> None:
         ("GET", "/health"),
         ("GET", "/ready"),
         ("POST", "/v1/projects"),
+        ("GET", "/v1/projects"),
         ("GET", "/v1/projects/{project_id}"),
         ("POST", "/v1/projects/{project_id}/documents"),
+        ("GET", "/v1/projects/{project_id}/documents"),
         ("POST", "/v1/documents/{document_id}/parse"),
         ("POST", "/v1/documents/{document_id}/ocr-tasks"),
         ("GET", "/v1/documents/{document_id}/blocks"),
@@ -440,6 +452,14 @@ def test_document_http_lifecycle_and_project_isolation(tmp_path: Path) -> None:
     assert document["project_id"] == project_id
     assert document["status"] == "uploaded"
 
+    documents_response = client.get(f"/v1/projects/{project_id}/documents")
+    assert documents_response.status_code == 200
+    documents_payload = _response_json(documents_response)
+    assert documents_payload["total"] == 1
+    assert documents_payload["project"]["project_id"] == project_id
+    assert [item["document_id"] for item in documents_payload["documents"]] == [document_id]
+    assert "storage_path" not in documents_payload["documents"][0]
+
     parse_response = client.post(f"/v1/documents/{document_id}/parse")
     assert parse_response.status_code == 200
     parse_payload = _response_json(parse_response)
@@ -475,6 +495,14 @@ def test_document_http_lifecycle_and_project_isolation(tmp_path: Path) -> None:
     assert mismatch_response.status_code == 404
     assert _response_json(mismatch_response)["code"] == "DOCUMENT_NOT_FOUND"
 
+    other_documents_response = client.get(f"/v1/projects/{other_project_id}/documents")
+    assert other_documents_response.status_code == 200
+    assert _response_json(other_documents_response) == {
+        "project": _response_json(other_project_response),
+        "documents": [],
+        "total": 0,
+    }
+
     delete_response = client.delete(
         f"/v1/documents/{document_id}",
         params={"project_id": project_id},
@@ -493,6 +521,10 @@ def test_document_http_lifecycle_and_project_isolation(tmp_path: Path) -> None:
     )
     assert missing_blocks_response.status_code == 404
     assert _response_json(missing_blocks_response)["code"] == "DOCUMENT_NOT_FOUND"
+
+    post_delete_documents_response = client.get(f"/v1/projects/{project_id}/documents")
+    assert post_delete_documents_response.status_code == 200
+    assert _response_json(post_delete_documents_response)["documents"] == []
 
 
 def test_ocr_http_lifecycle_and_project_isolation(tmp_path: Path) -> None:

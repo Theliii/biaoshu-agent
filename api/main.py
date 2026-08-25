@@ -341,6 +341,20 @@ def create_app(
         project = _get_project_or_404(bundle=bundle, project_id=project_id)
         return _project_payload(project)
 
+    @app.get("/v1/projects")
+    def list_projects(request: Request) -> dict[str, object]:
+        bundle = request.app.state.bundle
+        projects = bundle.project_repository.list_projects()
+        return cast(
+            dict[str, object],
+            jsonable_encoder(
+                {
+                    "projects": [_project_payload(project) for project in projects],
+                    "total": len(projects),
+                }
+            ),
+        )
+
     @app.post("/v1/projects/{project_id}/search")
     def search_project_blocks(
         project_id: str,
@@ -461,6 +475,22 @@ def create_app(
         except DocumentServiceError as exc:
             raise _document_service_http_error(exc) from exc
         return {"document": _document_payload(document)}
+
+    @app.get("/v1/projects/{project_id}/documents")
+    def list_documents(project_id: str, request: Request) -> dict[str, object]:
+        bundle = request.app.state.bundle
+        project = _get_project_or_404(bundle=bundle, project_id=project_id)
+        documents = bundle.document_repository.list_documents(project_id=project.project_id)
+        return cast(
+            dict[str, object],
+            jsonable_encoder(
+                {
+                    "project": _project_payload(project),
+                    "documents": [_document_payload(document) for document in documents],
+                    "total": len(documents),
+                }
+            ),
+        )
 
     @app.post("/v1/documents/{document_id}/parse")
     def parse_document(

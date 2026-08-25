@@ -4,6 +4,8 @@
 
 这仍然不是完整产品。仓库目前聚焦后端核心链路和安全边界，不包含前端工作台、真实 LLM 配置、Embedding、VectorStore、Redis/Celery 式外部异步队列、响应矩阵、人工审核或 Word/Excel 导出。容器化部署已有 Docker Compose 配置，并已在真机完成运行时验收。
 
+当前仓库已新增桌面端前端工作台，位于 `frontend/`。它以 Vite + React + TypeScript 实现，通过本地开发代理访问后端 `/health`、`/ready` 和 `/v1/...` 接口，首屏直接进入项目、文档、OCR、检索和评分操作区。
+
 ## 当前能力
 
 已实现并有测试覆盖的能力：
@@ -91,6 +93,16 @@ python3 -m pip install -e ".[dev]"
 ```bash
 uvicorn api.main:app --reload
 ```
+
+### 启动前端工作台
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+前端开发服务器默认监听 `http://127.0.0.1:5173`，并代理后端到 `http://127.0.0.1:8000`。如果后端不在本机 8000 端口运行，可以通过 `VITE_API_BASE_URL` 覆盖基础地址。
 
 默认数据目录为当前工作目录下的 `.bid-agent-data/`。测试中通常通过 `create_app(data_dir=...)` 注入临时目录和临时 SQLite，避免依赖固定开发机路径。
 

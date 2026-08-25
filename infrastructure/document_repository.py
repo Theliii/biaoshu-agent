@@ -88,6 +88,19 @@ class DocumentRepository:
             ).fetchone()
         return _document_from_row(row) if row is not None else None
 
+    def list_documents(self, *, project_id: str) -> list[DocumentRecord]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT *
+                FROM documents
+                WHERE project_id = ? AND status != ?
+                ORDER BY updated_at DESC, document_id DESC
+                """,
+                (project_id, DocumentStatus.DELETED.value),
+            ).fetchall()
+        return [_document_from_row(row) for row in rows]
+
     def insert_document_if_absent(self, record: DocumentRecord) -> DocumentRecord:
         with self._connect() as connection:
             connection.execute(

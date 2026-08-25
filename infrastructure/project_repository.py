@@ -62,6 +62,17 @@ class ProjectRepository:
             ).fetchone()
         return _project_from_row(row) if row is not None else None
 
+    def list_projects(self) -> list[ProjectRecord]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT *
+                FROM projects
+                ORDER BY updated_at DESC, project_id DESC
+                """
+            ).fetchall()
+        return [_project_from_row(row) for row in rows]
+
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.db_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
         connection.row_factory = sqlite3.Row

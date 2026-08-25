@@ -1,0 +1,267 @@
+export type DeploymentMode = 'PUBLIC_DEMO' | 'PRIVATE';
+export type DataLevel = 'PUBLIC' | 'INTERNAL';
+
+export type DocumentStatus =
+  | 'uploaded'
+  | 'parsing'
+  | 'ocr_required'
+  | 'ocr_pending'
+  | 'ocr_running'
+  | 'parsed'
+  | 'failed'
+  | 'deleted';
+
+export type ParseTaskStatus = 'pending' | 'running' | 'succeeded' | 'failed';
+export type OcrTaskStatus = 'pending' | 'running' | 'succeeded' | 'failed';
+export type ScoringRunStatus = 'pending' | 'running' | 'completed' | 'failed';
+export type ScoringResultStatus = 'ok' | 'partial' | 'failed';
+export type ScoringResultItemStatus = 'valid' | 'needs_review';
+export type RetrievalMethod = 'keyword' | 'vector' | 'hybrid';
+
+export interface HealthResponse {
+  status: 'ok';
+}
+
+export interface ReadyResponse {
+  status: 'ready';
+  database: 'ok' | 'error';
+  ocr_worker: {
+    enabled: boolean;
+    running: boolean;
+    thread_alive: boolean;
+    stop_requested: boolean;
+    last_error_type: string | null;
+  };
+}
+
+export interface ApiErrorPayload {
+  code: string;
+  message: string;
+  request_id: string;
+  details?: Record<string, unknown> | null;
+}
+
+export interface ProjectRecord {
+  project_id: string;
+  name: string;
+  data_level: DataLevel;
+  deployment_mode: DeploymentMode;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectListResponse {
+  projects: ProjectRecord[];
+  total: number;
+}
+
+export interface DocumentRecord {
+  document_id: string;
+  project_id: string;
+  filename: string;
+  mime_type: string;
+  file_type: string;
+  checksum: string;
+  size_bytes: number;
+  status: DocumentStatus;
+  page_count: number;
+  parser_name: string | null;
+  parser_version: string | null;
+}
+
+export interface ParsedTableCell {
+  row_index: number;
+  column_index: number;
+  text: string;
+  row_span: number;
+  column_span: number;
+  bounding_box: BoundingBox | null;
+}
+
+export interface BoundingBox {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+export interface ParsedTable {
+  table_id: string;
+  page_number: number;
+  rows: string[][];
+  cells: ParsedTableCell[];
+  bounding_box: BoundingBox | null;
+}
+
+export interface ParsedDocumentBlock {
+  document_id: string;
+  page_number: number;
+  block_id: string;
+  block_type: string;
+  text: string;
+  bounding_box: BoundingBox | null;
+  parser_name: string;
+  parser_version: string;
+  metadata: Record<string, unknown>;
+}
+
+export interface ParsedDocument {
+  document: DocumentRecord;
+  blocks: ParsedDocumentBlock[];
+  tables: ParsedTable[];
+}
+
+export interface ParseTaskRecord {
+  task_id: string;
+  document_id: string;
+  project_id: string;
+  status: ParseTaskStatus;
+  idempotency_key: string;
+  attempt_count: number;
+  error_type: string | null;
+  error_message: string | null;
+  retryable: boolean;
+  parser_name: string | null;
+  parser_version: string | null;
+}
+
+export interface OcrTaskView {
+  task_id: string;
+  document_id: string;
+  project_id: string;
+  source_parse_task_id: string;
+  status: OcrTaskStatus;
+  idempotency_key: string;
+  attempt_count: number;
+  error_code: string | null;
+  error_message: string | null;
+  retryable: boolean;
+  provider_name: string | null;
+  provider_version: string | null;
+  created_at: string;
+  updated_at: string;
+  result_json: Record<string, unknown> | null;
+  lease_owner?: string | null;
+  lease_expires_at?: string | null;
+  execution_context_json?: Record<string, unknown> | null;
+}
+
+export interface OcrPageInput {
+  page_number: number;
+  text: string;
+}
+
+export interface RetrievalQuery {
+  project_id: string;
+  query_text: string;
+  top_k: number;
+  document_id?: string | null;
+  page_number?: number | null;
+  block_type?: string | null;
+  document_ids: string[];
+  block_types: string[];
+}
+
+export interface RetrievalCandidate {
+  project_id: string;
+  document_id: string;
+  page_number: number;
+  block_id: string;
+  text: string;
+  block_type: string;
+  keyword_score: number;
+  vector_score: number;
+  fused_score: number;
+  retrieval_method: RetrievalMethod;
+}
+
+export interface RetrievalResult {
+  query: RetrievalQuery;
+  candidates: RetrievalCandidate[];
+  total_candidates: number;
+}
+
+export interface ScoringResultSourceRef {
+  document_id: string;
+  page_number: number;
+  block_id: string;
+  quote: string;
+}
+
+export interface ScoringResultItem {
+  item_name: string;
+  category: string;
+  score_value: number;
+  status: ScoringResultItemStatus;
+  explanation: string;
+  required_evidence: string[];
+  source_refs: ScoringResultSourceRef[];
+}
+
+export interface ScoringResultSummary {
+  item_count: number;
+  total_score: number;
+}
+
+export interface ScoringResult {
+  result_version: string;
+  rubric_version: string;
+  scoring_run_id: string;
+  requirement_run_id: string;
+  document_id: string;
+  status: ScoringResultStatus;
+  items: ScoringResultItem[];
+  summary: ScoringResultSummary;
+  error_code?: string | null;
+  error_message?: string | null;
+}
+
+export interface ScoringResultView {
+  scoring_run_id: string;
+  requirement_run_id: string;
+  document_id: string;
+  status: ScoringRunStatus;
+  error_code: string | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+  result_json: ScoringResult | null;
+}
+
+export interface DocumentUploadResponse {
+  document: DocumentRecord;
+}
+
+export interface DocumentListResponse {
+  project: ProjectRecord;
+  documents: DocumentRecord[];
+  total: number;
+}
+
+export interface DocumentParseResponse {
+  document: DocumentRecord;
+  parse_task: ParseTaskRecord;
+  parsed_document: ParsedDocument | null;
+}
+
+export interface OcrTaskCreateResponse {
+  document: DocumentRecord | null;
+  parse_task: ParseTaskRecord | null;
+  ocr_task: OcrTaskView;
+  parsed_document: ParsedDocument | null;
+}
+
+export interface OcrTaskActionResponse {
+  document: DocumentRecord | null;
+  ocr_task: OcrTaskView;
+  parsed_document: ParsedDocument | null;
+}
+
+export interface ProjectSearchResponse {
+  query: RetrievalQuery;
+  candidates: RetrievalCandidate[];
+  total_candidates: number;
+}
+
+export interface ScoringRunCreateResponse extends ScoringResultView {}

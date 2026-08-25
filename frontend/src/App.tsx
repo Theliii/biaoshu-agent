@@ -1,0 +1,1891 @@
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import {
+  Activity,
+  AlertCircle,
+  ArrowRight,
+  CheckCircle2,
+  ChevronRight,
+  CircleAlert,
+  CloudUpload,
+  Database,
+  FileSearch,
+  FolderOpen,
+  Loader2,
+  MinusCircle,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  Trash2,
+  Upload,
+  Wrench,
+} from 'lucide-react';
+import { ApiError, createApiClient, resolveApiBase } from './api';
+import type {
+  DataLevel,
+  DeploymentMode,
+  DocumentRecord,
+  HealthResponse,
+  OcrPageInput,
+  OcrTaskView,
+  ParsedDocument,
+  ParsedDocumentBlock,
+  ParsedTable,
+  ProjectRecord,
+  ProjectSearchResponse,
+  ReadyResponse,
+  ScoringResultItem,
+  ScoringResultView,
+  RetrievalCandidate,
+} from './types';
+import {
+  createEmptyWorkspace,
+  loadWorkspace,
+  saveWorkspace,
+  trimProjectSelections,
+  withDocument,
+  withOcrTask,
+  withProject,
+  withScoringRun,
+  type WorkspaceState,
+} from './workspace';
+
+type FeedbackTone = 'idle' | 'loading' | 'success' | 'error';
+
+interface FeedbackState {
+  tone: FeedbackTone;
+  title: string;
+  message: string;
+  requestId?: string | null;
+}
+
+interface SystemSnapshot {
+  health: HealthResponse | null;
+  ready: ReadyResponse | null;
+  loading: boolean;
+  error: string | null;
+}
+
+interface ProjectFormState {
+  name: string;
+  dataLevel: DataLevel;
+  deploymentMode: DeploymentMode;
+  projectId: string;
+}
+
+interface DocumentFormState {
+  documentId: string;
+  idempotencyKey: string;
+}
+
+interface OcrFormState {
+  taskId: string;
+  pagesText: string;
+  idempotencyKey: string;
+  failCode: string;
+  failMessage: string;
+}
+
+interface SearchFormState {
+  query: string;
+  topK: number;
+}
+
+interface ScoringFormState {
+  runId: string;
+  requirementRunId: string;
+  modelName: string;
+  promptVersion: string;
+  timeoutSeconds: number;
+  maxRetries: number;
+  idempotencyKey: string;
+}
+
+const api = createApiClient();
+
+const defaultProjectForm: ProjectFormState = {
+  name: '',
+  dataLevel: 'PUBLIC',
+  deploymentMode: 'PUBLIC_DEMO',
+  projectId: '',
+};
+
+const defaultDocumentForm: DocumentFormState = {
+  documentId: '',
+  idempotencyKey: '',
+};
+
+const defaultOcrForm: OcrFormState = {
+  taskId: '',
+  pagesText: '1|第一页 OCR 文本\n2|第二页 OCR 文本',
+  idempotencyKey: '',
+  failCode: 'OCR_PROVIDER_UNAVAILABLE',
+  failMessage: 'provider is down',
+};
+
+const defaultSearchForm: SearchFormState = {
+  query: '',
+  topK: 5,
+};
+
+const defaultScoringForm: ScoringFormState = {
+  runId: '',
+  requirementRunId: '',
+  modelName: 'score-model',
+  promptVersion: 'score-v1',
+  timeoutSeconds: 30,
+  maxRetries: 0,
+  idempotencyKey: '',
+};
+
+function describeError(error: unknown): FeedbackState {
+  if (error instanceof ApiError) {
+    return {
+      tone: 'error',
+      title: error.code,
+      message: error.message,
+      requestId: error.requestId,
+    };
+  }
+  if (error instanceof Error) {
+    return {
+      tone: 'error',
+      title: 'REQUEST_FAILED',
+      message: error.message,
+    };
+  }
+  return {
+    tone: 'error',
+    title: 'REQUEST_FAILED',
+    message: '请求失败',
+  };
+}
+
+function requestLabel(state: FeedbackState): string {
+  if (state.requestId) {
+    return `${state.title} · ${state.requestId}`;
+  }
+  return state.title;
+}
+
+function parseOcrPages(input: string): OcrPageInput[] {
+  const pages: OcrPageInput[] = [];
+  for (const rawLine of input.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) {
+      continue;
+    }
+    const delimiterIndex = line.indexOf('|') >= 0 ? line.indexOf('|') : line.indexOf(':');
+    if (delimiterIndex < 0) {
+      throw new Error('OCR 页输入需要使用“页码|文本”格式');
+    }
+    const pageText = line.slice(0, delimiterIndex).trim();
+    const text = line.slice(delimiterIndex + 1).trim();
+    const pageNumber = Number(pageText);
+    if (!Number.isInteger(pageNumber) || pageNumber < 1) {
+      throw new Error(`无效页码：${pageText}`);
+    }
+    if (!text) {
+      throw new Error(`第 ${pageNumber} 页文本为空`);
+    }
+    pages.push({ page_number: pageNumber, text });
+  }
+  if (!pages.length) {
+    throw new Error('至少需要一页 OCR 文本');
+  }
+  return pages;
+}
+
+function formatBytes(size: number): string {
+  if (size < 1024) {
+    return `${size} B`;
+  }
+  if (size < 1024 * 1024) {
+    return `${(size / 1024).toFixed(1)} KB`;
+  }
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function stringifyDetails(details: Record<string, unknown> | null | undefined): string | null {
+  if (!details) {
+    return null;
+  }
+  try {
+    return JSON.stringify(details);
+  } catch {
+    return '[unserializable details]';
+  }
+}
+
+function sortByNewest<T extends { created_at?: string; updated_at?: string }>(items: T[]): T[] {
+  return [...items].sort((left, right) => {
+    const leftTime = left.updated_at ?? left.created_at ?? '';
+    const rightTime = right.updated_at ?? right.created_at ?? '';
+    return rightTime.localeCompare(leftTime);
+  });
+}
+
+function App() {
+  const [workspace, setWorkspace] = useState<WorkspaceState>(() => {
+    if (typeof window === 'undefined') {
+      return createEmptyWorkspace();
+    }
+    return loadWorkspace(window.localStorage);
+  });
+  const [system, setSystem] = useState<SystemSnapshot>({
+    health: null,
+    ready: null,
+    loading: true,
+    error: null,
+  });
+  const [projectForm, setProjectForm] = useState<ProjectFormState>(defaultProjectForm);
+  const [documentForm, setDocumentForm] = useState<DocumentFormState>(defaultDocumentForm);
+  const [ocrForm, setOcrForm] = useState<OcrFormState>(defaultOcrForm);
+  const [searchForm, setSearchForm] = useState<SearchFormState>(defaultSearchForm);
+  const [scoringForm, setScoringForm] = useState<ScoringFormState>(defaultScoringForm);
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [projectFeedback, setProjectFeedback] = useState<FeedbackState>({
+    tone: 'idle',
+    title: '等待操作',
+    message: '创建或加载项目后开始。',
+  });
+  const [documentFeedback, setDocumentFeedback] = useState<FeedbackState>({
+    tone: 'idle',
+    title: '等待操作',
+    message: '上传、解析或删除文档后会在此显示结果。',
+  });
+  const [ocrFeedback, setOcrFeedback] = useState<FeedbackState>({
+    tone: 'idle',
+    title: '等待操作',
+    message: 'OCR 任务、开始、完成、失败和重试结果会在此显示。',
+  });
+  const [searchFeedback, setSearchFeedback] = useState<FeedbackState>({
+    tone: 'idle',
+    title: '等待操作',
+    message: '检索结果会保留证据上下文。',
+  });
+  const [scoringFeedback, setScoringFeedback] = useState<FeedbackState>({
+    tone: 'idle',
+    title: '等待操作',
+    message: '评分运行结果会展示状态、分数和证据引用。',
+  });
+  const [selectedProject, setSelectedProject] = useState<ProjectRecord | null>(null);
+  const [selectedDocument, setSelectedDocument] = useState<DocumentRecord | null>(null);
+  const [parsedDocument, setParsedDocument] = useState<ParsedDocument | null>(null);
+  const [currentParseTask, setCurrentParseTask] = useState<{
+    task_id: string;
+    status: string;
+    error_type: string | null;
+    error_message: string | null;
+  } | null>(null);
+  const [currentOcrTask, setCurrentOcrTask] = useState<OcrTaskView | null>(null);
+  const [searchResult, setSearchResult] = useState<ProjectSearchResponse | null>(null);
+  const [scoringResult, setScoringResult] = useState<ScoringResultView | null>(null);
+  const [projectList, setProjectList] = useState<ProjectRecord[]>([]);
+  const [documentList, setDocumentList] = useState<DocumentRecord[]>([]);
+  const recentOcrTasks = useMemo(
+    () =>
+      workspace.selectedProjectId ? sortByNewest(workspace.recentOcrTasksByProject[workspace.selectedProjectId] ?? []) : [],
+    [workspace],
+  );
+  const recentScoringRuns = useMemo(
+    () => sortByNewest(workspace.recentScoringRuns),
+    [workspace.recentScoringRuns],
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') {
+      return;
+    }
+    saveWorkspace(window.localStorage, workspace);
+  }, [workspace]);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function loadSystem() {
+      setSystem((current) => ({ ...current, loading: true, error: null }));
+      try {
+        const [healthResponse, readyResponse] = await Promise.all([api.pingHealth(), api.pingReady()]);
+        if (cancelled) {
+          return;
+        }
+        setSystem({
+          health: healthResponse.data,
+          ready: readyResponse.data,
+          loading: false,
+          error: null,
+        });
+      } catch (error) {
+        if (cancelled) {
+          return;
+        }
+        setSystem({
+          health: null,
+          ready: null,
+          loading: false,
+          error: error instanceof Error ? error.message : '系统状态加载失败',
+        });
+      }
+    }
+    void loadSystem();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function refreshProjects(): Promise<void> {
+    try {
+      const { data } = await api.listProjects();
+      setProjectList(sortByNewest(data.projects));
+    } catch {
+      // Keep the previous list when a refresh fails; action handlers already reported status.
+    }
+  }
+
+  async function refreshDocuments(projectId: string): Promise<void> {
+    try {
+      const { data } = await api.listProjectDocuments(projectId);
+      setDocumentList(sortByNewest(data.documents));
+    } catch {
+      // Keep the previous list when a refresh fails; action handlers already reported status.
+    }
+  }
+
+  useEffect(() => {
+    let cancelled = false;
+    async function loadProjects() {
+      try {
+        const { data } = await api.listProjects();
+        if (cancelled) {
+          return;
+        }
+        setProjectList(sortByNewest(data.projects));
+      } catch {
+        if (!cancelled) {
+          setProjectList([]);
+        }
+      }
+    }
+    void loadProjects();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function loadDocuments() {
+      if (!workspace.selectedProjectId) {
+        setDocumentList([]);
+        return;
+      }
+      try {
+        const { data } = await api.listProjectDocuments(workspace.selectedProjectId);
+        if (cancelled) {
+          return;
+        }
+        setDocumentList(sortByNewest(data.documents));
+      } catch {
+        if (!cancelled) {
+          setDocumentList([]);
+        }
+      }
+    }
+    void loadDocuments();
+    return () => {
+      cancelled = true;
+    };
+  }, [workspace.selectedProjectId]);
+
+  useEffect(() => {
+    if (!workspace.selectedProjectId) {
+      setSelectedProject(null);
+      return;
+    }
+    const project = projectList.find((item) => item.project_id === workspace.selectedProjectId) ?? null;
+    setSelectedProject(project);
+  }, [projectList, workspace.selectedProjectId]);
+
+  useEffect(() => {
+    if (!workspace.selectedProjectId) {
+      setSelectedDocument(null);
+      setParsedDocument(null);
+      setCurrentParseTask(null);
+      setCurrentOcrTask(null);
+      setSearchResult(null);
+      setScoringResult(null);
+      return;
+    }
+    const projectId = workspace.selectedProjectId;
+    const document = documentList.find((item) => item.document_id === workspace.selectedDocumentId) ?? documentList[0] ?? null;
+    setSelectedDocument(document);
+    if (document && workspace.selectedDocumentId !== document.document_id) {
+      setWorkspace((current) => ({ ...current, selectedDocumentId: document.document_id }));
+    }
+    const ocrTask =
+      (workspace.recentOcrTasksByProject[projectId] ?? []).find((item) => item.task_id === workspace.selectedOcrTaskId) ??
+      (workspace.recentOcrTasksByProject[projectId] ?? [])[0] ??
+      null;
+    setCurrentOcrTask(ocrTask);
+    if (ocrTask && workspace.selectedOcrTaskId !== ocrTask.task_id) {
+      setWorkspace((current) => ({ ...current, selectedOcrTaskId: ocrTask.task_id }));
+    }
+    const scoringRun =
+      workspace.recentScoringRuns.find((item) => item.scoring_run_id === workspace.selectedScoringRunId) ??
+      workspace.recentScoringRuns[0] ??
+      null;
+    setScoringResult(scoringRun);
+    if (scoringRun && workspace.selectedScoringRunId !== scoringRun.scoring_run_id) {
+      setWorkspace((current) => ({ ...current, selectedScoringRunId: scoringRun.scoring_run_id }));
+    }
+  }, [workspace]);
+
+  async function handleCreateProject(): Promise<void> {
+    if (!projectForm.name.trim()) {
+      setProjectFeedback({
+        tone: 'error',
+        title: 'PROJECT_REQUEST_INVALID',
+        message: '项目名称不能为空。',
+      });
+      return;
+    }
+    setProjectFeedback({
+      tone: 'loading',
+      title: 'CREATING_PROJECT',
+      message: '正在创建项目。',
+    });
+    try {
+      const { data, requestId } = await api.createProject({
+        name: projectForm.name.trim(),
+        data_level: projectForm.dataLevel,
+        deployment_mode: projectForm.deploymentMode,
+      });
+      setWorkspace((current) => withProject(current, data));
+      setSelectedProject(data);
+      await refreshProjects();
+      setProjectForm((current) => ({
+        ...current,
+        name: '',
+      }));
+      setProjectFeedback({
+        tone: 'success',
+        title: 'PROJECT_CREATED',
+        message: `${data.name} (${data.project_id}) 已创建并选中。`,
+        requestId,
+      });
+    } catch (error) {
+      setProjectFeedback(describeError(error));
+    }
+  }
+
+  async function handleLoadProject(): Promise<void> {
+    if (!projectForm.projectId.trim()) {
+      setProjectFeedback({
+        tone: 'error',
+        title: 'PROJECT_REQUEST_INVALID',
+        message: '请输入项目 ID。',
+      });
+      return;
+    }
+    setProjectFeedback({
+      tone: 'loading',
+      title: 'LOADING_PROJECT',
+      message: '正在加载项目。',
+    });
+    try {
+      const { data, requestId } = await api.getProject(projectForm.projectId.trim());
+      setWorkspace((current) => withProject(current, data));
+      setSelectedProject(data);
+      setWorkspace((current) => trimProjectSelections(current, data.project_id));
+      await refreshProjects();
+      setProjectFeedback({
+        tone: 'success',
+        title: 'PROJECT_LOADED',
+        message: `${data.name} (${data.project_id}) 已加载。`,
+        requestId,
+      });
+    } catch (error) {
+      setProjectFeedback(describeError(error));
+    }
+  }
+
+  async function handleUploadDocument(): Promise<void> {
+    if (!workspace.selectedProjectId) {
+      setDocumentFeedback({
+        tone: 'error',
+        title: 'PROJECT_REQUIRED',
+        message: '先选择项目，再上传文档。',
+      });
+      return;
+    }
+    if (!uploadFile) {
+      setDocumentFeedback({
+        tone: 'error',
+        title: 'FILE_REQUIRED',
+        message: '请选择要上传的文件。',
+      });
+      return;
+    }
+    setDocumentFeedback({
+      tone: 'loading',
+      title: 'UPLOADING_DOCUMENT',
+      message: '正在上传文档。',
+    });
+    try {
+      const { data, requestId } = await api.uploadDocument(
+        workspace.selectedProjectId,
+        uploadFile,
+        documentForm.idempotencyKey.trim() || undefined,
+      );
+      setWorkspace((current) => withDocument(current, data.document));
+      setSelectedDocument(data.document);
+      await refreshDocuments(workspace.selectedProjectId);
+      setDocumentForm((current) => ({
+        ...current,
+        documentId: data.document.document_id,
+      }));
+      setDocumentFeedback({
+        tone: 'success',
+        title: 'DOCUMENT_UPLOADED',
+        message: `${data.document.filename} 已上传。`,
+        requestId,
+      });
+      setUploadFile(null);
+    } catch (error) {
+      setDocumentFeedback(describeError(error));
+    }
+  }
+
+  async function handleParseDocument(): Promise<void> {
+    if (!workspace.selectedProjectId || !documentForm.documentId.trim()) {
+      setDocumentFeedback({
+        tone: 'error',
+        title: 'DOCUMENT_REQUEST_INVALID',
+        message: '先选择项目并输入文档 ID。',
+      });
+      return;
+    }
+    setDocumentFeedback({
+      tone: 'loading',
+      title: 'PARSING_DOCUMENT',
+      message: '正在解析文档。',
+    });
+    try {
+      const { data, requestId } = await api.parseDocument(
+        documentForm.documentId.trim(),
+        workspace.selectedProjectId,
+        documentForm.idempotencyKey.trim() || undefined,
+      );
+      setWorkspace((current) => withDocument(current, data.document));
+      setSelectedDocument(data.document);
+      setParsedDocument(data.parsed_document);
+      setCurrentParseTask(data.parse_task);
+      await refreshDocuments(workspace.selectedProjectId);
+      setDocumentFeedback({
+        tone: 'success',
+        title: 'DOCUMENT_PARSED',
+        message: data.parsed_document ? `解析完成，得到 ${data.parsed_document.blocks.length} 个块。` : `解析完成，当前未生成结构化正文。`,
+        requestId,
+      });
+    } catch (error) {
+      setDocumentFeedback(describeError(error));
+    }
+  }
+
+  async function handleFetchBlocks(): Promise<void> {
+    if (!workspace.selectedProjectId || !documentForm.documentId.trim()) {
+      setDocumentFeedback({
+        tone: 'error',
+        title: 'DOCUMENT_REQUEST_INVALID',
+        message: '先选择项目并输入文档 ID。',
+      });
+      return;
+    }
+    setDocumentFeedback({
+      tone: 'loading',
+      title: 'LOADING_BLOCKS',
+      message: '正在读取 blocks。',
+    });
+    try {
+      const { data, requestId } = await api.getDocumentBlocks(
+        documentForm.documentId.trim(),
+        workspace.selectedProjectId,
+      );
+      setSelectedDocument(data.document);
+      setParsedDocument((current) =>
+        current ? { ...current, document: data.document, blocks: data.blocks } : { document: data.document, blocks: data.blocks, tables: [] },
+      );
+      setDocumentFeedback({
+        tone: 'success',
+        title: 'BLOCKS_LOADED',
+        message: `${data.blocks.length} 个 blocks 已加载。`,
+        requestId,
+      });
+    } catch (error) {
+      setDocumentFeedback(describeError(error));
+    }
+  }
+
+  async function handleFetchTables(): Promise<void> {
+    if (!workspace.selectedProjectId || !documentForm.documentId.trim()) {
+      setDocumentFeedback({
+        tone: 'error',
+        title: 'DOCUMENT_REQUEST_INVALID',
+        message: '先选择项目并输入文档 ID。',
+      });
+      return;
+    }
+    setDocumentFeedback({
+      tone: 'loading',
+      title: 'LOADING_TABLES',
+      message: '正在读取 tables。',
+    });
+    try {
+      const { data, requestId } = await api.getDocumentTables(
+        documentForm.documentId.trim(),
+        workspace.selectedProjectId,
+      );
+      setSelectedDocument(data.document);
+      setParsedDocument((current) =>
+        current ? { ...current, document: data.document, tables: data.tables } : { document: data.document, blocks: [], tables: data.tables },
+      );
+      setDocumentFeedback({
+        tone: 'success',
+        title: 'TABLES_LOADED',
+        message: `${data.tables.length} 个 tables 已加载。`,
+        requestId,
+      });
+    } catch (error) {
+      setDocumentFeedback(describeError(error));
+    }
+  }
+
+  async function handleDeleteDocument(): Promise<void> {
+    if (!workspace.selectedProjectId || !documentForm.documentId.trim()) {
+      setDocumentFeedback({
+        tone: 'error',
+        title: 'DOCUMENT_REQUEST_INVALID',
+        message: '先选择项目并输入文档 ID。',
+      });
+      return;
+    }
+    const confirmed = window.confirm(`确认删除文档 ${documentForm.documentId.trim()}？该操作会清理解析块、表格、任务和评分关联。`);
+    if (!confirmed) {
+      return;
+    }
+    setDocumentFeedback({
+      tone: 'loading',
+      title: 'DELETING_DOCUMENT',
+      message: '正在删除文档。',
+    });
+    try {
+      const { data, requestId } = await api.deleteDocument(
+        documentForm.documentId.trim(),
+        workspace.selectedProjectId,
+      );
+      setParsedDocument(null);
+      setCurrentParseTask(null);
+      setCurrentOcrTask(null);
+      setSelectedDocument(null);
+      await refreshDocuments(workspace.selectedProjectId);
+      setDocumentFeedback({
+        tone: 'success',
+        title: 'DOCUMENT_DELETED',
+        message: `${data.document_id} 已删除。`,
+        requestId,
+      });
+    } catch (error) {
+      setDocumentFeedback(describeError(error));
+    }
+  }
+
+  async function handleCreateOcrTask(): Promise<void> {
+    if (!workspace.selectedProjectId || !documentForm.documentId.trim()) {
+      setOcrFeedback({
+        tone: 'error',
+        title: 'DOCUMENT_REQUIRED',
+        message: '先选择项目并输入文档 ID。',
+      });
+      return;
+    }
+    setOcrFeedback({
+      tone: 'loading',
+      title: 'CREATING_OCR_TASK',
+      message: '正在创建 OCR 任务。',
+    });
+    try {
+      const { data, requestId } = await api.createOcrTask(
+        documentForm.documentId.trim(),
+        workspace.selectedProjectId,
+        ocrForm.idempotencyKey.trim() || undefined,
+      );
+      if (data.document) {
+        setWorkspace((current) => withDocument(current, data.document as DocumentRecord));
+        setSelectedDocument(data.document);
+      }
+      setWorkspace((current) => withOcrTask(current, data.ocr_task));
+      setCurrentOcrTask(data.ocr_task);
+      await refreshDocuments(workspace.selectedProjectId);
+      setDocumentForm((current) => ({
+        ...current,
+        documentId: data.ocr_task.document_id,
+      }));
+      setOcrForm((current) => ({
+        ...current,
+        taskId: data.ocr_task.task_id,
+      }));
+      if (data.parsed_document) {
+        setParsedDocument(data.parsed_document);
+      }
+      setOcrFeedback({
+        tone: 'success',
+        title: 'OCR_TASK_CREATED',
+        message: `OCR 任务 ${data.ocr_task.task_id} 已创建。`,
+        requestId,
+      });
+    } catch (error) {
+      setOcrFeedback(describeError(error));
+    }
+  }
+
+  async function handleLoadOcrTask(): Promise<void> {
+    if (!workspace.selectedProjectId || !ocrForm.taskId.trim()) {
+      setOcrFeedback({
+        tone: 'error',
+        title: 'OCR_TASK_REQUIRED',
+        message: '先输入 OCR task ID。',
+      });
+      return;
+    }
+    setOcrFeedback({
+      tone: 'loading',
+      title: 'LOADING_OCR_TASK',
+      message: '正在读取 OCR 任务。',
+    });
+    try {
+      const { data, requestId } = await api.getOcrTask(ocrForm.taskId.trim(), workspace.selectedProjectId);
+      setCurrentOcrTask(data.ocr_task);
+      setSelectedDocument(data.document ?? selectedDocument);
+      setParsedDocument(data.parsed_document);
+      setWorkspace((current) => withOcrTask(current, data.ocr_task));
+      await refreshDocuments(workspace.selectedProjectId);
+      setOcrFeedback({
+        tone: 'success',
+        title: 'OCR_TASK_LOADED',
+        message: `任务 ${data.ocr_task.task_id} 已加载。`,
+        requestId,
+      });
+    } catch (error) {
+      setOcrFeedback(describeError(error));
+    }
+  }
+
+  async function handleStartOcrTask(): Promise<void> {
+    if (!workspace.selectedProjectId || !ocrForm.taskId.trim()) {
+      setOcrFeedback({
+        tone: 'error',
+        title: 'OCR_TASK_REQUIRED',
+        message: '先输入 OCR task ID。',
+      });
+      return;
+    }
+    setOcrFeedback({
+      tone: 'loading',
+      title: 'STARTING_OCR_TASK',
+      message: '正在启动 OCR 任务。',
+    });
+    try {
+      const { data, requestId } = await api.startOcrTask(ocrForm.taskId.trim(), workspace.selectedProjectId);
+      setCurrentOcrTask(data.ocr_task);
+      setWorkspace((current) => withOcrTask(current, data.ocr_task));
+      await refreshDocuments(workspace.selectedProjectId);
+      setOcrFeedback({
+        tone: 'success',
+        title: 'OCR_TASK_RUNNING',
+        message: `任务 ${data.ocr_task.task_id} 已进入 running。`,
+        requestId,
+      });
+    } catch (error) {
+      setOcrFeedback(describeError(error));
+    }
+  }
+
+  async function handleCompleteOcrTask(): Promise<void> {
+    if (!workspace.selectedProjectId || !ocrForm.taskId.trim()) {
+      setOcrFeedback({
+        tone: 'error',
+        title: 'OCR_TASK_REQUIRED',
+        message: '先输入 OCR task ID。',
+      });
+      return;
+    }
+    let pages: OcrPageInput[];
+    try {
+      pages = parseOcrPages(ocrForm.pagesText);
+    } catch (error) {
+      setOcrFeedback(describeError(error));
+      return;
+    }
+    setOcrFeedback({
+      tone: 'loading',
+      title: 'COMPLETING_OCR_TASK',
+      message: '正在提交 OCR 结果。',
+    });
+    try {
+      const { data, requestId } = await api.completeOcrTask(
+        ocrForm.taskId.trim(),
+        pages,
+        workspace.selectedProjectId,
+      );
+      setCurrentOcrTask(data.ocr_task);
+      if (data.document) {
+        setSelectedDocument(data.document);
+      }
+      if (data.parsed_document) {
+        setParsedDocument(data.parsed_document);
+      }
+      setWorkspace((current) => withOcrTask(current, data.ocr_task));
+      await refreshDocuments(workspace.selectedProjectId);
+      setOcrFeedback({
+        tone: 'success',
+        title: 'OCR_TASK_COMPLETED',
+        message: `任务 ${data.ocr_task.task_id} 已完成。`,
+        requestId,
+      });
+    } catch (error) {
+      setOcrFeedback(describeError(error));
+    }
+  }
+
+  async function handleFailOcrTask(): Promise<void> {
+    if (!workspace.selectedProjectId || !ocrForm.taskId.trim()) {
+      setOcrFeedback({
+        tone: 'error',
+        title: 'OCR_TASK_REQUIRED',
+        message: '先输入 OCR task ID。',
+      });
+      return;
+    }
+    setOcrFeedback({
+      tone: 'loading',
+      title: 'FAILING_OCR_TASK',
+      message: '正在标记失败。',
+    });
+    try {
+      const { data, requestId } = await api.failOcrTask(
+        ocrForm.taskId.trim(),
+        {
+          error_code: ocrForm.failCode.trim(),
+          error_message: ocrForm.failMessage.trim(),
+          retryable: true,
+        },
+        workspace.selectedProjectId,
+      );
+      setCurrentOcrTask(data.ocr_task);
+      setWorkspace((current) => withOcrTask(current, data.ocr_task));
+      await refreshDocuments(workspace.selectedProjectId);
+      setOcrFeedback({
+        tone: 'success',
+        title: 'OCR_TASK_FAILED',
+        message: `任务 ${data.ocr_task.task_id} 已失败标记。`,
+        requestId,
+      });
+    } catch (error) {
+      setOcrFeedback(describeError(error));
+    }
+  }
+
+  async function handleRetryOcrTask(): Promise<void> {
+    if (!workspace.selectedProjectId || !ocrForm.taskId.trim()) {
+      setOcrFeedback({
+        tone: 'error',
+        title: 'OCR_TASK_REQUIRED',
+        message: '先输入 OCR task ID。',
+      });
+      return;
+    }
+    setOcrFeedback({
+      tone: 'loading',
+      title: 'RETRYING_OCR_TASK',
+      message: '正在重试 OCR 任务。',
+    });
+    try {
+      const { data, requestId } = await api.retryOcrTask(ocrForm.taskId.trim(), workspace.selectedProjectId);
+      setCurrentOcrTask(data.ocr_task);
+      setWorkspace((current) => withOcrTask(current, data.ocr_task));
+      await refreshDocuments(workspace.selectedProjectId);
+      setOcrFeedback({
+        tone: 'success',
+        title: 'OCR_TASK_RETRIED',
+        message: `任务 ${data.ocr_task.task_id} 已回到 pending。`,
+        requestId,
+      });
+    } catch (error) {
+      setOcrFeedback(describeError(error));
+    }
+  }
+
+  async function handleSearch(): Promise<void> {
+    if (!workspace.selectedProjectId) {
+      setSearchFeedback({
+        tone: 'error',
+        title: 'PROJECT_REQUIRED',
+        message: '先选择项目再检索。',
+      });
+      return;
+    }
+    if (!searchForm.query.trim()) {
+      setSearchFeedback({
+        tone: 'error',
+        title: 'QUERY_REQUIRED',
+        message: '请输入检索词。',
+      });
+      return;
+    }
+    setSearchFeedback({
+      tone: 'loading',
+      title: 'SEARCHING',
+      message: '正在检索候选。',
+    });
+    try {
+      const { data, requestId } = await api.searchProject(workspace.selectedProjectId, {
+        query: searchForm.query.trim(),
+        top_k: searchForm.topK,
+      });
+      setSearchResult(data);
+      setSearchFeedback({
+        tone: 'success',
+        title: 'SEARCH_COMPLETE',
+        message: `${data.total_candidates} 个候选。`,
+        requestId,
+      });
+    } catch (error) {
+      setSearchFeedback(describeError(error));
+    }
+  }
+
+  async function handleCreateScoringRun(): Promise<void> {
+    if (!workspace.selectedProjectId) {
+      setScoringFeedback({
+        tone: 'error',
+        title: 'PROJECT_REQUIRED',
+        message: '先选择项目再创建评分运行。',
+      });
+      return;
+    }
+    if (!scoringForm.requirementRunId.trim()) {
+      setScoringFeedback({
+        tone: 'error',
+        title: 'REQUIREMENT_RUN_REQUIRED',
+        message: '请输入 requirement_run_id。',
+      });
+      return;
+    }
+    setScoringFeedback({
+      tone: 'loading',
+      title: 'CREATING_SCORING_RUN',
+      message: '正在创建评分运行。',
+    });
+    try {
+      const { data, requestId } = await api.createScoringRun(
+        workspace.selectedProjectId,
+        {
+          requirement_run_id: scoringForm.requirementRunId.trim(),
+          model_name: scoringForm.modelName.trim(),
+          prompt_version: scoringForm.promptVersion.trim(),
+          timeout_seconds: scoringForm.timeoutSeconds,
+          max_retries: scoringForm.maxRetries,
+        },
+        scoringForm.idempotencyKey.trim() || undefined,
+      );
+      setScoringResult(data);
+      setWorkspace((current) => withScoringRun(current, data));
+      setScoringFeedback({
+        tone: 'success',
+        title: 'SCORING_RUN_READY',
+        message: `评分运行 ${data.scoring_run_id} 已完成。`,
+        requestId,
+      });
+    } catch (error) {
+      setScoringFeedback(describeError(error));
+    }
+  }
+
+  async function handleLoadScoringRun(): Promise<void> {
+    if (!workspace.selectedProjectId || !scoringForm.runId.trim()) {
+      setScoringFeedback({
+        tone: 'error',
+        title: 'SCORING_RUN_REQUIRED',
+        message: '请输入评分运行 ID。',
+      });
+      return;
+    }
+    setScoringFeedback({
+      tone: 'loading',
+      title: 'LOADING_SCORING_RUN',
+      message: '正在加载评分运行。',
+    });
+    try {
+      const { data, requestId } = await api.getScoringRun(
+        scoringForm.runId.trim(),
+        workspace.selectedProjectId,
+      );
+      setScoringResult(data);
+      setWorkspace((current) => withScoringRun(current, data));
+      setScoringFeedback({
+        tone: 'success',
+        title: 'SCORING_RUN_LOADED',
+        message: `评分运行 ${data.scoring_run_id} 已加载。`,
+        requestId,
+      });
+    } catch (error) {
+      setScoringFeedback(describeError(error));
+    }
+  }
+
+  const apiBase = resolveApiBase();
+
+  return (
+    <div className="app-shell">
+      <header className="app-header">
+        <div>
+          <p className="eyebrow">标书 Agent</p>
+          <h1>桌面工作台</h1>
+          <p className="lede">
+            面向项目、文档、OCR、检索和评分的内部操作台。默认通过 Vite 代理访问后端接口，不暴露正文或原始 traceback。
+          </p>
+        </div>
+        <div className="header-meta">
+          <div className="meta-chip">
+            <Database size={16} />
+            <span>{apiBase || 'proxy /v1 → 127.0.0.1:8000'}</span>
+          </div>
+          <div className="meta-chip">
+            {system.loading ? <Loader2 size={16} className="spin" /> : <Activity size={16} />}
+            <span>{system.loading ? '检查系统状态' : system.error ? '系统状态异常' : '系统状态正常'}</span>
+          </div>
+          <div className="meta-chip">
+            <FolderOpen size={16} />
+            <span>{selectedProject ? `${selectedProject.name} · ${selectedProject.project_id}` : '未选择项目'}</span>
+          </div>
+        </div>
+      </header>
+
+      <main className="workspace-grid">
+        <section className="panel panel-project">
+          <SectionHeading icon={<FolderOpen size={16} />} title="项目" subtitle="创建、加载和后端项目列表" />
+          <StatusBanner feedback={projectFeedback} />
+
+          <div className="stack">
+            <div className="field-grid">
+              <Field label="项目名称">
+                <input
+                  value={projectForm.name}
+                  onChange={(event) => setProjectForm((current) => ({ ...current, name: event.target.value }))}
+                  placeholder="例如：2026 年度设备采购标书"
+                />
+              </Field>
+              <Field label="数据等级">
+                <select
+                  value={projectForm.dataLevel}
+                  onChange={(event) =>
+                    setProjectForm((current) => ({ ...current, dataLevel: event.target.value as DataLevel }))
+                  }
+                >
+                  <option value="PUBLIC">PUBLIC</option>
+                  <option value="INTERNAL">INTERNAL</option>
+                </select>
+              </Field>
+              <Field label="部署模式">
+                <select
+                  value={projectForm.deploymentMode}
+                  onChange={(event) =>
+                    setProjectForm((current) => ({
+                      ...current,
+                      deploymentMode: event.target.value as DeploymentMode,
+                    }))
+                  }
+                >
+                  <option value="PUBLIC_DEMO">PUBLIC_DEMO</option>
+                  <option value="PRIVATE">PRIVATE</option>
+                </select>
+              </Field>
+            </div>
+            <div className="button-row">
+              <Button icon={<CloudUpload size={16} />} onClick={handleCreateProject}>
+                创建项目
+              </Button>
+              <Button variant="secondary" icon={<FolderOpen size={16} />} onClick={handleLoadProject}>
+                加载项目
+              </Button>
+            </div>
+            <Field label="项目 ID">
+              <input
+                value={projectForm.projectId}
+                onChange={(event) => setProjectForm((current) => ({ ...current, projectId: event.target.value }))}
+                placeholder="输入已有 project_id"
+              />
+            </Field>
+            <div className="recent-list">
+              {projectList.length === 0 ? (
+                <EmptyState title="没有项目" description="先创建一个项目，或手动输入项目 ID 加载。">
+                  <ShieldAlert size={18} />
+                </EmptyState>
+              ) : (
+                projectList.map((project) => (
+                  <RecentItem
+                    key={project.project_id}
+                    active={project.project_id === workspace.selectedProjectId}
+                    primary={project.name}
+                    secondary={`${project.data_level} · ${project.deployment_mode} · ${project.status}`}
+                    onClick={() => {
+                      setWorkspace((current) => trimProjectSelections(current, project.project_id));
+                      setSelectedProject(project);
+                    }}
+                  >
+                    <span className="mono">{project.project_id}</span>
+                  </RecentItem>
+                ))
+              )}
+            </div>
+          </div>
+        </section>
+
+        <section className="panel panel-document">
+          <SectionHeading icon={<FileSearch size={16} />} title="文档" subtitle="上传、解析、读取 blocks/tables、删除" />
+          <StatusBanner feedback={documentFeedback} />
+          <div className="stack">
+            <div className="field-grid document-grid">
+              <Field label="文档 ID">
+                <input
+                  value={documentForm.documentId}
+                  onChange={(event) =>
+                    setDocumentForm((current) => ({ ...current, documentId: event.target.value }))
+                  }
+                  placeholder="上传后自动回填，或手动输入已有 document_id"
+                />
+              </Field>
+              <Field label="幂等键">
+                <input
+                  value={documentForm.idempotencyKey}
+                  onChange={(event) =>
+                    setDocumentForm((current) => ({ ...current, idempotencyKey: event.target.value }))
+                  }
+                  placeholder="可选"
+                />
+              </Field>
+            </div>
+            <div className="upload-row">
+              <input
+                className="file-input"
+                type="file"
+                onChange={(event) => setUploadFile(event.target.files?.[0] ?? null)}
+              />
+              <Button icon={<Upload size={16} />} onClick={handleUploadDocument} disabled={!workspace.selectedProjectId}>
+                上传
+              </Button>
+            </div>
+            <div className="button-row wrap">
+              <Button icon={<Wrench size={16} />} onClick={handleParseDocument} disabled={!workspace.selectedProjectId}>
+                解析文档
+              </Button>
+              <Button variant="secondary" icon={<ChevronRight size={16} />} onClick={handleFetchBlocks} disabled={!workspace.selectedProjectId}>
+                读 blocks
+              </Button>
+              <Button variant="secondary" icon={<ChevronRight size={16} />} onClick={handleFetchTables} disabled={!workspace.selectedProjectId}>
+                读 tables
+              </Button>
+              <Button variant="danger" icon={<Trash2 size={16} />} onClick={handleDeleteDocument} disabled={!workspace.selectedProjectId}>
+                删除文档
+              </Button>
+            </div>
+
+            <div className="recent-list">
+              {documentList.length > 0 ? (
+                documentList.map((document) => (
+                  <RecentItem
+                    key={document.document_id}
+                    active={document.document_id === workspace.selectedDocumentId}
+                    primary={document.filename}
+                    secondary={`${document.status} · ${document.page_count} 页`}
+                    onClick={() => {
+                      setWorkspace((current) => ({
+                        ...current,
+                        selectedProjectId: document.project_id,
+                        selectedDocumentId: document.document_id,
+                      }));
+                      setSelectedDocument(document);
+                      setDocumentForm((current) => ({ ...current, documentId: document.document_id }));
+                    }}
+                  >
+                    <span className="mono">{document.document_id}</span>
+                  </RecentItem>
+                ))
+              ) : (
+                <MutedText>当前项目没有最近文档。</MutedText>
+              )}
+            </div>
+
+            <div className="section-block">
+              <Subheading icon={<AlertCircle size={16} />} title="当前文档状态" />
+              {selectedDocument ? (
+                <KeyValueGrid
+                  items={[
+                    ['文件名', selectedDocument.filename],
+                    ['状态', selectedDocument.status],
+                    ['页数', String(selectedDocument.page_count)],
+                    ['大小', formatBytes(selectedDocument.size_bytes)],
+                    ['类型', `${selectedDocument.file_type} / ${selectedDocument.mime_type}`],
+                    ['解析器', `${selectedDocument.parser_name ?? '-'} · ${selectedDocument.parser_version ?? '-'}`],
+                    ['校验', selectedDocument.checksum],
+                  ]}
+                />
+              ) : (
+                <EmptyState title="没有文档" description="先上传文档，或输入已有 document_id 后进行解析。">
+                  <CloudUpload size={18} />
+                </EmptyState>
+              )}
+            </div>
+
+            <div className="section-block">
+              <Subheading icon={<Loader2 size={16} />} title="解析任务" />
+              {currentParseTask ? (
+                <>
+                  <KeyValueGrid
+                    items={[
+                      ['任务 ID', currentParseTask.task_id],
+                      ['状态', currentParseTask.status],
+                      ['错误类型', currentParseTask.error_type ?? '-'],
+                      ['错误信息', currentParseTask.error_message ?? '-'],
+                    ]}
+                  />
+                  {parsedDocument ? (
+                    <div className="parsed-layout">
+                      <div>
+                        <p className="mini-label">Blocks</p>
+                        <div className="block-list">
+                          {parsedDocument.blocks.length === 0 ? (
+                            <MutedText>没有 blocks。</MutedText>
+                          ) : (
+                            parsedDocument.blocks.map((block) => (
+                              <BlockRow key={block.block_id} block={block} />
+                            ))
+                          )}
+                        </div>
+                      </div>
+                      <div>
+                        <p className="mini-label">Tables</p>
+                        <div className="block-list">
+                          {parsedDocument.tables.length === 0 ? (
+                            <MutedText>没有 tables。</MutedText>
+                          ) : (
+                            parsedDocument.tables.map((table) => <TableRow key={table.table_id} table={table} />)
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <MutedText>当前解析任务没有生成结构化正文。</MutedText>
+                  )}
+                </>
+              ) : (
+                <EmptyState title="没有解析任务" description="点击“解析文档”后会显示任务状态。">
+                  <Loader2 size={18} />
+                </EmptyState>
+              )}
+            </div>
+          </div>
+        </section>
+
+        <section className="panel panel-ocr">
+          <SectionHeading icon={<RefreshCw size={16} />} title="OCR" subtitle="创建、开始、完成、失败和重试" />
+          <StatusBanner feedback={ocrFeedback} />
+          <div className="stack">
+            <div className="field-grid">
+              <Field label="OCR task ID">
+                <input
+                  value={ocrForm.taskId}
+                  onChange={(event) => setOcrForm((current) => ({ ...current, taskId: event.target.value }))}
+                  placeholder="输入 task_id"
+                />
+              </Field>
+              <Field label="幂等键">
+                <input
+                  value={ocrForm.idempotencyKey}
+                  onChange={(event) => setOcrForm((current) => ({ ...current, idempotencyKey: event.target.value }))}
+                  placeholder="可选"
+                />
+              </Field>
+            </div>
+            <Field label="失败信息">
+              <div className="field-grid fail-grid">
+                <input
+                  value={ocrForm.failCode}
+                  onChange={(event) => setOcrForm((current) => ({ ...current, failCode: event.target.value }))}
+                  placeholder="error_code"
+                />
+                <input
+                  value={ocrForm.failMessage}
+                  onChange={(event) => setOcrForm((current) => ({ ...current, failMessage: event.target.value }))}
+                  placeholder="error_message"
+                />
+              </div>
+            </Field>
+            <Field label="完成页内容">
+              <textarea
+                rows={5}
+                value={ocrForm.pagesText}
+                onChange={(event) => setOcrForm((current) => ({ ...current, pagesText: event.target.value }))}
+                placeholder="1|第一页 OCR 文本"
+              />
+            </Field>
+            <div className="button-row wrap">
+              <Button icon={<CloudUpload size={16} />} onClick={handleCreateOcrTask} disabled={!workspace.selectedProjectId}>
+                创建 OCR 任务
+              </Button>
+              <Button variant="secondary" icon={<Activity size={16} />} onClick={handleLoadOcrTask} disabled={!workspace.selectedProjectId}>
+                加载任务
+              </Button>
+              <Button variant="secondary" icon={<ArrowRight size={16} />} onClick={handleStartOcrTask} disabled={!workspace.selectedProjectId}>
+                开始
+              </Button>
+              <Button variant="secondary" icon={<CheckCircle2 size={16} />} onClick={handleCompleteOcrTask} disabled={!workspace.selectedProjectId}>
+                完成
+              </Button>
+              <Button variant="secondary" icon={<CircleAlert size={16} />} onClick={handleFailOcrTask} disabled={!workspace.selectedProjectId}>
+                失败
+              </Button>
+              <Button variant="secondary" icon={<RefreshCw size={16} />} onClick={handleRetryOcrTask} disabled={!workspace.selectedProjectId}>
+                重试
+              </Button>
+            </div>
+
+            <div className="section-block">
+              <Subheading icon={<Wrench size={16} />} title="当前 OCR 任务" />
+              {currentOcrTask ? (
+                <>
+                  <KeyValueGrid
+                    items={[
+                      ['任务 ID', currentOcrTask.task_id],
+                      ['状态', currentOcrTask.status],
+                      ['来源 parse task', currentOcrTask.source_parse_task_id],
+                      ['错误码', currentOcrTask.error_code ?? '-'],
+                      ['错误信息', currentOcrTask.error_message ?? '-'],
+                      ['提供方', `${currentOcrTask.provider_name ?? '-'} · ${currentOcrTask.provider_version ?? '-'}`],
+                      ['尝试次数', String(currentOcrTask.attempt_count)],
+                    ]}
+                  />
+                  {currentOcrTask.result_json ? (
+                    <pre className="json-block">{JSON.stringify(currentOcrTask.result_json, null, 2)}</pre>
+                  ) : null}
+                </>
+              ) : (
+                <EmptyState title="没有 OCR 任务" description="先通过“创建 OCR 任务”进入任务流程。">
+                  <RefreshCw size={18} />
+                </EmptyState>
+              )}
+            </div>
+
+            <div className="recent-list">
+              {recentOcrTasks.length > 0 ? (
+                recentOcrTasks.map((task) => (
+                  <RecentItem
+                    key={task.task_id}
+                    active={task.task_id === workspace.selectedOcrTaskId}
+                    primary={`${task.task_id} · ${task.status}`}
+                    secondary={`${task.document_id} · ${task.retryable ? 'retryable' : 'fixed'}`}
+                    onClick={() => {
+                      setWorkspace((current) => ({ ...current, selectedOcrTaskId: task.task_id, selectedDocumentId: task.document_id }));
+                      setCurrentOcrTask(task);
+                      setOcrForm((current) => ({ ...current, taskId: task.task_id }));
+                    }}
+                  >
+                    <span className="mono">{task.project_id}</span>
+                  </RecentItem>
+                ))
+              ) : (
+                <MutedText>当前项目还没有 OCR 任务。</MutedText>
+              )}
+            </div>
+          </div>
+        </section>
+
+        <section className="panel panel-search">
+          <SectionHeading icon={<Search size={16} />} title="检索" subtitle="项目级关键词检索，保留证据上下文" />
+          <StatusBanner feedback={searchFeedback} />
+          <div className="stack">
+            <div className="field-grid search-grid">
+              <Field label="检索词">
+                <input
+                  value={searchForm.query}
+                  onChange={(event) => setSearchForm((current) => ({ ...current, query: event.target.value }))}
+                  placeholder="例如：评分办法"
+                />
+              </Field>
+              <Field label="Top K">
+                <input
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={searchForm.topK}
+                  onChange={(event) => setSearchForm((current) => ({ ...current, topK: Number(event.target.value) }))}
+                />
+              </Field>
+            </div>
+            <div className="button-row">
+              <Button icon={<Search size={16} />} onClick={handleSearch} disabled={!workspace.selectedProjectId}>
+                检索
+              </Button>
+            </div>
+            <div className="section-block">
+              {searchResult ? (
+                <>
+                  <KeyValueGrid
+                    items={[
+                      ['查询', searchResult.query.query_text],
+                      ['项目', searchResult.query.project_id],
+                      ['候选数', String(searchResult.total_candidates)],
+                      ['Top K', String(searchResult.query.top_k)],
+                    ]}
+                  />
+                  <div className="candidate-list">
+                    {searchResult.candidates.length === 0 ? (
+                      <EmptyState title="没有候选" description="当前查询没有命中已解析 blocks。">
+                        <MinusCircle size={18} />
+                      </EmptyState>
+                    ) : (
+                      searchResult.candidates.map((candidate) => (
+                        <CandidateRow key={`${candidate.document_id}-${candidate.block_id}`} candidate={candidate} />
+                      ))
+                    )}
+                  </div>
+                </>
+              ) : (
+                <EmptyState title="没有检索结果" description="运行一次检索后，候选和证据上下文会显示在这里。">
+                  <Search size={18} />
+                </EmptyState>
+              )}
+            </div>
+          </div>
+        </section>
+
+        <section className="panel panel-scoring">
+          <SectionHeading icon={<ShieldAlert size={16} />} title="评分" subtitle="创建和查询评分运行，展示状态、分数、证据和失败原因" />
+          <StatusBanner feedback={scoringFeedback} />
+          <div className="stack">
+            <div className="field-grid scoring-grid">
+              <Field label="run ID">
+                <input
+                  value={scoringForm.runId}
+                  onChange={(event) => setScoringForm((current) => ({ ...current, runId: event.target.value }))}
+                  placeholder="已有评分运行时输入"
+                />
+              </Field>
+              <Field label="requirement_run_id">
+                <input
+                  value={scoringForm.requirementRunId}
+                  onChange={(event) =>
+                    setScoringForm((current) => ({ ...current, requirementRunId: event.target.value }))
+                  }
+                  placeholder="必填"
+                />
+              </Field>
+              <Field label="model_name">
+                <input
+                  value={scoringForm.modelName}
+                  onChange={(event) => setScoringForm((current) => ({ ...current, modelName: event.target.value }))}
+                />
+              </Field>
+              <Field label="prompt_version">
+                <input
+                  value={scoringForm.promptVersion}
+                  onChange={(event) =>
+                    setScoringForm((current) => ({ ...current, promptVersion: event.target.value }))
+                  }
+                />
+              </Field>
+              <Field label="timeout_seconds">
+                <input
+                  type="number"
+                  min={1}
+                  max={120}
+                  value={scoringForm.timeoutSeconds}
+                  onChange={(event) =>
+                    setScoringForm((current) => ({ ...current, timeoutSeconds: Number(event.target.value) }))
+                  }
+                />
+              </Field>
+              <Field label="max_retries">
+                <input
+                  type="number"
+                  min={0}
+                  max={5}
+                  value={scoringForm.maxRetries}
+                  onChange={(event) => setScoringForm((current) => ({ ...current, maxRetries: Number(event.target.value) }))}
+                />
+              </Field>
+              <Field label="幂等键">
+                <input
+                  value={scoringForm.idempotencyKey}
+                  onChange={(event) =>
+                    setScoringForm((current) => ({ ...current, idempotencyKey: event.target.value }))
+                  }
+                  placeholder="可选"
+                />
+              </Field>
+            </div>
+            <div className="button-row wrap">
+              <Button icon={<ShieldAlert size={16} />} onClick={handleCreateScoringRun} disabled={!workspace.selectedProjectId}>
+                创建评分运行
+              </Button>
+              <Button variant="secondary" icon={<Activity size={16} />} onClick={handleLoadScoringRun} disabled={!workspace.selectedProjectId}>
+                加载评分运行
+              </Button>
+            </div>
+            <div className="section-block">
+              <Subheading icon={<CheckCircle2 size={16} />} title="当前评分运行" />
+              {scoringResult ? (
+                <>
+                  <KeyValueGrid
+                    items={[
+                      ['run ID', scoringResult.scoring_run_id],
+                      ['requirement_run_id', scoringResult.requirement_run_id],
+                      ['文档 ID', scoringResult.document_id],
+                      ['状态', scoringResult.status],
+                      ['结果状态', scoringResult.result_json?.status ?? '-'],
+                      ['总分', String(scoringResult.result_json?.summary.total_score ?? 0)],
+                      ['条目数', String(scoringResult.result_json?.summary.item_count ?? 0)],
+                      ['错误码', scoringResult.error_code ?? '-'],
+                      ['错误信息', scoringResult.error_message ?? '-'],
+                    ]}
+                  />
+                  {scoringResult.result_json ? (
+                    <div className="scoring-result">
+                      {scoringResult.result_json.items.length === 0 ? (
+                        <MutedText>没有评分条目。</MutedText>
+                      ) : (
+                        scoringResult.result_json.items.map((item) => <ScoringItemRow key={`${item.item_name}-${item.category}`} item={item} />)
+                      )}
+                    </div>
+                  ) : null}
+                </>
+              ) : (
+                <EmptyState title="没有评分运行" description="运行创建评分后，这里会展示评分结果和证据引用。">
+                  <ShieldAlert size={18} />
+                </EmptyState>
+              )}
+            </div>
+
+            <div className="recent-list">
+              {recentScoringRuns.length > 0 ? (
+                recentScoringRuns.map((run) => (
+                  <RecentItem
+                    key={run.scoring_run_id}
+                    active={run.scoring_run_id === workspace.selectedScoringRunId}
+                    primary={`${run.scoring_run_id} · ${run.status}`}
+                    secondary={`${run.document_id} · ${run.result_json?.summary.total_score ?? 0} 分`}
+                    onClick={() => {
+                      setWorkspace((current) => ({ ...current, selectedScoringRunId: run.scoring_run_id }));
+                      setScoringResult(run);
+                      setScoringForm((current) => ({ ...current, runId: run.scoring_run_id }));
+                    }}
+                  >
+                    <span className="mono">{run.requirement_run_id}</span>
+                  </RecentItem>
+                ))
+              ) : (
+                <MutedText>当前项目还没有评分运行。</MutedText>
+              )}
+            </div>
+          </div>
+        </section>
+
+        <section className="panel panel-system">
+          <SectionHeading icon={<Activity size={16} />} title="系统状态" subtitle="健康检查与就绪状态" />
+          <StatusBanner
+            feedback={{
+              tone: system.loading ? 'loading' : system.error ? 'error' : 'success',
+              title: system.loading ? 'CHECKING_SYSTEM' : system.error ? 'SYSTEM_ERROR' : 'SYSTEM_READY',
+              message: system.loading
+                ? '正在读取 /health 和 /ready。'
+                : system.error
+                  ? system.error
+                  : '后端已就绪。',
+            }}
+          />
+          {system.error ? (
+            <EmptyState title="系统状态读取失败" description={system.error}>
+              <AlertCircle size={18} />
+            </EmptyState>
+          ) : system.ready ? (
+            <KeyValueGrid
+              items={[
+                ['health', system.health?.status ?? '-'],
+                ['database', system.ready.database],
+                ['OCR worker enabled', String(system.ready.ocr_worker.enabled)],
+                ['OCR worker running', String(system.ready.ocr_worker.running)],
+                ['OCR thread alive', String(system.ready.ocr_worker.thread_alive)],
+                ['stop requested', String(system.ready.ocr_worker.stop_requested)],
+                ['last error type', system.ready.ocr_worker.last_error_type ?? '-'],
+              ]}
+            />
+          ) : null}
+        </section>
+      </main>
+    </div>
+  );
+}
+
+function SectionHeading({
+  icon,
+  title,
+  subtitle,
+}: {
+  icon: ReactNode;
+  title: string;
+  subtitle: string;
+}) {
+  return (
+    <div className="section-heading">
+      <div className="section-title">
+        <span className="section-icon">{icon}</span>
+        <div>
+          <h2>{title}</h2>
+          <p>{subtitle}</p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Subheading({ icon, title }: { icon: ReactNode; title: string }) {
+  return (
+    <div className="subheading">
+      <span className="section-icon">{icon}</span>
+      <h3>{title}</h3>
+    </div>
+  );
+}
+
+function Field({
+  label,
+  children,
+}: {
+  label: string;
+  children: ReactNode;
+}) {
+  return (
+    <label className="field">
+      <span>{label}</span>
+      {children}
+    </label>
+  );
+}
+
+function Button({
+  children,
+  onClick,
+  variant = 'primary',
+  icon,
+  disabled = false,
+}: {
+  children: ReactNode;
+  onClick: () => void | Promise<void>;
+  variant?: 'primary' | 'secondary' | 'danger';
+  icon?: ReactNode;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      className={`button button-${variant}`}
+      disabled={disabled}
+      onClick={() => {
+        void onClick();
+      }}
+    >
+      {icon ? <span className="button-icon">{icon}</span> : null}
+      <span>{children}</span>
+    </button>
+  );
+}
+
+function StatusBanner({ feedback }: { feedback: FeedbackState }) {
+  const toneClass = {
+    idle: 'banner-idle',
+    loading: 'banner-loading',
+    success: 'banner-success',
+    error: 'banner-error',
+  }[feedback.tone];
+  const icon =
+    feedback.tone === 'loading' ? (
+      <Loader2 size={16} className="spin" />
+    ) : feedback.tone === 'success' ? (
+      <CheckCircle2 size={16} />
+    ) : feedback.tone === 'error' ? (
+      <AlertCircle size={16} />
+    ) : (
+      <Activity size={16} />
+    );
+  const details = feedback.requestId ? `request_id: ${feedback.requestId}` : null;
+  return (
+    <div className={`banner ${toneClass}`}>
+      {icon}
+      <div>
+        <strong>{feedback.title}</strong>
+        <p>{feedback.message}</p>
+        {details ? <span className="banner-details">{details}</span> : null}
+      </div>
+    </div>
+  );
+}
+
+function KeyValueGrid({ items }: { items: Array<[string, string]> }) {
+  return (
+    <dl className="kv-grid">
+      {items.map(([key, value]) => (
+        <div key={key} className="kv-item">
+          <dt>{key}</dt>
+          <dd className="mono">{value}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+function EmptyState({
+  title,
+  description,
+  children,
+}: {
+  title: string;
+  description: string;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="empty-state">
+      <div className="empty-icon">{children}</div>
+      <div>
+        <strong>{title}</strong>
+        <p>{description}</p>
+      </div>
+    </div>
+  );
+}
+
+function MutedText({ children }: { children: ReactNode }) {
+  return <p className="muted-text">{children}</p>;
+}
+
+function RecentItem({
+  active,
+  primary,
+  secondary,
+  onClick,
+  children,
+}: {
+  active: boolean;
+  primary: string;
+  secondary: string;
+  onClick: () => void;
+  children?: ReactNode;
+}) {
+  return (
+    <button type="button" className={`recent-item ${active ? 'is-active' : ''}`} onClick={onClick}>
+      <div className="recent-item-main">
+        <strong>{primary}</strong>
+        <span>{secondary}</span>
+      </div>
+      <div className="recent-item-tail">
+        {children}
+        <ChevronRight size={14} />
+      </div>
+    </button>
+  );
+}
+
+function BlockRow({ block }: { block: ParsedDocumentBlock }) {
+  return (
+    <div className="mini-card">
+      <div className="mini-card-head">
+        <strong>{block.block_type}</strong>
+        <span className="mono">
+          {block.page_number} · {block.block_id}
+        </span>
+      </div>
+      <p>{block.text}</p>
+      <div className="mini-meta">
+        <span>{block.parser_name}</span>
+        <span>{block.parser_version}</span>
+      </div>
+    </div>
+  );
+}
+
+function TableRow({ table }: { table: ParsedTable }) {
+  return (
+    <div className="mini-card">
+      <div className="mini-card-head">
+        <strong>table</strong>
+        <span className="mono">{table.table_id}</span>
+      </div>
+      <div className="table-preview">
+        {table.rows.map((row, rowIndex) => (
+          <div key={`${table.table_id}-${rowIndex}`} className="table-row">
+            {row.map((cell, cellIndex) => (
+              <span key={`${table.table_id}-${rowIndex}-${cellIndex}`}>{cell}</span>
+            ))}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function CandidateRow({ candidate }: { candidate: RetrievalCandidate }) {
+  return (
+    <div className="candidate-row">
+      <div className="candidate-head">
+        <strong>{candidate.block_type}</strong>
+        <span className="mono">
+          {candidate.document_id} · page {candidate.page_number} · {candidate.block_id}
+        </span>
+      </div>
+      <p>{candidate.text}</p>
+      <div className="candidate-meta">
+        <span>method: {candidate.retrieval_method}</span>
+        <span>keyword {candidate.keyword_score.toFixed(3)}</span>
+        <span>vector {candidate.vector_score.toFixed(3)}</span>
+        <span>fused {candidate.fused_score.toFixed(3)}</span>
+      </div>
+    </div>
+  );
+}
+
+function ScoringItemRow({ item }: { item: ScoringResultItem }) {
+  return (
+    <div className="mini-card">
+      <div className="mini-card-head">
+        <strong>{item.item_name}</strong>
+        <span className="mono">
+          {item.category} · {item.score_value} 分 · {item.status}
+        </span>
+      </div>
+      <p>{item.explanation}</p>
+      <div className="mini-meta">
+        <span>required: {item.required_evidence.join(' · ')}</span>
+      </div>
+      <div className="source-refs">
+        {item.source_refs.map((ref) => (
+          <div key={`${ref.document_id}-${ref.block_id}-${ref.page_number}`} className="source-ref">
+            <span className="mono">
+              {ref.document_id} · p{ref.page_number} · {ref.block_id}
+            </span>
+            <p>{ref.quote}</p>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export default App;
