@@ -344,7 +344,7 @@ function App() {
   async function refreshDocuments(projectId: string): Promise<void> {
     try {
       const { data } = await api.listProjectDocuments(projectId);
-      setDocumentList(sortByNewest(data.documents));
+      setDocumentList(data.documents);
     } catch {
       // Keep the previous list when a refresh fails; action handlers already reported status.
     }
@@ -383,7 +383,7 @@ function App() {
         if (cancelled) {
           return;
         }
-        setDocumentList(sortByNewest(data.documents));
+        setDocumentList(data.documents);
       } catch {
         if (!cancelled) {
           setDocumentList([]);
