@@ -1,5 +1,6 @@
 import type {
   ApiErrorPayload,
+  AuditEventListResponse,
   DocumentParseResponse,
   DocumentListResponse,
   DocumentRecord,
@@ -17,6 +18,8 @@ import type {
   RetrievalResult,
   ScoringResultView,
   ScoringRunCreateResponse,
+  RequirementItem,
+  ResponseMatrixItem,
 } from './types';
 
 export class ApiError extends Error {
@@ -131,6 +134,66 @@ async function requestJson<T>(
   return readJsonResponse<T>(response);
 }
 
+export interface ApiDownload {
+  blob: Blob;
+  filename: string;
+  contentType: string;
+  requestId: string | null;
+}
+
+export function filenameFromContentDisposition(header: string | null, fallback: string): string {
+  if (!header) {
+    return fallback;
+  }
+  const match = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(header);
+  if (!match) {
+    return fallback;
+  }
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
+// The backend reads the export approval secret from this header. It is only ever sent on
+// the export request and never persisted by the client.
+export const EXPORT_APPROVAL_HEADER = 'x-export-approval';
+
+async function requestDownload(
+  path: string,
+  fallbackFilename: string,
+  baseUrl: string = DEFAULT_API_BASE,
+  extraHeaders: Record<string, string> = {},
+): Promise<ApiDownload> {
+  const headers = new Headers({ Accept: 'application/json' });
+  for (const [name, value] of Object.entries(extraHeaders)) {
+    headers.set(name, value);
+  }
+  const response = await fetch(buildUrl(path, baseUrl), { headers });
+  if (!response.ok) {
+    // A failed download still returns the structured error body, so reuse the JSON path
+    // to raise the same ApiError shape the rest of the client throws.
+    await readJsonResponse<unknown>(response);
+    throw new ApiError('download failed', {
+      code: `HTTP_${response.status}`,
+      message: 'download failed',
+      request_id: response.headers.get('x-request-id') ?? '',
+      details: null,
+      status: response.status,
+    });
+  }
+  return {
+    blob: await response.blob(),
+    filename: filenameFromContentDisposition(
+      response.headers.get('content-disposition'),
+      fallbackFilename,
+    ),
+    contentType: response.headers.get('content-type') ?? '',
+    requestId: response.headers.get('x-request-id'),
+  };
+}
+
 export function createApiClient(baseUrl: string = DEFAULT_API_BASE) {
   return {
     pingHealth: async (): Promise<ApiResponse<HealthResponse>> =>
@@ -153,6 +216,29 @@ export function createApiClient(baseUrl: string = DEFAULT_API_BASE) {
       ),
     getProject: async (projectId: string): Promise<ApiResponse<ProjectRecord>> =>
       requestJson<ProjectRecord>(`/v1/projects/${encodeURIComponent(projectId)}`, {}, baseUrl),
+    deleteProject: async (
+      projectId: string,
+    ): Promise<ApiResponse<{ deleted: boolean; project_id: string; purged: Record<string, number> }>> =>
+      requestJson<{ deleted: boolean; project_id: string; purged: Record<string, number> }>(
+        `/v1/projects/${encodeURIComponent(projectId)}`,
+        { method: 'DELETE' },
+        baseUrl,
+      ),
+    exportProject: async (projectId: string, approvalToken?: string): Promise<ApiDownload> =>
+      requestDownload(
+        `/v1/projects/${encodeURIComponent(projectId)}/export`,
+        `bid-agent-project-${projectId}.json`,
+        baseUrl,
+        approvalToken?.trim() ? { [EXPORT_APPROVAL_HEADER]: approvalToken.trim() } : {},
+      ),
+    listProjectAuditEvents: async (
+      projectId: string,
+    ): Promise<ApiResponse<AuditEventListResponse>> =>
+      requestJson<AuditEventListResponse>(
+        `/v1/projects/${encodeURIComponent(projectId)}/audit-events`,
+        {},
+        baseUrl,
+      ),
     listProjectDocuments: async (projectId: string): Promise<ApiResponse<DocumentListResponse>> =>
       requestJson<DocumentListResponse>(`/v1/projects/${encodeURIComponent(projectId)}/documents`, {}, baseUrl),
     uploadDocument: async (
@@ -340,5 +426,30 @@ export function createApiClient(baseUrl: string = DEFAULT_API_BASE) {
         {},
         baseUrl,
       ),
+    listRequirements: async (projectId: string): Promise<ApiResponse<{ project_id: string; requirements: RequirementItem[]; total: number }>> =>
+      requestJson(`/v1/projects/${encodeURIComponent(projectId)}/requirements`, {}, baseUrl),
+    createRequirementRun: async (
+      projectId: string,
+      payload: { document_id: string; model_name?: string; prompt_version?: string },
+      idempotencyKey?: string,
+    ): Promise<ApiResponse<Record<string, unknown>>> => {
+      const headers = new Headers({ 'Content-Type': 'application/json' });
+      if (idempotencyKey) headers.set('Idempotency-Key', idempotencyKey);
+      return requestJson(`/v1/projects/${encodeURIComponent(projectId)}/requirement-runs`, {
+        method: 'POST', headers, body: JSON.stringify(payload),
+      }, baseUrl);
+    },
+    createResponseMatrix: async (projectId: string): Promise<ApiResponse<{ project_id: string; items: ResponseMatrixItem[]; total: number }>> =>
+      requestJson(`/v1/projects/${encodeURIComponent(projectId)}/response-matrix`, { method: 'POST' }, baseUrl),
+    listResponseMatrix: async (projectId: string): Promise<ApiResponse<{ project_id: string; items: ResponseMatrixItem[]; total: number }>> =>
+      requestJson(`/v1/projects/${encodeURIComponent(projectId)}/response-matrix`, {}, baseUrl),
+    updateResponseMatrix: async (
+      matrixItemId: string, projectId: string, payload: { response_text?: string; review_status?: string },
+    ): Promise<ApiResponse<{ item: ResponseMatrixItem }>> =>
+      requestJson(`/v1/response-matrix/${encodeURIComponent(matrixItemId)}${buildQueryString({ project_id: projectId })}`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+      }, baseUrl),
+    validateResponseMatrix: async (projectId: string): Promise<ApiResponse<{ project_id: string; items: ResponseMatrixItem[]; total: number }>> =>
+      requestJson(`/v1/projects/${encodeURIComponent(projectId)}/response-matrix:validate`, { method: 'POST' }, baseUrl),
   };
 }

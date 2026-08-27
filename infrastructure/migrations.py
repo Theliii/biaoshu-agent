@@ -7,7 +7,7 @@ from pathlib import Path
 
 from domain.document import OcrTaskStatus, RequirementRunStatus, ScoringRunStatus
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 10
 
 LEGACY_LEASE_OWNER = "legacy"
 
@@ -162,6 +162,81 @@ CREATE TABLE IF NOT EXISTS scoring_runs (
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(project_id, operation_name, idempotency_key)
 );
+
+CREATE TABLE IF NOT EXISTS requirement_items (
+    requirement_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    requirement_run_id TEXT NOT NULL REFERENCES requirement_runs(run_id) ON DELETE CASCADE,
+    document_id TEXT NOT NULL REFERENCES documents(document_id) ON DELETE CASCADE,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(project_id, requirement_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_requirement_items_project
+ON requirement_items(project_id, created_at DESC, requirement_id DESC);
+
+CREATE TABLE IF NOT EXISTS response_matrix_items (
+    matrix_item_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    requirement_id TEXT NOT NULL REFERENCES requirement_items(requirement_id) ON DELETE CASCADE,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(project_id, requirement_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_response_matrix_project
+ON response_matrix_items(project_id, updated_at DESC, matrix_item_id DESC);
+
+-- Audit trail for export approval decisions and project deletions. The table has no
+-- foreign key to projects on purpose: a project delete purges every row the project
+-- owns, and the record of that deletion has to outlive the project it describes.
+-- Only ids, action codes, counts and policy metadata are stored here, never document
+-- text, prompts or provider responses.
+CREATE TABLE IF NOT EXISTS audit_events (
+    event_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    result TEXT NOT NULL,
+    deployment_mode TEXT NOT NULL,
+    data_level TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_events_project
+ON audit_events(project_id, created_at DESC, event_id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_audit_events_action
+ON audit_events(action, created_at DESC);
+
+-- Cold storage for audit events that fell out of the retention window. Retention moves
+-- rows here instead of deleting them, so the trail (in particular the record of a project
+-- deletion) stays readable forever while the hot table stays small. Same columns as
+-- audit_events plus the archival timestamp; event_id stays the primary key so re-running
+-- the maintenance command can never duplicate an event.
+CREATE TABLE IF NOT EXISTS audit_events_archive (
+    event_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    result TEXT NOT NULL,
+    deployment_mode TEXT NOT NULL,
+    data_level TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    archived_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_events_archive_project
+ON audit_events_archive(project_id, created_at DESC, event_id DESC);
 """
 
 

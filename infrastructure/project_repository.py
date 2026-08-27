@@ -73,6 +73,20 @@ class ProjectRepository:
             ).fetchall()
         return [_project_from_row(row) for row in rows]
 
+    def delete_project(self, *, project_id: str) -> bool:
+        """Physically remove the project row.
+
+        A single document keeps a tombstone when deleted, but a project delete is a full
+        purge: once this row is gone every project scoped read resolves to a structured
+        404, so there is no state left to reconcile.
+        """
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "DELETE FROM projects WHERE project_id = ?",
+                (project_id,),
+            )
+        return cursor.rowcount > 0
+
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.db_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
         connection.row_factory = sqlite3.Row

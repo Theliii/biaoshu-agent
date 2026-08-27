@@ -16,6 +16,8 @@ export type OcrTaskStatus = 'pending' | 'running' | 'succeeded' | 'failed';
 export type ScoringRunStatus = 'pending' | 'running' | 'completed' | 'failed';
 export type ScoringResultStatus = 'ok' | 'partial' | 'failed';
 export type ScoringResultItemStatus = 'valid' | 'needs_review';
+export type RequirementReviewStatus = 'DRAFT' | 'NEEDS_REVIEW' | 'APPROVED' | 'REJECTED';
+export type MatrixResponseStatus = 'DRAFT' | 'PASS' | 'FAIL' | 'NEEDS_REVIEW';
 export type RetrievalMethod = 'keyword' | 'vector' | 'hybrid';
 
 export interface HealthResponse {
@@ -53,6 +55,28 @@ export interface ProjectRecord {
 
 export interface ProjectListResponse {
   projects: ProjectRecord[];
+  total: number;
+}
+
+export interface AuditEvent {
+  event_id: string;
+  project_id: string;
+  request_id: string;
+  actor: string;
+  action: string;
+  result: string;
+  deployment_mode: DeploymentMode;
+  data_level: DataLevel;
+  detail: Record<string, string | number | boolean>;
+  created_at: string;
+  updated_at: string;
+  // True once retention moved the event into cold storage. It stays readable either way.
+  archived: boolean;
+}
+
+export interface AuditEventListResponse {
+  project_id: string;
+  events: AuditEvent[];
   total: number;
 }
 
@@ -265,3 +289,41 @@ export interface ProjectSearchResponse {
 }
 
 export interface ScoringRunCreateResponse extends ScoringResultView {}
+
+export interface EvidenceReference {
+  document_id: string;
+  page_number: number;
+  block_id: string;
+  quote: string;
+}
+
+export interface RequirementItem {
+  requirement_id: string;
+  project_id: string;
+  requirement_run_id: string;
+  document_id: string;
+  requirement_type: string;
+  title: string;
+  normalized_text: string;
+  mandatory: boolean;
+  category: string | null;
+  parameter_name: string | null;
+  expected_value: string | number | null;
+  operator: string | null;
+  unit: string | null;
+  evidence: EvidenceReference[];
+  confidence: number;
+  review_status: RequirementReviewStatus;
+}
+
+export interface ResponseMatrixItem {
+  matrix_item_id: string;
+  project_id: string;
+  requirement_id: string;
+  response_text: string;
+  response_status: MatrixResponseStatus;
+  evidence: EvidenceReference[];
+  validation_status: MatrixResponseStatus;
+  validation_messages: string[];
+  review_status: RequirementReviewStatus;
+}

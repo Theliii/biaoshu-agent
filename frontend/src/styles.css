@@ -408,7 +408,15 @@ button:disabled {
   align-items: center;
   gap: 6px;
   color: #728199;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+/* Ids are long and unbreakable: truncate them instead of overflowing the row. */
+.recent-item-tail .mono {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .section-block {

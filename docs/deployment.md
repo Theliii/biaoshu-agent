@@ -58,6 +58,65 @@ export BID_AGENT_PRIVATE_ALLOWED_DOMAINS="ocr.internal.example.com"
 export BID_AGENT_PRIVATE_ALLOWED_CIDRS="10.0.0.0/8,192.168.0.0/16"
 ```
 
+## 2.1 评分 Provider 与评分服务装配
+
+评分服务的注入边界是 `create_app(scoring_service=...)`；`api/launch.py` 按模式装配它，路由层只拿到接口实例。
+
+- `BID_AGENT_SCORING_PROVIDER_KIND` 未设置、`none` 或 `disabled`：不构造 `ScoringExtractionService`，`POST /v1/projects/{id}/scoring-runs` 与 `GET /v1/scoring-runs/{id}` 继续返回结构化 503 `SCORING_SERVICE_ERROR`（`message` 为 `scoring service is not configured`）。这是默认值，未配置不会被静默替换。
+- `BID_AGENT_SCORING_PROVIDER_KIND=fake`：使用进程内的 `DeterministicScoringLLMProvider`（`providers/scoring_llm.py`），端点为 `local://deterministic-scoring-llm`，无外部 LLM 依赖。它只解析 `ScoringAgent` 已经放进 prompt 的 `TEXT_BLOCKS` / `TABLE_REFERENCES`，对形如 `20 分` 的行产出评分项，`source_refs.quote` 是原文行本身，因此仍然通过 `ScoringAgent` 的引用与分值校验；输出不依赖时钟或随机数，可复现。所有条目都带 `needs_review`，因为正则只能定位分值，不能判断评分规则。
+- `BID_AGENT_SCORING_PROVIDER_KIND=fake` 在 `PRIVATE` 模式下会在启动时抛 `RuntimeError` 而不是静默降级；`http` / `vendor` 目前也在启动时明确失败，因为仓库还没有真实 LLM adapter。其他取值同样在启动时失败。
+
+装配细节：
+
+- Provider 以 `ProviderKind.LLM`、`DeploymentScope.PRIVATE`、`DataRetention.NONE`、`telemetry_enabled=False` 写入 `RuntimeSecurityConfig`，与本地文档解析器一致，因此启动期与任务期安全校验都覆盖它。
+- `ScoringExtractionService` 复用 API 同一个 SQLite 数据库（`resolve_database_path(BID_AGENT_DATA_DIR)`），运行结果按 `project_id + extract_scoring + idempotency_key` 落库。
+- 超时与重试来自请求体的 `timeout_seconds` / `max_retries`；provider 超时与不可用会落成 `failed` 运行并持久化 `TIMEOUT` / `PROVIDER_UNAVAILABLE` 错误码，HTTP 仍是 200（运行本身创建成功）。
+- 重复提交同一幂等键返回同一 `scoring_run_id` 与同一结果，不会重复调用 provider。
+- 响应与错误体只包含 ID、状态、错误码和引用原文，不包含密钥、绝对路径、prompt 或堆栈。
+
+演练启动：
+
+```bash
+export BID_AGENT_DEPLOYMENT_MODE=PUBLIC_DEMO
+export BID_AGENT_OCR_PROVIDER_KIND=fake
+export BID_AGENT_SCORING_PROVIDER_KIND=fake
+export BID_AGENT_DATA_DIR=.bid-agent-data
+uvicorn api.launch:create_deployment_app --factory --host 127.0.0.1 --port 8000
+```
+
+## 2.2 导出审批口令
+
+`GET /v1/projects/{id}/export` 经过 `PolicyEngine.authorize_export`。审批口令由 `BID_AGENT_EXPORT_APPROVAL_TOKEN` 提供，注入边界是 `create_app(export_approval=...)`，`api/launch.py` 在启动期从环境构造并校验它。
+
+- 未设置：`PUBLIC_DEMO` 项目（策略 `OPTIONAL`）照常导出；`PRIVATE` 项目（策略 `REQUIRED`）一律拒绝，返回结构化 403 `EXPORT_APPROVAL_REQUIRED`。这是 fail-closed 默认值。
+- 已设置：客户端在导出请求上带 `x-export-approval` 头，值与配置一致才放行，比对是常量时间比对。前端项目面板提供「导出审批口令」输入框，只留在内存，不写 localStorage。
+- 非法值在启动期失败：少于 16 个字符、带首尾空白或含不可打印字符时抛 `ExportApprovalConfigError`，不会带着被忽略的配置启动。
+- 口令请从密钥管理注入，不要写进镜像、`docker-compose.yml` 或共享的 `.env`。
+- 项目删除与导出审批都会写 `audit_events`；审计不可写时删除返回结构化 503 `AUDIT_UNAVAILABLE` 且不清理任何数据，导出只记 warning 并继续。审计读取入口是 `GET /v1/projects/{id}/audit-events`。
+
+## 2.3 审计保留与归档
+
+审计保留窗口由 `BID_AGENT_AUDIT_RETENTION_DAYS` 提供（单位：天，1 到 3650）。默认未设置，未设置就什么都不做，不套用默认窗口。
+
+过期事件不被删除，只被搬进同库冷表 `audit_events_archive`，读取入口对两张表取并集，所以删除审计在归档后仍然可读，只是响应里 `archived` 为 `true`。
+
+仓库没有调度器，归档是显式维护命令：
+
+```bash
+BID_AGENT_DATA_DIR=.bid-agent-data BID_AGENT_AUDIT_RETENTION_DAYS=180 python -m cli.audit_retention
+```
+
+输出是一行 JSON，例如：
+
+```json
+{"action": "audit-retention", "archived": 3, "archived_events": 3, "batch_size": 500, "batches": 1, "database_filename": "app.sqlite3", "dry_run": false, "expired_before_run": 3, "live_events": 2, "result": "succeeded", "retention_days": 180}
+```
+
+- 只包含计数与设置项，没有 `event_id`、项目名、绝对路径或凭据。
+- `--dry-run` 只报告过期数量，不搬迁；`--retention-days` 覆盖环境变量；`--batch-size` 调整单事务搬迁条数。
+- 未配置窗口时返回 `{"result": "not_configured", "reason": "AUDIT_RETENTION_NOT_CONFIGURED", "archived": 0}` 并以退出码 1 结束；窗口非法时输出 `AUDIT_RETENTION_INVALID_CONFIG` 并以退出码 2 结束。两种情况都不搬迁任何事件。
+- 命令幂等：重复执行只会搬 0 条。需要周期执行时，由部署方的调度器（cron、systemd timer、K8s CronJob）调用它。
+
 ## 3. 数据目录与数据库初始化
 
 默认数据目录是 `.bid-agent-data/`，容器部署中是 `/var/lib/bid-agent`。仓库里的 `ProjectRepository` 和 `DocumentRepository` 在实例化时会自动执行 SQLite migration，所以启动应用本身就会把数据库初始化到当前 schema。
@@ -71,7 +130,7 @@ BID_AGENT_DATA_DIR=.bid-agent-data python -m cli.migrate
 输出是一行 JSON，例如：
 
 ```json
-{"action": "migrate", "database_filename": "app.sqlite3", "result": "succeeded", "schema_version": 7}
+{"action": "migrate", "database_filename": "app.sqlite3", "result": "succeeded", "schema_version": 9}
 ```
 
 这条输出只包含 schema 版本、数据库文件名和结果，不包含绝对路径、连接串或凭据。也可以用 `--data-dir` 显式覆盖目录。

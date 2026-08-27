@@ -147,6 +147,86 @@
 - PUBLIC_DEMO 默认短保留，PRIVATE 按企业配置短期或项目结束后删除。
 - 删除动作必须写审计，但审计本身不得包含正文。
 
+### 10.1 单文档删除的实际范围
+
+`DELETE /v1/documents/{document_id}`（`DocumentRepository.delete_document`）在一个事务内：
+
+- 物理删除 `document_tables`、`document_blocks`、`parse_tasks`、`scoring_runs`、`requirement_runs` 中该文档的行；`ocr_tasks` 通过 `source_parse_task_id` 上的 `ON DELETE CASCADE` 随解析任务一起删除，因此正文与 OCR 结果不会残留。
+- 检索建立在 `document_blocks` 之上，块被删除后该文档不再出现在检索候选中。
+- `documents` 行本身是软删除（`status = deleted`），只保留文件名、校验和等元数据用于去重与追溯，不保留正文；所有读接口都按 `status != deleted` 过滤，因此文档详情、blocks、tables、OCR 任务和评分运行都返回结构化 404。
+- 原件与该项目的临时目录由 `DocumentParsingService.delete_document` 清理。
+- 删除按 `project_id` 作用域执行：其他项目既不能删除也不能读取该文档，只会得到 404。
+- 软删除行是墓碑：再次上传相同字节时，`DocumentRepository.insert_document_if_absent` 通过 `ON CONFLICT(document_id) DO UPDATE ... WHERE documents.status = 'deleted'` 把该行复活为全新的 `uploaded` 文档（`page_count` 归零、解析器字段清空）；未删除的行保持不变，因此重复上传仍然幂等。关联数据在删除时已被物理清理，复活不会带回任何旧正文或旧任务。
+- `document_id` 由 `project_id + checksum` 派生（`application/document_service.py` 中的 `_document_id`）：在项目内对内容幂等，同时保证两个项目可以各自持有同一份合成文件，不会因主键冲突退化为无结构的 500。
+
+### 10.2 项目级删除的实际范围
+
+`DELETE /v1/projects/{project_id}`（`ProjectLifecycleService.delete_project`）是彻底清除，不是软删除：
+
+- `DocumentRepository.purge_project_data` 在一个事务内按子表先于父表的顺序物理删除 `document_tables`、`document_blocks`、`ocr_tasks`、`parse_tasks`、`scoring_runs`、`requirement_runs`、`documents` 中属于该项目的行，并返回各表删除行数用于响应中的 `purged` 计数。
+- `ProjectRepository.delete_project` 物理删除 `projects` 行。项目行消失后 `_get_project_or_404` 让所有项目内读接口（文档列表、blocks、tables、OCR 任务、评分运行、导出）都返回结构化 404，因此不需要保留任何墓碑。
+- 原件目录 `storage_root/{project_id}` 与临时目录 `temp_root/{project_id}` 被整体删除；`_remove_project_directory` 先校验目标路径仍在各自根目录内，越界则拒绝，避免递归删除逃出存储根。
+- 检索建立在 `document_blocks` 之上，块被物理删除后该项目不再产生任何检索候选。
+- 删除按 `project_id` 作用域执行：路径参数是唯一入口，其他项目的行与目录都不在语句范围内；未知项目返回结构化 404，重复删除同样返回 404，而不是静默成功。
+- 删除动作写审计（见 10.5）：审计事件在清理开始前预留，`audit_events` 不属于清理范围，因此删除记录在项目消失后仍可查。
+### 10.3 项目导出的范围与边界
+
+`GET /v1/projects/{project_id}/export`（`ProjectLifecycleService.export_project`）返回单个 JSON 制品，`Content-Type: application/json`，`Content-Disposition: attachment; filename="bid-agent-project-{project_id}.json"`：
+
+- 范围是该项目自身的结构化数据：项目元数据、未删除文档及其 blocks / tables、OCR 任务、需求运行与评分运行的结构化结果，并带 `counts` 汇总。制品用 `sort_keys` 序列化，同一份数据导出结果稳定可比。
+- 项目隔离：所有读取都按 `project_id` 查询，`documents` 之外的表再与 `documents` join 一次，导出物不含其他项目的任何 ID 或正文。
+- 已软删除的文档不进入导出，`excludes_deleted_documents: true` 把这一点写进制品本身；随该文档一起被清理的评分与需求运行自然也不出现。
+- 不导出 `storage_path`、`lease_owner`、`execution_context_json`、密钥或堆栈；OCR 任务只导出 `task_id`、`document_id`、`source_parse_task_id`、状态、尝试次数、`error_code`、`retryable` 与 provider 名称版本。
+- 空项目导出 200，返回结构完整、列表为空、计数为 0 的制品，而不是 404 或空响应体。
+- 未知项目或已删除项目导出返回结构化 404 `PROJECT_NOT_FOUND`。
+- 当前只提供 JSON 制品；`docs/roadmap.md` Phase 4 的 Word / Excel 导出仍未实现。
+
+### 10.4 导出审批
+
+`PolicyEngine.authorize_export` 已接入 `GET /v1/projects/{project_id}/export`。判定顺序：路由取 `x-export-approval` 头 → `ProjectLifecycleService` 用 `ExportApprovalConfig.approves` 做常量时间比对得到 `approved` → `PolicyEngine` 按 `ExecutionContext.export_approval_policy` 判定。
+
+- 策略来自模式，不由请求决定：`PUBLIC_DEMO` 项目是 `OPTIONAL`，无口令即可导出；`PRIVATE` 项目是 `REQUIRED`，必须提交正确口令。这两条由 `ExecutionContext.__post_init__` 强制，请求头改不了。
+- 配置项是 `BID_AGENT_EXPORT_APPROVAL_TOKEN`，默认未设置。未设置时任何 `REQUIRED` 导出都被拒绝（fail-closed），不是放行。
+- 非法配置在启动期失败：口令短于 16 个字符、带首尾空白或含不可打印字符时，`create_deployment_app` 抛 `ExportApprovalConfigError`，应用不会带着被静默忽略的配置启动。
+- 拒绝返回结构化 403，`code` 取 `PolicyErrorCode`：缺审批是 `EXPORT_APPROVAL_REQUIRED`，策略为 `DISABLED` 时是 `EXPORT_DISABLED`。拒绝发生在序列化之前，因此不产生任何部分制品，响应也没有 `Content-Disposition`。
+- 审批口令只出现在请求头，不写日志、不写审计 `detail`、不回响应体、不进前端 localStorage。审计只记录 `approval_policy`、`approval_presented`、`approval_configured` 和 `denial_code`。
+- 限制：仓库没有认证与用户体系，所以这里是部署级预共享口令，不是按人审批，也没有审批单据和二次确认。真正的人工审批流要先引入认证与 actor 身份。
+- 空项目、已删除文档排除、项目隔离和 JSON 契约在审批接入后保持不变：审批只决定是否放行，不改变制品范围。
+
+### 10.5 删除与导出审计
+
+审计表 `audit_events` 在 schema 版本 8 引入（`infrastructure/migrations.py`），由 `AuditRepository` 读写。
+
+- 字段：`event_id`、`project_id`、`request_id`、`actor`、`action`（`PROJECT_DELETE` / `PROJECT_EXPORT`）、`result`（`STARTED` / `SUCCEEDED` / `DENIED` / `FAILED`）、`deployment_mode`、`data_level`、`detail_json`、`created_at`、`updated_at`。删除成功时 `detail` 带各表 `purged_*` 行数。
+- `detail` 只允许字符串、整数和布尔值，字符串上限 120 字符（`domain/audit.py` 的 `validate_audit_detail`），越界直接抛错。正文、prompt、密钥、绝对路径和 traceback 都进不了审计。
+- `audit_events` 故意不建到 `projects` 的外键，也不在 `purge_project_data` 的清理范围内：删除审计必须比它描述的项目活得更久。这与 AGENTS.md 第 11 节「可删除审计索引对象」一致——被清理的是项目的审计索引对象，不是删除动作本身的记录。
+- 写入失败按操作危险度区分处置：项目删除先预留 `STARTED` 事件，写不进去就抛 `ProjectAuditUnavailableError`，路由返回结构化 503 `AUDIT_UNAVAILABLE`，一行都不清理；导出是只读操作，审计写失败只记 warning 并继续，且不会把拒绝变成放行。清理已发生后补写结果失败同样只记 warning，此时拒绝已无意义。
+- 读取入口 `GET /v1/projects/{project_id}/audit-events`：`project_id` 恒在 WHERE 条件里，跨项目读不到彼此记录；该路由不要求项目仍存在，否则删除审计在删除后就不可读；未知 `project_id` 返回空列表，不泄漏项目是否存在；单次最多 200 条。
+- `actor` 目前是固定占位符 `unauthenticated-api-client`：没有认证层时，与其伪造用户身份，不如显式记录「调用方未认证」。按 `actor` 查询的能力已在仓库层实现，接入认证后可直接使用。
+
+### 10.6 审计保留与归档
+
+审计不做删除，只做搬迁。归档表 `audit_events_archive` 在 schema 版本 9 引入，列与 `audit_events` 相同并多一个 `archived_at`。
+
+- 保留判定字段是 `created_at`（事件产生时间，不是 `updated_at`）。截止时间由 SQLite 自己算：`created_at <= datetime('now', '-N days')`。`created_at` 由 `CURRENT_TIMESTAMP` 写入，是 UTC 的 `YYYY-MM-DD HH:MM:SS`，字典序即时间序，因此判定与调用方本地时区无关。边界取闭区间：正好等于截止时刻的事件算过期，比截止时刻晚 1 秒的不算。
+- 归档机制是「同库冷表 + 一次事务内 INSERT 后 DELETE」。读取入口 `GET /v1/projects/{project_id}/audit-events` 对两张表做 `UNION ALL` 并按 `created_at DESC, event_id DESC` 排序，因此归档不改变任何既有契约：删除审计在项目被物理清除之后、被归档之后，仍然可读，响应多一个 `archived` 布尔字段说明它来自冷存储。
+- 清理边界明确：`purge_project_data` 不碰 `audit_events` 与 `audit_events_archive`，`audit_events*` 也没有指向 `projects` 的外键；反过来，保留任务只搬迁审计事件，不清理业务数据。两个方向都不会互相误删。
+- 配置项是 `BID_AGENT_AUDIT_RETENTION_DAYS`，默认未设置。未设置等于「什么都不做」而不是套用某个默认窗口——擅自搬迁运维方没同意搬的审计同样是丢失风险。取值非整数、小于 1 天或大于 3650 天时抛 `AuditRetentionConfigError`，命令以非零退出码结束，一条都不搬。
+- 失败即保守：归档的 INSERT 与 DELETE 在同一事务里，任何 `sqlite3.Error` 都回滚并抛 `AuditWriteError`，事件仍留在热表，不存在「插入失败但已删除」的中间态。按批提交，被中断的运行留下一致的数据库，下次继续。
+- 幂等由主键保证：归档表以 `event_id` 为主键，搬迁用 `INSERT OR IGNORE`，重复运行只会搬 0 条，不会产生重复事件。删除动作、导出放行与导出拒绝事件都走同一条搬迁路径，不存在按 `result` 丢弃的分支。
+- 批量与上限：默认每批 500 条（`AUDIT_ARCHIVE_BATCH_SIZE`），可配至 5000（`AUDIT_ARCHIVE_MAX_BATCH_SIZE`），单次运行最多 200 批作为跑飞保护。分批的目的是不让一次大搬迁长时间锁住共享的 SQLite 文件。
+- 归档内容与热表完全一致，因此同样受 `validate_audit_detail` 约束：没有正文、prompt、密钥、绝对路径、traceback 或执行上下文。
+- 执行入口是显式维护命令 `python -m cli.audit_retention`（`--data-dir` / `--retention-days` / `--batch-size` / `--dry-run`），与 `cli.migrate` 同形。仓库没有调度器、cron 或后台任务框架，这里也不假装有：需要周期执行时由部署方的调度器调用该命令。命令输出只有计数与设置项的一行 JSON。
+
+### 10.7 按 actor 查询与认证的现状结论
+
+仓库仍然没有认证层、用户上下文或请求身份来源（无 session、无 token 校验、无 `Depends` 鉴权）。因此：
+
+- 审计的 `actor` 只支持固定值 `unauthenticated-api-client`，按人查询未实现。
+- 客户端提交的 `actor`（查询参数或自定义请求头）一律不被采纳。删除与导出路由不读这类字段，写入的 `actor` 恒为上述占位符，测试 `test_client_supplied_actor_is_never_trusted` 固定这一行为。把一个可伪造的字段当身份，比记「未认证」更危险。
+- 仓库层的 `list_events(actor=...)` 过滤能力已就绪，但在引入可信身份来源、权限边界与跨项目访问控制之前不对外暴露为查询入口。
+
+
 ## 11. 失败即拒绝的场景
 
 - PRIVATE 检测到公网 Provider。

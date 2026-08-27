@@ -8,6 +8,7 @@ import {
   CircleAlert,
   CloudUpload,
   Database,
+  Download,
   FileSearch,
   FolderOpen,
   Loader2,
@@ -15,12 +16,14 @@ import {
   RefreshCw,
   Search,
   ShieldAlert,
+  ScrollText,
   Trash2,
   Upload,
   Wrench,
 } from 'lucide-react';
 import { ApiError, createApiClient, resolveApiBase } from './api';
 import type {
+  AuditEvent,
   DataLevel,
   DeploymentMode,
   DocumentRecord,
@@ -36,6 +39,8 @@ import type {
   ScoringResultItem,
   ScoringResultView,
   RetrievalCandidate,
+  RequirementItem,
+  ResponseMatrixItem,
 } from './types';
 import {
   createEmptyWorkspace,
@@ -46,6 +51,8 @@ import {
   withOcrTask,
   withProject,
   withScoringRun,
+  withoutDocument,
+  withoutProject,
   type WorkspaceState,
 } from './workspace';
 
@@ -137,6 +144,17 @@ const defaultScoringForm: ScoringFormState = {
   idempotencyKey: '',
 };
 
+function downloadBlob(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+}
+
 function describeError(error: unknown): FeedbackState {
   if (error instanceof ApiError) {
     return {
@@ -224,6 +242,108 @@ function sortByNewest<T extends { created_at?: string; updated_at?: string }>(it
   });
 }
 
+function RequirementMatrixPanel({ projectId }: { projectId: string | null }): ReactNode {
+  const [requirements, setRequirements] = useState<RequirementItem[]>([]);
+  const [matrix, setMatrix] = useState<ResponseMatrixItem[]>([]);
+  const [filter, setFilter] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [message, setMessage] = useState('');
+
+  async function refresh(): Promise<void> {
+    if (!projectId) return;
+    setLoading(true);
+    try {
+      const [requirementsResponse, matrixResponse] = await Promise.all([
+        api.listRequirements(projectId),
+        api.listResponseMatrix(projectId),
+      ]);
+      setRequirements(requirementsResponse.data.requirements);
+      setMatrix(matrixResponse.data.items);
+      setMessage('');
+    } catch (error) {
+      setMessage(error instanceof ApiError ? error.message : '需求矩阵加载失败');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    void refresh();
+  }, [projectId]);
+
+  async function update(item: ResponseMatrixItem, responseText: string): Promise<void> {
+    if (!projectId) return;
+    try {
+      const { data } = await api.updateResponseMatrix(item.matrix_item_id, projectId, { response_text: responseText });
+      setMatrix((current) => current.map((row) => row.matrix_item_id === item.matrix_item_id ? data.item : row));
+    } catch (error) {
+      setMessage(error instanceof ApiError ? error.message : '响应保存失败');
+    }
+  }
+
+  async function initializeMatrix(): Promise<void> {
+    if (!projectId) return;
+    setLoading(true);
+    try {
+      await api.createResponseMatrix(projectId);
+      await refresh();
+    } catch (error) {
+      setMessage(error instanceof ApiError ? error.message : '响应矩阵生成失败');
+      setLoading(false);
+    }
+  }
+
+  const visibleRequirements = requirements.filter((item) =>
+    `${item.title} ${item.requirement_type}`.toLowerCase().includes(filter.toLowerCase()),
+  );
+  if (!projectId) return null;
+  return (
+    <section className="panel panel-response-matrix">
+      <div className="panel-heading">
+        <div>
+          <p className="eyebrow">Requirements / Matrix</p>
+          <h2>需求项与响应矩阵</h2>
+        </div>
+        <button type="button" className="button button-secondary" onClick={() => void refresh()} disabled={loading}>
+          {loading ? '加载中…' : '刷新'}
+        </button>
+        <button type="button" className="button button-primary" onClick={() => void initializeMatrix()} disabled={loading || requirements.length === 0}>
+          生成矩阵
+        </button>
+      </div>
+      <div className="toolbar">
+        <input aria-label="筛选需求" placeholder="按标题或类型筛选" value={filter} onChange={(event) => setFilter(event.target.value)} />
+      </div>
+      {message && <p className="feedback feedback-error">{message}</p>}
+      {visibleRequirements.length === 0 ? (
+        <p className="empty-state">暂无已持久化需求项，请先完成解析和需求抽取。</p>
+      ) : (
+        <div className="table-scroll">
+          <table>
+            <thead><tr><th>需求</th><th>类型</th><th>证据</th><th>响应</th><th>校验</th></tr></thead>
+            <tbody>
+              {visibleRequirements.map((requirement) => {
+                const item = matrix.find((row) => row.requirement_id === requirement.requirement_id);
+                return (
+                  <tr key={requirement.requirement_id}>
+                    <td><strong>{requirement.title}</strong><small>{requirement.normalized_text}</small></td>
+                    <td>{requirement.requirement_type}</td>
+                    <td>{requirement.evidence.length} 条</td>
+                    <td>
+                      {item ? <textarea aria-label={`响应 ${requirement.title}`} defaultValue={item.response_text} onBlur={(event) => void update(item, event.target.value)} /> : '未生成矩阵项'}
+                    </td>
+                    <td><span className="status-chip">{item?.validation_status ?? 'DRAFT'}</span></td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+
 function App() {
   const [workspace, setWorkspace] = useState<WorkspaceState>(() => {
     if (typeof window === 'undefined') {
@@ -281,6 +401,12 @@ function App() {
   const [searchResult, setSearchResult] = useState<ProjectSearchResponse | null>(null);
   const [scoringResult, setScoringResult] = useState<ScoringResultView | null>(null);
   const [projectList, setProjectList] = useState<ProjectRecord[]>([]);
+  // The approval secret is kept in component state only: it is never persisted to the
+  // workspace snapshot in localStorage.
+  const [exportApproval, setExportApproval] = useState('');
+  const [auditTrail, setAuditTrail] = useState<{ projectId: string; events: AuditEvent[] } | null>(
+    null,
+  );
   const [documentList, setDocumentList] = useState<DocumentRecord[]>([]);
   const recentOcrTasks = useMemo(
     () =>
@@ -508,6 +634,113 @@ function App() {
     }
   }
 
+  async function handleExportProject(): Promise<void> {
+    if (!workspace.selectedProjectId) {
+      setProjectFeedback({
+        tone: 'error',
+        title: 'PROJECT_REQUIRED',
+        message: '先选择项目，再导出。',
+      });
+      return;
+    }
+    setProjectFeedback({
+      tone: 'loading',
+      title: 'EXPORTING_PROJECT',
+      message: '正在导出项目。',
+    });
+    try {
+      // PRIVATE projects need an approval secret; PUBLIC_DEMO projects ignore it.
+      const download = await api.exportProject(workspace.selectedProjectId, exportApproval);
+      downloadBlob(download.blob, download.filename);
+      setProjectFeedback({
+        tone: 'success',
+        title: 'PROJECT_EXPORTED',
+        message: `${download.filename} 已下载，${download.blob.size} 字节，${download.contentType}。`,
+        requestId: download.requestId,
+      });
+    } catch (error) {
+      setProjectFeedback(describeError(error));
+    }
+  }
+
+  async function loadAuditEvents(projectId: string): Promise<void> {
+    const { data } = await api.listProjectAuditEvents(projectId);
+    setAuditTrail({ projectId, events: data.events });
+  }
+
+  async function handleShowAuditEvents(): Promise<void> {
+    const projectId = workspace.selectedProjectId ?? auditTrail?.projectId ?? null;
+    if (!projectId) {
+      setProjectFeedback({
+        tone: 'error',
+        title: 'PROJECT_REQUIRED',
+        message: '先选择项目，再查看审计。',
+      });
+      return;
+    }
+    setProjectFeedback({
+      tone: 'loading',
+      title: 'LOADING_AUDIT_EVENTS',
+      message: '正在读取审计记录。',
+    });
+    try {
+      const { data, requestId } = await api.listProjectAuditEvents(projectId);
+      setAuditTrail({ projectId, events: data.events });
+      setProjectFeedback({
+        tone: 'success',
+        title: 'AUDIT_EVENTS_LOADED',
+        message: `${projectId} 有 ${data.total} 条审计记录。`,
+        requestId,
+      });
+    } catch (error) {
+      setProjectFeedback(describeError(error));
+    }
+  }
+
+  async function handleDeleteProject(): Promise<void> {
+    const projectId = workspace.selectedProjectId;
+    if (!projectId) {
+      setProjectFeedback({
+        tone: 'error',
+        title: 'PROJECT_REQUIRED',
+        message: '先选择项目，再删除。',
+      });
+      return;
+    }
+    const confirmed = window.confirm(`确认删除项目 ${projectId}？该操作会清理文档、解析块、表格、任务、评分运行和原件。`);
+    if (!confirmed) {
+      return;
+    }
+    setProjectFeedback({
+      tone: 'loading',
+      title: 'DELETING_PROJECT',
+      message: '正在删除项目。',
+    });
+    try {
+      const { data, requestId } = await api.deleteProject(projectId);
+      setSelectedProject(null);
+      setSelectedDocument(null);
+      setParsedDocument(null);
+      setCurrentParseTask(null);
+      setCurrentOcrTask(null);
+      setSearchResult(null);
+      setScoringResult(null);
+      setDocumentList([]);
+      setWorkspace((current) => withoutProject(current, data.project_id));
+      await refreshProjects();
+      // The delete audit outlives the project, so it is fetched right after the purge.
+      await loadAuditEvents(data.project_id);
+      setProjectFeedback({
+        tone: 'success',
+        title: 'PROJECT_DELETED',
+        message: `${data.project_id} 已删除，清理 ${data.purged.documents} 个文档、${data.purged.blocks} 个块。`,
+        requestId,
+      });
+    } catch (error) {
+      setProjectFeedback(describeError(error));
+    }
+  }
+
   async function handleUploadDocument(): Promise<void> {
     if (!workspace.selectedProjectId) {
       setDocumentFeedback({
@@ -686,6 +919,7 @@ function App() {
       setCurrentParseTask(null);
       setCurrentOcrTask(null);
       setSelectedDocument(null);
+      setWorkspace((current) => withoutDocument(current, current.selectedProjectId, data.document_id));
       await refreshDocuments(workspace.selectedProjectId);
       setDocumentFeedback({
         tone: 'success',
@@ -1071,6 +1305,7 @@ function App() {
       </header>
 
       <main className="workspace-grid">
+        <RequirementMatrixPanel projectId={workspace.selectedProjectId} />
         <section className="panel panel-project">
           <SectionHeading icon={<FolderOpen size={16} />} title="项目" subtitle="创建、加载和后端项目列表" />
           <StatusBanner feedback={projectFeedback} />
@@ -1110,12 +1345,25 @@ function App() {
                 </select>
               </Field>
             </div>
-            <div className="button-row">
+            <div className="button-row wrap">
               <Button icon={<CloudUpload size={16} />} onClick={handleCreateProject}>
                 创建项目
               </Button>
               <Button variant="secondary" icon={<FolderOpen size={16} />} onClick={handleLoadProject}>
                 加载项目
+              </Button>
+              <Button variant="secondary" icon={<Download size={16} />} onClick={handleExportProject}>
+                导出项目
+              </Button>
+              <Button variant="danger" icon={<Trash2 size={16} />} onClick={handleDeleteProject}>
+                删除项目
+              </Button>
+              <Button
+                variant="secondary"
+                icon={<ScrollText size={16} />}
+                onClick={handleShowAuditEvents}
+              >
+                查看审计
               </Button>
             </div>
             <Field label="项目 ID">
@@ -1125,6 +1373,41 @@ function App() {
                 placeholder="输入已有 project_id"
               />
             </Field>
+            <Field label="导出审批口令（PRIVATE 项目必填）">
+              <input
+                type="password"
+                value={exportApproval}
+                onChange={(event) => setExportApproval(event.target.value)}
+                placeholder="由部署方配置的导出审批口令"
+              />
+            </Field>
+            {auditTrail !== null ? (
+              <div className="recent-list">
+                {auditTrail.events.length === 0 ? (
+                  <EmptyState title="没有审计记录" description={`${auditTrail.projectId} 暂无导出或删除记录。`}>
+                    <ScrollText size={18} />
+                  </EmptyState>
+                ) : (
+                  auditTrail.events.map((event) => (
+                    // Audit entries are read-only, so they are plain rows rather than the
+                    // clickable RecentItem used for selectable resources.
+                    <div className="recent-item" key={event.event_id}>
+                      <div className="recent-item-main">
+                        <strong>{`${event.action} · ${event.result}`}</strong>
+                        <span>
+                          {`${event.actor} · ${event.deployment_mode} · ${event.created_at}${
+                            event.archived ? ' · 已归档' : ''
+                          }`}
+                        </span>
+                      </div>
+                      <div className="recent-item-tail">
+                        <span className="mono">{event.request_id}</span>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            ) : null}
             <div className="recent-list">
               {projectList.length === 0 ? (
                 <EmptyState title="没有项目" description="先创建一个项目，或手动输入项目 ID 加载。">

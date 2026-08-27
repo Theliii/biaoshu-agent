@@ -1,30 +1,36 @@
 # 标书agent
 
-面向政企招投标场景的 Python 后端工程。当前仓库已经具备“最小可运行 HTTP 后端闭环”：可以通过 FastAPI 创建项目、上传并解析合成/公开文档、查询 blocks/tables、执行项目级关键词检索、接入配置驱动的 OCR provider，并在注入 `ScoringExtractionService` 后创建和查询评分运行。OCR 还带有一个默认关闭的、基于 SQLite 的 polling worker，用来在本地进程内回收和执行待处理任务。
+面向政企招投标场景的 Python + TypeScript 工程。当前仓库已经完成了一个可本地运行的“安全边界 + 文档解析 + 检索/评分局部闭环 + React 工作台”版本：后端提供 FastAPI 路由、项目/文档/OCR/检索/评分/导出/审计接口，前端提供本地工作台用于项目管理、文档上传、OCR 任务、搜索、评分、导出和审计查看。
 
-这仍然不是完整产品。仓库目前聚焦后端核心链路和安全边界，不包含前端工作台、真实 LLM 配置、Embedding、VectorStore、Redis/Celery 式外部异步队列、响应矩阵、人工审核或 Word/Excel 导出。容器化部署已有 Docker Compose 配置，并已在真机完成运行时验收。
+这仍然不是完整产品。仓库目前聚焦后端核心链路和安全边界，真实 LLM/OCR/Embedding/Reranker/ObjectStorage/VectorStore/Trace Provider、响应矩阵、规则校验、人工审核、Word/Excel 导出和生产级认证授权仍需要继续推进。
 
-当前仓库已新增桌面端前端工作台，位于 `frontend/`。它以 Vite + React + TypeScript 实现，通过本地开发代理访问后端 `/health`、`/ready` 和 `/v1/...` 接口，首屏直接进入项目、文档、OCR、检索和评分操作区。
+## 项目进度总览
+
+- Phase 0 安全与骨架：已完成。`PolicyEngine`、不可变 `ExecutionContext`、启动期安全校验、审计、删除基础链路已经落地。
+- Phase 1 文档解析闭环：已完成。公开/合成文档上传、本地 PDF/DOCX 解析、blocks/tables 落库、OCR 任务状态机和本地 worker 已可用。
+- Phase 2 核心分析 Agent：部分完成。评分项抽取已有实现，但需求项、技术参数和完整分析编排还没形成完整产品链路。
+- Phase 3 规则校验与 Review：未完成。响应矩阵、规则复核、ReviewAgent 和人工审核流仍待补齐。
+- Phase 4 导出与恢复：部分完成。项目 JSON 导出、删除、审计和审计归档已实现，但 Word/Excel 导出与完整 checkpoint 恢复仍未完成。
 
 ## 当前能力
 
-已实现并有测试覆盖的能力：
+按模块看，当前已经实现或有真实测试覆盖的能力如下：
 
 - `api/`
   - FastAPI 启动入口：`api.main:app`
   - 统一错误响应：`code`、`message`、`request_id`、可选 `details`
   - HTTP request id 透传：`x-request-id`
-  - 项目、文档、OCR、检索、评分运行的最小 REST 路由
+  - 项目、文档、OCR、检索、评分运行、导出和审计的 REST 路由
 - `domain/`
   - `DataLevel`、`DeploymentMode`、`ProviderKind` 等基础枚举
   - 不可变 `ExecutionContext`
   - 确定性 `PolicyEngine`
   - 评分结果、证据引用和状态约束
 - `application/`
-  - 项目创建与策略校验
+  - 项目创建、导出审批、删除和审计
   - 文件上传前校验
   - 文档上传、解析、删除
-  - 项目级关键词检索
+  - 项目级关键词检索与混合检索编排
   - 评分抽取服务、幂等和 lease 恢复逻辑
   - OCR task 的 lease claim / takeover / fencing 和 DB-backed polling worker
 - `providers/`
@@ -39,6 +45,9 @@
 - `workflow/`
   - 评分项抽取节点
   - 节点级安全校验
+- `frontend/`
+  - React + TypeScript + Vite 本地工作台
+  - 项目、文档、OCR、检索、评分、导出和审计查看入口
 - `tests/`
   - PolicyEngine
   - 文档解析与结构化入库
@@ -287,6 +296,14 @@ python -m ruff format --check .
 python -m mypy .
 ```
 
+前端还可以补跑：
+
+```bash
+cd frontend
+npm run lint
+npm run test
+```
+
 如果本机只提供 `python3`，使用：
 
 ```bash
@@ -335,18 +352,15 @@ python -m cli.evaluate \
 - `cli/`：评测 CLI 和数据库迁移入口
 - `docs/`：架构、安全、路线图、验收记录、部署说明
 
-## 已知限制
+## 下一步推进
 
-- 没有前端工作台。
-- 没有真实 OCR、Embedding、Reranker、对象存储、向量库或 Trace provider。
-- 没有异步队列、Redis、Celery、分布式锁、KMS/密钥管理服务或真实生产环境验证。
-- 默认 HTTP app 没有真实 LLM provider 配置。
-- 没有完整响应矩阵与人工审核流。
-- 没有 Word / Excel 导出模块。
-- Docker Compose 部署已在真机验收通过；`restart: unless-stopped` 的异常退出重启未验证，也未提供 Kubernetes 清单。
-- 数据库迁移由仓库内 SQLite migration 代码管理，入口是 `python -m cli.migrate`，当前没有 Alembic 迁移链。
+- 真实 Provider 补齐：OCR、Embedding、Reranker、ObjectStorage、VectorStore、Trace Provider 还需要补全，并把 PRIVATE / PUBLIC_DEMO 的启动装配做完整。
+- 核心分析闭环：需求项抽取、技术参数抽取、响应矩阵、规则校验和 ReviewAgent 还没有形成完整链路。
+- 审核流程：人工审核、复核状态流转和可恢复 checkpoint 还需要补齐。
+- 导出能力：当前只有 JSON 导出，Word / Excel 导出仍未实现。
+- 生产化边界：认证授权、按人审计、KMS/密钥管理、生产级对象存储和更完整的部署治理还要继续推进。
 
-这些限制是当前实现边界，不是文档遗漏。
+这些是当前实现边界，不是文档遗漏。
 
 ## 许可与边界
 

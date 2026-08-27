@@ -28,6 +28,8 @@ from infrastructure.document_repository import (
 )
 from providers import ProviderError, ProviderRegistry, ProviderTimeoutError
 
+from .response_matrix_service import ResponseMatrixService
+
 if TYPE_CHECKING:
     from workflow.requirements_node import RequirementAgentLike
 
@@ -46,6 +48,7 @@ class RequirementExtractionService:
     runtime_security_config: RuntimeSecurityConfig
     dns_resolver: Callable[[str, int | None], Sequence[str]] | None = None
     requirement_agent: RequirementAgentLike | None = None
+    response_matrix_service: ResponseMatrixService | None = None
     lease_seconds: int = RUN_LEASE_SECONDS_DEFAULT
     max_attempts: int = RUN_MAX_ATTEMPTS_DEFAULT
 
@@ -218,6 +221,20 @@ class RequirementExtractionService:
                 pass
             raise
 
+        if self.response_matrix_service is not None:
+            current_run = self.document_repository.get_requirement_run(
+                project_id=project_id,
+                operation_name=REQUIREMENT_EXTRACTION_OPERATION,
+                idempotency_key=idempotency_key,
+            )
+            if current_run is None:
+                raise RuntimeError("requirement run disappeared before persistence")
+            self.response_matrix_service.persist_extraction_result(
+                project_id=project_id,
+                run_id=current_run.run_id,
+                document_id=document_id,
+                result=dict(result),
+            )
         completed_run = self.document_repository.mark_requirement_run_completed(
             project_id=project_id,
             operation_name=REQUIREMENT_EXTRACTION_OPERATION,

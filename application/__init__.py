@@ -1,14 +1,42 @@
 """Application-level services."""
 
+from .audit_retention import (
+    AUDIT_ARCHIVE_MAX_BATCHES,
+    AUDIT_RETENTION_ENV_VAR,
+    AUDIT_RETENTION_MAX_DAYS,
+    AUDIT_RETENTION_MIN_DAYS,
+    AuditRetentionConfig,
+    AuditRetentionConfigError,
+    AuditRetentionService,
+    AuditRetentionSummary,
+    build_audit_retention_config_from_environment,
+)
 from .document_service import (
     DocumentParsingService,
     DocumentServiceConfig,
     DocumentServiceError,
     ParsedDocumentView,
 )
+from .export_approval import (
+    EXPORT_APPROVAL_ENV_VAR,
+    EXPORT_APPROVAL_HEADER,
+    EXPORT_APPROVAL_MIN_TOKEN_LENGTH,
+    ExportApprovalConfig,
+    ExportApprovalConfigError,
+    build_export_approval_config_from_environment,
+)
 from .ocr_worker import OcrTaskWorker, OcrWorkerConfig
+from .project_lifecycle import (
+    EXPORT_MEDIA_TYPE,
+    ProjectAuditUnavailableError,
+    ProjectExportDeniedError,
+    ProjectExportFile,
+    ProjectLifecycleService,
+    ProjectPurgeSummary,
+)
 from .project_service import ProjectService
 from .requirement_service import RequirementExtractionService
+from .response_matrix_service import ResponseMatrixService
 from .retrieval_service import (
     DocumentRetrievalService,
     HybridFailurePolicy,
@@ -38,17 +66,37 @@ from .security_validation import (
 )
 
 __all__ = [
+    "AUDIT_ARCHIVE_MAX_BATCHES",
+    "AUDIT_RETENTION_ENV_VAR",
+    "AUDIT_RETENTION_MAX_DAYS",
+    "AUDIT_RETENTION_MIN_DAYS",
+    "AuditRetentionConfig",
+    "AuditRetentionConfigError",
+    "AuditRetentionService",
+    "AuditRetentionSummary",
     "DataRetention",
     "DeploymentScope",
     "DocumentParsingService",
     "DocumentRetrievalService",
     "DocumentServiceConfig",
     "DocumentServiceError",
+    "EXPORT_APPROVAL_ENV_VAR",
+    "EXPORT_APPROVAL_HEADER",
+    "EXPORT_APPROVAL_MIN_TOKEN_LENGTH",
+    "EXPORT_MEDIA_TYPE",
+    "ExportApprovalConfig",
+    "ExportApprovalConfigError",
     "ParsedDocumentView",
     "OcrTaskWorker",
     "OcrWorkerConfig",
+    "ProjectAuditUnavailableError",
+    "ProjectExportDeniedError",
+    "ProjectExportFile",
+    "ProjectLifecycleService",
+    "ProjectPurgeSummary",
     "ProjectService",
     "RequirementExtractionService",
+    "ResponseMatrixService",
     "HybridFailurePolicy",
     "HybridRetrievalConfig",
     "HybridRetrievalService",
@@ -68,6 +116,8 @@ __all__ = [
     "ScoringExtractionError",
     "ScoringExtractionService",
     "VectorRetrievalService",
+    "build_audit_retention_config_from_environment",
+    "build_export_approval_config_from_environment",
     "validate_startup_security",
     "validate_task_security",
 ]

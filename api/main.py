@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, cast
+from typing import Annotated, Any, cast
 from uuid import uuid4
 
 from fastapi import FastAPI, File, Header, HTTPException, Query, Request, UploadFile
@@ -19,29 +19,38 @@ from starlette.responses import Response
 
 from api import DocumentApi
 from application import (
+    EXPORT_APPROVAL_HEADER,
     DataRetention,
     DeploymentScope,
     DocumentParsingService,
     DocumentRetrievalService,
     DocumentServiceConfig,
     DocumentServiceError,
+    ExportApprovalConfig,
     NetworkAllowlist,
     OcrTaskWorker,
     OcrWorkerConfig,
     ParsedDocumentView,
+    ProjectAuditUnavailableError,
+    ProjectExportDeniedError,
+    ProjectLifecycleService,
     ProjectService,
     ProviderEndpointConfig,
+    ResponseMatrixService,
     RuntimeSecurityConfig,
     ScoringExtractionError,
     ScoringExtractionService,
+    build_export_approval_config_from_environment,
 )
 from domain import (
+    AuditEventRecord,
     DataLevel,
     DeploymentMode,
     ExecutionContext,
     PolicyEngine,
     ProjectRecord,
     ProviderKind,
+    RequirementReviewStatus,
     RetrievalQuery,
     RetrievalResult,
 )
@@ -58,7 +67,12 @@ from domain.document import (
     ParseTaskStatus,
     ScoringResultView,
 )
-from infrastructure import DocumentRepository, ProjectRepository
+from infrastructure import (
+    AUDIT_EVENT_PAGE_LIMIT,
+    AuditRepository,
+    DocumentRepository,
+    ProjectRepository,
+)
 from providers.document_parser import LocalDocumentParserProvider
 from providers.fake import FakeOCRProvider
 from providers.interfaces import OCRProvider
@@ -104,6 +118,28 @@ class ScoringRunCreateRequest(BaseModel):
         if not normalized:
             raise ValueError("must not be blank")
         return normalized
+
+
+class RequirementRunCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str = Field(min_length=1)
+    model_name: str = Field(default="fake-requirement-model", min_length=1, max_length=200)
+    prompt_version: str = Field(default="requirements-v1", min_length=1, max_length=200)
+    timeout_seconds: float = Field(default=30.0, gt=0, le=60.0)
+    max_retries: int = Field(default=2, ge=0, le=3)
+
+
+class ResponseMatrixUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    response_text: str | None = None
+    review_status: RequirementReviewStatus | None = None
+
+
+class ResponseMatrixReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    review_status: RequirementReviewStatus
 
 
 class OcrPageRequest(BaseModel):
@@ -167,13 +203,17 @@ def resolve_database_path(data_dir: Path | str | None) -> Path:
 class AppBundle:
     project_repository: ProjectRepository
     document_repository: DocumentRepository
+    audit_repository: AuditRepository
     retrieval_service: DocumentRetrievalService
     project_service: ProjectService
+    project_lifecycle_service: ProjectLifecycleService
     document_service_config: DocumentServiceConfig
     document_parser: LocalDocumentParserProvider
     ocr_provider: OCRProvider
     policy_engine: PolicyEngine
     scoring_service: ScoringExtractionService | None = None
+    requirement_service: Any = None
+    response_matrix_service: ResponseMatrixService | None = None
 
 
 def create_app(
@@ -181,8 +221,10 @@ def create_app(
     data_dir: Path | None = None,
     ocr_provider: OCRProvider | None = None,
     scoring_service: ScoringExtractionService | None = None,
+    requirement_service: Any = None,
     enable_ocr_worker: bool = False,
     ocr_worker_poll_interval_seconds: float = 1.0,
+    export_approval: ExportApprovalConfig | None = None,
 ) -> FastAPI:
     root = resolve_data_root(data_dir)
     root.mkdir(parents=True, exist_ok=True)
@@ -192,6 +234,7 @@ def create_app(
     database_path = root / DATABASE_FILENAME
     project_repository = ProjectRepository(database_path)
     document_repository = DocumentRepository(database_path)
+    audit_repository = AuditRepository(database_path)
     retrieval_service = DocumentRetrievalService(repository=document_repository)
     policy_engine = PolicyEngine()
     project_service = ProjectService(repository=project_repository, policy_engine=policy_engine)
@@ -202,6 +245,20 @@ def create_app(
         ocr_provider_name=selected_ocr_provider.provider_name,
         ocr_provider_version=selected_ocr_provider.provider_version,
     )
+    project_lifecycle_service = ProjectLifecycleService(
+        project_repository=project_repository,
+        document_repository=document_repository,
+        audit_repository=audit_repository,
+        storage_root=document_service_config.storage_root,
+        temp_root=document_service_config.temp_root,
+        policy_engine=policy_engine,
+        export_approval=(
+            export_approval
+            if export_approval is not None
+            else build_export_approval_config_from_environment()
+        ),
+    )
+    response_matrix_service = ResponseMatrixService(repository=document_repository)
 
     def _build_ocr_worker() -> OcrTaskWorker:
         return OcrTaskWorker(
@@ -233,13 +290,17 @@ def create_app(
     app.state.bundle = AppBundle(
         project_repository=project_repository,
         document_repository=document_repository,
+        audit_repository=audit_repository,
         retrieval_service=retrieval_service,
         project_service=project_service,
+        project_lifecycle_service=project_lifecycle_service,
         document_service_config=document_service_config,
         document_parser=document_parser,
         ocr_provider=selected_ocr_provider,
         policy_engine=policy_engine,
         scoring_service=scoring_service,
+        requirement_service=requirement_service,
+        response_matrix_service=response_matrix_service,
     )
     app.state.ocr_worker = None
 
@@ -355,6 +416,80 @@ def create_app(
             ),
         )
 
+    @app.delete("/v1/projects/{project_id}")
+    def delete_project(project_id: str, request: Request) -> dict[str, object]:
+        bundle = request.app.state.bundle
+        project = _get_project_or_404(bundle=bundle, project_id=project_id)
+        context = _build_execution_context(
+            policy_engine=bundle.policy_engine,
+            project=project,
+            request_id=request.state.request_id,
+        )
+        try:
+            summary = bundle.project_lifecycle_service.delete_project(context=context)
+        except ProjectAuditUnavailableError as exc:
+            raise ApiError(
+                503,
+                "AUDIT_UNAVAILABLE",
+                "project delete was refused because it could not be audited",
+            ) from exc
+        if summary is None:
+            raise ApiError(404, "PROJECT_NOT_FOUND", "project was not found")
+        return {
+            "deleted": True,
+            "project_id": summary.project_id,
+            "purged": summary.as_payload(),
+        }
+
+    @app.get("/v1/projects/{project_id}/export")
+    def export_project(
+        project_id: str,
+        request: Request,
+        export_approval: Annotated[str | None, Header(alias=EXPORT_APPROVAL_HEADER)] = None,
+    ) -> Response:
+        bundle = request.app.state.bundle
+        project = _get_project_or_404(bundle=bundle, project_id=project_id)
+        context = _build_execution_context(
+            policy_engine=bundle.policy_engine,
+            project=project,
+            request_id=request.state.request_id,
+        )
+        try:
+            export = bundle.project_lifecycle_service.export_project(
+                context=context,
+                approval_token=export_approval,
+            )
+        except ProjectExportDeniedError as exc:
+            raise ApiError(403, exc.code, exc.message) from exc
+        if export is None:
+            raise ApiError(404, "PROJECT_NOT_FOUND", "project was not found")
+        return Response(
+            content=export.content,
+            media_type=export.media_type,
+            headers={
+                "Content-Disposition": f'attachment; filename="{export.filename}"',
+                "x-request-id": request.state.request_id,
+            },
+        )
+
+    @app.get("/v1/projects/{project_id}/audit-events")
+    def list_project_audit_events(
+        project_id: str,
+        request: Request,
+        limit: Annotated[int, Query(ge=1, le=AUDIT_EVENT_PAGE_LIMIT)] = AUDIT_EVENT_PAGE_LIMIT,
+    ) -> dict[str, object]:
+        # The trail deliberately outlives the project, so this route does not require the
+        # project row to still exist: the record of a delete must stay readable afterwards.
+        # Isolation comes from the path parameter, which is always part of the predicate,
+        # and an unknown id simply yields an empty list instead of leaking existence.
+        bundle = request.app.state.bundle
+        events = bundle.audit_repository.list_events(project_id=project_id, limit=limit)
+        return {
+            "project_id": project_id,
+            "events": [_audit_event_payload(event) for event in events],
+            "total": len(events),
+        }
+
     @app.post("/v1/projects/{project_id}/search")
     def search_project_blocks(
         project_id: str,
@@ -446,6 +581,149 @@ def create_app(
         except sqlite3.Error as exc:
             raise ApiError(503, "SCORING_STORAGE_ERROR", "scoring store unavailable") from exc
         return _scoring_result_view_payload(view)
+
+    @app.post("/v1/projects/{project_id}/requirement-runs")
+    def create_requirement_run(
+        project_id: str,
+        payload: RequirementRunCreateRequest,
+        request: Request,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> dict[str, object]:
+        bundle = request.app.state.bundle
+        project = _get_project_or_404(bundle=bundle, project_id=project_id)
+        if bundle.requirement_service is None:
+            raise ApiError(
+                503,
+                "REQUIREMENT_SERVICE_UNAVAILABLE",
+                "requirement service is not configured",
+            )
+        context = _build_execution_context(
+            policy_engine=bundle.policy_engine, project=project, request_id=request.state.request_id
+        )
+        try:
+            result = _document_api(bundle=bundle, project=project).extract_requirements(
+                project_id=project_id,
+                document_id=payload.document_id,
+                execution_context=context,
+                model_name=payload.model_name,
+                prompt_version=payload.prompt_version,
+                idempotency_key=idempotency_key,
+                timeout_seconds=payload.timeout_seconds,
+                max_retries=payload.max_retries,
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise ApiError(400, "REQUIREMENT_EXTRACTION_FAILED", str(exc)) from exc
+        return {"result": result}
+
+    @app.get("/v1/requirement-runs/{run_id}")
+    def get_requirement_run(
+        run_id: str, request: Request, project_id: str = Query(...)
+    ) -> dict[str, object]:
+        bundle = request.app.state.bundle
+        view = bundle.document_repository.get_requirement_run_by_run_id(
+            project_id=project_id, run_id=run_id
+        )
+        if view is None:
+            raise ApiError(404, "REQUIREMENT_RUN_NOT_FOUND", "requirement run was not found")
+        return {"requirement_run": view.model_dump(mode="json")}
+
+    @app.get("/v1/projects/{project_id}/requirements")
+    def list_requirements(
+        project_id: str,
+        request: Request,
+        requirement_type: str | None = Query(None),
+        review_status: str | None = Query(None),
+    ) -> dict[str, object]:
+        bundle = request.app.state.bundle
+        _get_project_or_404(bundle=bundle, project_id=project_id)
+        items = bundle.response_matrix_service.repository.list_requirement_items(
+            project_id=project_id, requirement_type=requirement_type, review_status=review_status
+        )
+        return {
+            "project_id": project_id,
+            "requirements": [item.model_dump(mode="json") for item in items],
+            "total": len(items),
+        }
+
+    @app.post("/v1/projects/{project_id}/response-matrix")
+    def create_response_matrix(project_id: str, request: Request) -> dict[str, object]:
+        bundle = request.app.state.bundle
+        _get_project_or_404(bundle=bundle, project_id=project_id)
+        items = bundle.response_matrix_service.create_matrix(project_id=project_id)
+        return {
+            "project_id": project_id,
+            "items": [item.model_dump(mode="json") for item in items],
+            "total": len(items),
+        }
+
+    @app.get("/v1/projects/{project_id}/response-matrix")
+    def list_response_matrix(project_id: str, request: Request) -> dict[str, object]:
+        bundle = request.app.state.bundle
+        _get_project_or_404(bundle=bundle, project_id=project_id)
+        items = bundle.response_matrix_service.repository.list_response_matrix_items(
+            project_id=project_id
+        )
+        return {
+            "project_id": project_id,
+            "items": [item.model_dump(mode="json") for item in items],
+            "total": len(items),
+        }
+
+    @app.patch("/v1/response-matrix/{matrix_item_id}")
+    def update_response_matrix(
+        matrix_item_id: str,
+        payload: ResponseMatrixUpdateRequest,
+        request: Request,
+        project_id: str = Query(...),
+    ) -> dict[str, object]:
+        bundle = request.app.state.bundle
+        try:
+            item = bundle.response_matrix_service.update_item(
+                project_id=project_id,
+                matrix_item_id=matrix_item_id,
+                response_text=payload.response_text,
+                review_status=payload.review_status,
+            )
+        except LookupError as exc:
+            raise ApiError(
+                404, "MATRIX_ITEM_NOT_FOUND", "response matrix item was not found"
+            ) from exc
+        except ValueError as exc:
+            raise ApiError(409, "INVALID_REVIEW_TRANSITION", str(exc)) from exc
+        return {"item": item.model_dump(mode="json")}
+
+    @app.post("/v1/projects/{project_id}/response-matrix:validate")
+    def validate_response_matrix(project_id: str, request: Request) -> dict[str, object]:
+        bundle = request.app.state.bundle
+        _get_project_or_404(bundle=bundle, project_id=project_id)
+        items = bundle.response_matrix_service.validate(project_id=project_id)
+        return {
+            "project_id": project_id,
+            "items": [item.model_dump(mode="json") for item in items],
+            "total": len(items),
+        }
+
+    @app.post("/v1/response-matrix/{matrix_item_id}:review")
+    def review_response_matrix(
+        matrix_item_id: str,
+        payload: ResponseMatrixReviewRequest,
+        request: Request,
+        project_id: str = Query(...),
+    ) -> dict[str, object]:
+        bundle = request.app.state.bundle
+        try:
+            item = bundle.response_matrix_service.update_item(
+                project_id=project_id,
+                matrix_item_id=matrix_item_id,
+                review_status=payload.review_status,
+            )
+        except LookupError as exc:
+            raise ApiError(
+                404, "MATRIX_ITEM_NOT_FOUND", "response matrix item was not found"
+            ) from exc
+        except ValueError as exc:
+            raise ApiError(409, "INVALID_REVIEW_TRANSITION", str(exc)) from exc
+        return {"item": item.model_dump(mode="json")}
 
     @app.post("/v1/projects/{project_id}/documents")
     async def upload_document(
@@ -883,6 +1161,28 @@ def _project_payload(project: ProjectRecord) -> dict[str, object]:
     )
 
 
+def _audit_event_payload(event: AuditEventRecord) -> dict[str, object]:
+    return cast(
+        dict[str, object],
+        jsonable_encoder(
+            {
+                "event_id": event.event_id,
+                "project_id": event.project_id,
+                "request_id": event.request_id,
+                "actor": event.actor,
+                "action": event.action,
+                "result": event.result,
+                "deployment_mode": event.deployment_mode,
+                "data_level": event.data_level,
+                "detail": event.detail,
+                "created_at": event.created_at,
+                "updated_at": event.updated_at,
+                "archived": event.archived,
+            }
+        ),
+    )
+
+
 def _scrub_validation_errors(errors: object) -> object:
     if isinstance(errors, list):
         return [_scrub_validation_errors(error) for error in errors]
@@ -899,6 +1199,7 @@ def _document_api(*, bundle: AppBundle, project: ProjectRecord) -> DocumentApi:
     return DocumentApi(
         service=_document_service(bundle=bundle, project=project),
         retrieval_service=bundle.retrieval_service,
+        requirement_service=bundle.requirement_service,
         scoring_service=bundle.scoring_service,
     )
 

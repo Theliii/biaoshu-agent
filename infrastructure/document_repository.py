@@ -28,6 +28,7 @@ from domain.document import (
     ScoringRunStatus,
     ScoringRunView,
 )
+from domain.requirements import RequirementItemRecord, ResponseMatrixItem
 
 from .migrations import SQLITE_BUSY_TIMEOUT_SECONDS, migrate_database
 
@@ -105,7 +106,7 @@ class DocumentRepository:
         with self._connect() as connection:
             connection.execute(
                 """
-                INSERT OR IGNORE INTO documents(
+                INSERT INTO documents(
                     document_id,
                     project_id,
                     filename,
@@ -119,6 +120,18 @@ class DocumentRepository:
                     parser_name,
                     parser_version
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project_id, checksum) DO UPDATE SET
+                    filename = excluded.filename,
+                    mime_type = excluded.mime_type,
+                    file_type = excluded.file_type,
+                    storage_path = excluded.storage_path,
+                    size_bytes = excluded.size_bytes,
+                    status = excluded.status,
+                    page_count = excluded.page_count,
+                    parser_name = excluded.parser_name,
+                    parser_version = excluded.parser_version,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE documents.status = ?
                 """,
                 (
                     record.document_id,
@@ -133,6 +146,11 @@ class DocumentRepository:
                     record.page_count,
                     record.parser_name,
                     record.parser_version,
+                    # A soft deleted row is a tombstone: its blocks, tables, tasks and runs are
+                    # already purged, so re-uploading the same bytes must revive it instead of
+                    # colliding on documents(project_id, checksum). The tombstone keeps its own
+                    # document_id; live rows stay untouched so duplicate uploads remain idempotent.
+                    DocumentStatus.DELETED.value,
                 ),
             )
             row = connection.execute(
@@ -537,6 +555,123 @@ class DocumentRepository:
                 (project_id, operation_name, idempotency_key),
             ).fetchone()
         return _requirement_run_from_row(row) if row is not None else None
+
+    def replace_requirement_items(
+        self,
+        *,
+        project_id: str,
+        requirement_run_id: str,
+        document_id: str,
+        items: list[RequirementItemRecord],
+    ) -> list[RequirementItemRecord]:
+        with self._connect() as connection:
+            connection.execute(
+                "DELETE FROM requirement_items WHERE project_id = ? AND requirement_run_id = ?",
+                (project_id, requirement_run_id),
+            )
+            for item in items:
+                if item.project_id != project_id or item.document_id != document_id:
+                    raise ValueError("requirement item ownership mismatch")
+                connection.execute(
+                    """INSERT INTO requirement_items
+                    (requirement_id, project_id, requirement_run_id, document_id, payload_json)
+                    VALUES (?, ?, ?, ?, ?)""",
+                    (
+                        item.requirement_id,
+                        project_id,
+                        requirement_run_id,
+                        document_id,
+                        _json_payload(item.model_dump(mode="json")),
+                    ),
+                )
+        return items
+
+    def list_requirement_items(
+        self,
+        *,
+        project_id: str,
+        requirement_type: str | None = None,
+        review_status: str | None = None,
+    ) -> list[RequirementItemRecord]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT ri.payload_json FROM requirement_items ri
+                JOIN documents d ON d.document_id = ri.document_id
+                WHERE ri.project_id = ? AND d.status != ?
+                ORDER BY ri.created_at, ri.requirement_id""",
+                (project_id, DocumentStatus.DELETED.value),
+            ).fetchall()
+        items = [
+            RequirementItemRecord.model_validate(json.loads(row["payload_json"])) for row in rows
+        ]
+        return [
+            item
+            for item in items
+            if (requirement_type is None or item.requirement_type == requirement_type)
+            and (review_status is None or item.review_status.value == review_status)
+        ]
+
+    def upsert_response_matrix_item(self, item: ResponseMatrixItem) -> ResponseMatrixItem:
+        with self._connect() as connection:
+            exists = connection.execute(
+                """SELECT 1 FROM requirement_items ri
+                JOIN documents d ON d.document_id = ri.document_id
+                WHERE ri.project_id = ? AND ri.requirement_id = ? AND d.status != ?""",
+                (item.project_id, item.requirement_id, DocumentStatus.DELETED.value),
+            ).fetchone()
+            if exists is None:
+                raise ValueError("requirement item was not found")
+            connection.execute(
+                """INSERT INTO response_matrix_items
+                (matrix_item_id, project_id, requirement_id, payload_json)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(project_id, requirement_id) DO UPDATE SET
+                payload_json=excluded.payload_json, updated_at=CURRENT_TIMESTAMP""",
+                (
+                    item.matrix_item_id,
+                    item.project_id,
+                    item.requirement_id,
+                    _json_payload(item.model_dump(mode="json")),
+                ),
+            )
+        return item
+
+    def list_response_matrix_items(
+        self,
+        *,
+        project_id: str,
+        review_status: str | None = None,
+        validation_status: str | None = None,
+    ) -> list[ResponseMatrixItem]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT rm.payload_json FROM response_matrix_items rm
+                JOIN requirement_items ri ON ri.requirement_id = rm.requirement_id
+                JOIN documents d ON d.document_id = ri.document_id
+                WHERE rm.project_id = ? AND d.status != ?
+                ORDER BY rm.updated_at, rm.matrix_item_id""",
+                (project_id, DocumentStatus.DELETED.value),
+            ).fetchall()
+        items = [ResponseMatrixItem.model_validate(json.loads(row["payload_json"])) for row in rows]
+        return [
+            item
+            for item in items
+            if (review_status is None or item.review_status.value == review_status)
+            and (validation_status is None or item.validation_status.value == validation_status)
+        ]
+
+    def get_response_matrix_item(
+        self, *, project_id: str, matrix_item_id: str
+    ) -> ResponseMatrixItem | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """SELECT rm.payload_json FROM response_matrix_items rm
+                JOIN requirement_items ri ON ri.requirement_id = rm.requirement_id
+                JOIN documents d ON d.document_id = ri.document_id
+                WHERE rm.project_id = ? AND rm.matrix_item_id = ? AND d.status != ?""",
+                (project_id, matrix_item_id, DocumentStatus.DELETED.value),
+            ).fetchone()
+        return ResponseMatrixItem.model_validate(json.loads(row["payload_json"])) if row else None
 
     def get_requirement_run_by_run_id(
         self,
@@ -1805,6 +1940,90 @@ class DocumentRepository:
                 (DocumentStatus.DELETED.value, project_id, document_id),
             )
         return existing
+
+    def list_ocr_tasks(self, *, project_id: str) -> list[OcrTaskView]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT o.*
+                FROM ocr_tasks o
+                JOIN documents d ON d.document_id = o.document_id
+                WHERE o.project_id = ? AND d.status != ?
+                ORDER BY o.created_at, o.rowid
+                """,
+                (project_id, DocumentStatus.DELETED.value),
+            ).fetchall()
+        return [_ocr_task_view_from_row(row) for row in rows]
+
+    def list_requirement_runs(self, *, project_id: str) -> list[RequirementRunRecord]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT r.*
+                FROM requirement_runs r
+                JOIN documents d ON d.document_id = r.document_id
+                WHERE r.project_id = ? AND d.status != ?
+                ORDER BY r.rowid
+                """,
+                (project_id, DocumentStatus.DELETED.value),
+            ).fetchall()
+        return [_requirement_run_from_row(row) for row in rows]
+
+    def list_scoring_runs(self, *, project_id: str) -> list[ScoringRunRecord]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT s.*
+                FROM scoring_runs s
+                JOIN documents d ON d.document_id = s.document_id
+                WHERE s.project_id = ? AND d.status != ?
+                ORDER BY s.rowid
+                """,
+                (project_id, DocumentStatus.DELETED.value),
+            ).fetchall()
+        return [_scoring_run_from_row(row) for row in rows]
+
+    def purge_project_data(self, *, project_id: str) -> dict[str, int]:
+        """Physically remove every row owned by a project.
+
+        Single document deletion keeps a tombstone row so that re-uploading the same
+        bytes stays idempotent. Project deletion removes the project itself, so no
+        tombstone could ever be reached again, and AGENTS.md requires a project delete to
+        cover blocks, tables, tasks and runs. Children go before their parents instead of
+        relying on the cascades.
+        """
+        document_scope = "document_id IN (SELECT document_id FROM documents WHERE project_id = ?)"
+        with self._connect() as connection:
+            tables = connection.execute(
+                f"DELETE FROM document_tables WHERE {document_scope}", (project_id,)
+            ).rowcount
+            blocks = connection.execute(
+                f"DELETE FROM document_blocks WHERE {document_scope}", (project_id,)
+            ).rowcount
+            ocr_tasks = connection.execute(
+                "DELETE FROM ocr_tasks WHERE project_id = ?", (project_id,)
+            ).rowcount
+            parse_tasks = connection.execute(
+                "DELETE FROM parse_tasks WHERE project_id = ?", (project_id,)
+            ).rowcount
+            scoring_runs = connection.execute(
+                "DELETE FROM scoring_runs WHERE project_id = ?", (project_id,)
+            ).rowcount
+            requirement_runs = connection.execute(
+                "DELETE FROM requirement_runs WHERE project_id = ?", (project_id,)
+            ).rowcount
+            documents = connection.execute(
+                "DELETE FROM documents WHERE project_id = ?", (project_id,)
+            ).rowcount
+        return {
+            "documents": documents,
+            "blocks": blocks,
+            "tables": tables,
+            "parse_tasks": parse_tasks,
+            "ocr_tasks": ocr_tasks,
+            "requirement_runs": requirement_runs,
+            "scoring_runs": scoring_runs,
+        }
 
     def _connect(self) -> sqlite3.Connection:
         """Open a short-lived connection with an explicit lock-wait budget.

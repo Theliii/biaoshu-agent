@@ -27,8 +27,17 @@ from .ocr_adapter import (
     OCRRecognitionRequest,
     build_ocr_provider_from_environment,
 )
+from .scoring_llm import (
+    DETERMINISTIC_SCORING_PROVIDER_ENDPOINT,
+    DETERMINISTIC_SCORING_PROVIDER_NAME,
+    DeterministicScoringLLMProvider,
+    build_scoring_llm_provider_from_environment,
+)
 
 __all__ = [
+    "DETERMINISTIC_SCORING_PROVIDER_ENDPOINT",
+    "DETERMINISTIC_SCORING_PROVIDER_NAME",
+    "DeterministicScoringLLMProvider",
     "DocumentParserError",
     "DocumentParserProvider",
     "EmbeddingProvider",
@@ -53,6 +62,7 @@ __all__ = [
     "ProviderRegistry",
     "ProviderTimeoutError",
     "build_ocr_provider_from_environment",
+    "build_scoring_llm_provider_from_environment",
     "VectorIndexNotConfiguredError",
     "VectorStoreProvider",
 ]

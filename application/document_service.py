@@ -101,6 +101,17 @@ class DocumentServiceConfig:
             raise ValueError("ocr_retry_backoff_max_seconds must be >= ocr_retry_backoff_seconds")
 
 
+def _document_id(*, project_id: str, checksum: str) -> str:
+    """Derive a stable per-project document id.
+
+    The id must stay deterministic so that re-uploading identical bytes into the same
+    project is idempotent, but it must also stay project scoped: two projects may hold
+    the same synthetic file, and documents(document_id) is the primary key.
+    """
+    digest = hashlib.sha256(f"{project_id}:{checksum}".encode()).hexdigest()
+    return f"doc_{digest[:16]}"
+
+
 @dataclass(frozen=True, slots=True)
 class ParsedDocumentView:
     document: DocumentRecord
@@ -144,7 +155,7 @@ class DocumentParsingService:
         if existing is not None:
             return existing
 
-        document_id = f"doc_{checksum[:16]}"
+        document_id = _document_id(project_id=upload.project_id, checksum=checksum)
         storage_path = self._document_storage_path(
             project_id=upload.project_id,
             document_id=document_id,

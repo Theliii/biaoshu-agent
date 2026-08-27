@@ -1,5 +1,14 @@
 """Domain primitives for the tender policy engine."""
 
+from .audit import (
+    AUDIT_ACTOR_UNAUTHENTICATED,
+    AUDIT_DETAIL_MAX_VALUE_LENGTH,
+    AuditAction,
+    AuditDetail,
+    AuditEventRecord,
+    AuditResult,
+    validate_audit_detail,
+)
 from .context import (
     ExecutionContext,
     PolicyAuditMetadata,
@@ -43,6 +52,13 @@ from .document import (
 )
 from .policy_engine import PolicyDecision, PolicyEngine, PolicyError, PolicyViolationError
 from .project import ProjectCreateInput, ProjectRecord, ProjectStatus
+from .requirements import (
+    EvidenceReference,
+    MatrixResponseStatus,
+    RequirementItemRecord,
+    RequirementReviewStatus,
+    ResponseMatrixItem,
+)
 from .retrieval import (
     RetrievalCandidate,
     RetrievalMethod,
@@ -61,7 +77,13 @@ from .types import (
 )
 
 __all__ = [
+    "AUDIT_ACTOR_UNAUTHENTICATED",
+    "AUDIT_DETAIL_MAX_VALUE_LENGTH",
     "SCORING_RUBRIC_VERSION",
+    "AuditAction",
+    "AuditDetail",
+    "AuditEventRecord",
+    "AuditResult",
     "BoundingBox",
     "DataLevel",
     "DeploymentMode",
@@ -108,6 +130,11 @@ __all__ = [
     "ProjectCreateInput",
     "ProjectRecord",
     "ProjectStatus",
+    "EvidenceReference",
+    "MatrixResponseStatus",
+    "RequirementItemRecord",
+    "RequirementReviewStatus",
+    "ResponseMatrixItem",
     "ProviderKind",
     "RetentionPolicy",
     "RetrievalCandidate",
@@ -117,4 +144,5 @@ __all__ = [
     "TracingPolicy",
     "execution_context_from_json",
     "execution_context_to_json",
+    "validate_audit_detail",
 ]
