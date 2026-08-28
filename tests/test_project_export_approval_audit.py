@@ -21,7 +21,6 @@ from application import (
     build_export_approval_config_from_environment,
 )
 from domain import (
-    AUDIT_ACTOR_UNAUTHENTICATED,
     AUDIT_DETAIL_MAX_VALUE_LENGTH,
     AuditAction,
     AuditDetail,
@@ -137,7 +136,7 @@ def test_public_project_export_needs_no_approval_and_is_audited(tmp_path: Path) 
         assert [event["action"] for event in events] == ["PROJECT_EXPORT"]
         event = events[0]
         assert event["result"] == "SUCCEEDED"
-        assert event["actor"] == AUDIT_ACTOR_UNAUTHENTICATED
+        assert event["actor"] == "local-development-user"
         assert event["deployment_mode"] == "PUBLIC_DEMO"
         assert event["data_level"] == "PUBLIC"
         assert event["request_id"] == response.headers["x-request-id"]
@@ -274,7 +273,7 @@ def test_project_delete_writes_an_audit_record_that_outlives_the_project(tmp_pat
         assert event["result"] == "SUCCEEDED"
         assert event["project_id"] == project_id
         assert event["request_id"] == deleted.headers["x-request-id"]
-        assert event["actor"] == AUDIT_ACTOR_UNAUTHENTICATED
+        assert event["actor"] == "local-development-user"
         assert event["detail"]["purged_documents"] == 0
         assert event["detail"]["purged_blocks"] == 0
         assert event["created_at"] and event["updated_at"]

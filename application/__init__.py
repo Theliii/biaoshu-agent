@@ -1,5 +1,13 @@
 """Application-level services."""
 
+from .artifact_maintenance import ArtifactMaintenanceWorker
+from .artifact_security import (
+    ArtifactScanResult,
+    ArtifactScanStatus,
+    ArtifactSecurityScanner,
+    ClamAVArtifactSecurityScanner,
+    NoopArtifactSecurityScanner,
+)
 from .audit_retention import (
     AUDIT_ARCHIVE_MAX_BATCHES,
     AUDIT_RETENTION_ENV_VAR,
@@ -11,12 +19,26 @@ from .audit_retention import (
     AuditRetentionSummary,
     build_audit_retention_config_from_environment,
 )
+from .authentication import (
+    AuthConfig,
+    AuthCredential,
+    AuthenticationError,
+    AuthenticationService,
+    AuthMode,
+    ConfiguredIdentityProvider,
+    InvalidCredentialsError,
+    MissingCredentialsError,
+    OidcJwtAuthProvider,
+    OidcJwtConfig,
+    build_authentication_service_from_environment,
+)
 from .document_service import (
     DocumentParsingService,
     DocumentServiceConfig,
     DocumentServiceError,
     ParsedDocumentView,
 )
+from .docx_export_renderer import DocxExportRendererError, ReviewReportDocxRenderer
 from .export_approval import (
     EXPORT_APPROVAL_ENV_VAR,
     EXPORT_APPROVAL_HEADER,
@@ -25,7 +47,18 @@ from .export_approval import (
     ExportApprovalConfigError,
     build_export_approval_config_from_environment,
 )
+from .export_artifact_lifecycle import (
+    ExportArtifactLifecycleService,
+    ExportArtifactValidationError,
+    ExportReconciliationSummary,
+)
+from .export_service import AuditableExportService, ExportEligibilityError, GeneratedExport
 from .ocr_worker import OcrTaskWorker, OcrWorkerConfig
+from .project_authorization import (
+    PermissionDeniedError,
+    ProjectAuthorizationService,
+    ProjectNotVisibleError,
+)
 from .project_lifecycle import (
     EXPORT_MEDIA_TYPE,
     ProjectAuditUnavailableError,
@@ -35,8 +68,26 @@ from .project_lifecycle import (
     ProjectPurgeSummary,
 )
 from .project_service import ProjectService
-from .requirement_service import RequirementExtractionService
-from .response_matrix_service import ResponseMatrixService
+from .provider_contract import (
+    ContractProvider,
+    ProviderCallContext,
+    ProviderContractError,
+    classify_provider_error,
+    redact_provider_log,
+)
+from .requirement_service import (
+    REQUIREMENT_MODEL_NAME_DEFAULT,
+    REQUIREMENT_PROMPT_VERSION_DEFAULT,
+    RequirementExtractionService,
+)
+from .response_matrix_service import (
+    REVIEWER_ID_UNAUTHENTICATED,
+    EvidenceSelection,
+    EvidenceSourceNotFoundError,
+    ResponseMatrixItemNotFoundError,
+    ResponseMatrixService,
+    ReviewNotAllowedError,
+)
 from .retrieval_service import (
     DocumentRetrievalService,
     HybridFailurePolicy,
@@ -64,9 +115,38 @@ from .security_validation import (
     validate_startup_security,
     validate_task_security,
 )
+from .task_service import AsyncTaskService
+from .task_worker import TaskWorker
 
 __all__ = [
     "AUDIT_ARCHIVE_MAX_BATCHES",
+    "AuthConfig",
+    "ArtifactScanResult",
+    "ArtifactScanStatus",
+    "ArtifactSecurityScanner",
+    "ContractProvider",
+    "ProviderCallContext",
+    "ProviderContractError",
+    "TaskWorker",
+    "AsyncTaskService",
+    "classify_provider_error",
+    "redact_provider_log",
+    "ArtifactMaintenanceWorker",
+    "AuthMode",
+    "AuthenticationError",
+    "AuthenticationService",
+    "AuthCredential",
+    "ConfiguredIdentityProvider",
+    "ClamAVArtifactSecurityScanner",
+    "OidcJwtAuthProvider",
+    "OidcJwtConfig",
+    "InvalidCredentialsError",
+    "MissingCredentialsError",
+    "NoopArtifactSecurityScanner",
+    "build_authentication_service_from_environment",
+    "PermissionDeniedError",
+    "ProjectAuthorizationService",
+    "ProjectNotVisibleError",
     "AUDIT_RETENTION_ENV_VAR",
     "AUDIT_RETENTION_MAX_DAYS",
     "AUDIT_RETENTION_MIN_DAYS",
@@ -86,6 +166,14 @@ __all__ = [
     "EXPORT_MEDIA_TYPE",
     "ExportApprovalConfig",
     "ExportApprovalConfigError",
+    "ExportArtifactLifecycleService",
+    "ExportArtifactValidationError",
+    "DocxExportRendererError",
+    "ReviewReportDocxRenderer",
+    "AuditableExportService",
+    "ExportEligibilityError",
+    "ExportReconciliationSummary",
+    "GeneratedExport",
     "ParsedDocumentView",
     "OcrTaskWorker",
     "OcrWorkerConfig",
@@ -96,7 +184,14 @@ __all__ = [
     "ProjectPurgeSummary",
     "ProjectService",
     "RequirementExtractionService",
+    "REQUIREMENT_MODEL_NAME_DEFAULT",
+    "REQUIREMENT_PROMPT_VERSION_DEFAULT",
+    "REVIEWER_ID_UNAUTHENTICATED",
+    "EvidenceSelection",
+    "EvidenceSourceNotFoundError",
+    "ResponseMatrixItemNotFoundError",
     "ResponseMatrixService",
+    "ReviewNotAllowedError",
     "HybridFailurePolicy",
     "HybridRetrievalConfig",
     "HybridRetrievalService",

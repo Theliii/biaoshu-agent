@@ -2,15 +2,15 @@
 
 面向政企招投标场景的 Python + TypeScript 工程。当前仓库已经完成了一个可本地运行的“安全边界 + 文档解析 + 检索/评分局部闭环 + React 工作台”版本：后端提供 FastAPI 路由、项目/文档/OCR/检索/评分/导出/审计接口，前端提供本地工作台用于项目管理、文档上传、OCR 任务、搜索、评分、导出和审计查看。
 
-这仍然不是完整产品。仓库目前聚焦后端核心链路和安全边界，真实 LLM/OCR/Embedding/Reranker/ObjectStorage/VectorStore/Trace Provider、响应矩阵、规则校验、人工审核、Word/Excel 导出和生产级认证授权仍需要继续推进。
+这仍然不是完整产品。仓库目前聚焦后端核心链路和安全边界，真实 LLM/OCR/Embedding/Reranker/ObjectStorage/VectorStore/Trace Provider、技术参数抽取和生产级 OIDC/JWT 仍需要继续推进。
 
 ## 项目进度总览
 
 - Phase 0 安全与骨架：已完成。`PolicyEngine`、不可变 `ExecutionContext`、启动期安全校验、审计、删除基础链路已经落地。
 - Phase 1 文档解析闭环：已完成。公开/合成文档上传、本地 PDF/DOCX 解析、blocks/tables 落库、OCR 任务状态机和本地 worker 已可用。
-- Phase 2 核心分析 Agent：部分完成。评分项抽取已有实现，但需求项、技术参数和完整分析编排还没形成完整产品链路。
-- Phase 3 规则校验与 Review：未完成。响应矩阵、规则复核、ReviewAgent 和人工审核流仍待补齐。
-- Phase 4 导出与恢复：部分完成。项目 JSON 导出、删除、审计和审计归档已实现，但 Word/Excel 导出与完整 checkpoint 恢复仍未完成。
+- Phase 2 核心分析 Agent：部分完成。评分项抽取和需求项抽取已有实现，技术参数抽取和完整分析编排还没形成完整产品链路。
+- Phase 3 规则校验与 Review：部分完成。响应矩阵、确定性规则校验和人工审核状态机（含审核历史、乐观锁）已落地，ReviewAgent 和生产级认证授权仍待补齐。
+- Phase 4 导出与恢复：部分完成。项目 JSON、响应矩阵 XLSX、审核报告 DOCX、不可变快照、导出运行、权限下载、审计、7 天本地制品过期和 reconciliation 已实现；对象存储和完整 checkpoint 恢复仍未完成。
 
 ## 当前能力
 
@@ -26,33 +26,44 @@
   - 不可变 `ExecutionContext`
   - 确定性 `PolicyEngine`
   - 评分结果、证据引用和状态约束
+  - 需求项、响应矩阵、确定性规则引擎和审核状态机
 - `application/`
   - 项目创建、导出审批、删除和审计
   - 文件上传前校验
   - 文档上传、解析、删除
   - 项目级关键词检索与混合检索编排
   - 评分抽取服务、幂等和 lease 恢复逻辑
+  - 需求项抽取服务与响应矩阵、规则校验、人工审核编排
   - OCR task 的 lease claim / takeover / fencing 和 DB-backed polling worker
 - `providers/`
   - LLM 抽象和 Fake Provider
+  - 确定性离线需求抽取 Provider
   - 本地文档解析 Provider
   - OCR HTTP Adapter 和 Fake Provider
   - 测试用 Fake Parser
 - `infrastructure/`
   - SQLite 持久化
   - 项目隔离查询
-  - 文档、解析块、表格、任务、需求运行和评分运行记录
+  - 文档、解析块、表格、任务、需求运行、需求项、响应矩阵、审核历史和评分运行记录
 - `workflow/`
   - 评分项抽取节点
   - 节点级安全校验
 - `frontend/`
   - React + TypeScript + Vite 本地工作台
   - 项目、文档、OCR、检索、评分、导出和审计查看入口
+  - 需求项与响应矩阵工作台：规则结果详情、审核状态筛选、审核意见、审核动作和审核历史
+  - 导出中心：PROJECT_JSON / RESPONSE_MATRIX_XLSX / REVIEW_REPORT_DOCX、FINAL / DRAFT、权限感知、有限轮询和制品下载
+- 异步任务与 Provider Contract
+  - TaskRun 状态、项目隔离、幂等指纹、不可变执行上下文摘要
+  - lease owner/version fencing、stale recovery、有限指数退避
+  - OCR / LLM / Embedding 的 network-free fake ContractProvider
+  - 最小 in-process Worker 仅用于开发和测试，不等价于分布式可靠调度
 - `tests/`
   - PolicyEngine
   - 文档解析与结构化入库
   - 检索服务
   - 评分抽取
+  - 需求规则、审核状态流转、审核并发冲突
   - HTTP 全链路、安全边界、幂等和错误响应
 
 ## HTTP 接口
@@ -76,6 +87,21 @@
 - `POST /v1/projects/{project_id}/search`
 - `POST /v1/projects/{project_id}/scoring-runs`
 - `GET /v1/scoring-runs/{run_id}`
+- `POST /v1/projects/{project_id}/requirement-runs`
+- `GET /v1/requirement-runs/{run_id}`
+- `GET /v1/projects/{project_id}/requirements`
+- `POST /v1/projects/{project_id}/response-matrix`
+- `GET /v1/projects/{project_id}/response-matrix`
+- `PATCH /v1/response-matrix/{matrix_item_id}`
+- `POST /v1/projects/{project_id}/response-matrix:validate`
+- `GET /v1/response-matrix/{matrix_item_id}/validation`
+- `POST /v1/response-matrix/{matrix_item_id}:review`
+- `GET /v1/response-matrix/{matrix_item_id}/review-history`
+- `POST /v1/projects/{project_id}/tasks`
+- `GET /v1/projects/{project_id}/tasks`
+- `GET /v1/projects/{project_id}/tasks/{task_id}`
+- `POST /v1/projects/{project_id}/tasks/{task_id}:cancel`
+- `POST /v1/projects/{project_id}/tasks/{task_id}:recover`
 
 路由层只负责参数校验、项目/文档/OCR run 归属查找、`ExecutionContext` 构建、service 调用和响应包装。检索、评分、证据校验、数据策略和幂等逻辑复用 `DocumentApi`、`application/` 和 `domain/` 中的现有实现。
 
@@ -102,6 +128,15 @@ python3 -m pip install -e ".[dev]"
 ```bash
 uvicorn api.main:app --reload
 ```
+
+`api.main:app` 默认不装配任何真实 LLM Provider。需求项抽取需要显式打开确定性离线 Provider：
+
+```bash
+export BID_AGENT_REQUIREMENT_PROVIDER_KIND=fake
+uvicorn api.main:app --reload
+```
+
+未设置该变量时，需求抽取和矩阵相关路由返回统一的结构化 503（`REQUIREMENT_SERVICE_UNAVAILABLE` / `RESPONSE_MATRIX_SERVICE_UNAVAILABLE`），不会出现 None service、未捕获异常或 traceback 泄漏。取值只允许 `fake`、`none` 或不设置；`http` / `vendor` 目前会在启动期直接失败，`PRIVATE` 模式下 `fake` 会被 `api.launch` 拒绝。
 
 ### 启动前端工作台
 
@@ -272,6 +307,67 @@ curl "http://127.0.0.1:8000/v1/scoring-runs/{run_id}?project_id={project_id}"
 
 `GET /v1/scoring-runs/{run_id}` 会从持久化记录反查真实项目归属；如果客户端传入不匹配的 `project_id`，返回统一 404，不暴露跨项目数据。
 
+### 需求项抽取、响应矩阵与人工审核
+
+需求抽取要求已装配 requirement provider（见上文 `BID_AGENT_REQUIREMENT_PROVIDER_KIND`）。请求体不能选择 model 或 prompt version，这些由启动期装配决定。
+
+创建需求抽取运行：
+
+```bash
+curl -X POST http://127.0.0.1:8000/v1/projects/{project_id}/requirement-runs \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: req-run-key" \
+  -d '{"document_id":"{document_id}","timeout_seconds":30,"max_retries":0}'
+```
+
+初始化响应矩阵、编辑响应文本并引用证据：
+
+```bash
+curl -X POST "http://127.0.0.1:8000/v1/projects/{project_id}/response-matrix"
+
+curl -X PATCH "http://127.0.0.1:8000/v1/response-matrix/{matrix_item_id}?project_id={project_id}" \
+  -H "Content-Type: application/json" \
+  -d '{"expected_version":1,"response_text":"完全响应，附第 3 章说明","evidence":[{"document_id":"{document_id}","page_number":1,"block_id":"p1-b1"}]}'
+```
+
+证据只接受 `document_id + page_number + block_id` 定位符，`quote` 由后端从已解析 block 重新读取，请求无法附带伪造引文或跨项目正文。任何响应编辑都会把 `validation_status` 重置为 `DRAFT` 并清空规则结论。
+
+运行确定性规则校验并提交审核：
+
+```bash
+curl -X POST "http://127.0.0.1:8000/v1/projects/{project_id}/response-matrix:validate"
+
+curl "http://127.0.0.1:8000/v1/response-matrix/{matrix_item_id}/validation?project_id={project_id}"
+
+curl -X POST "http://127.0.0.1:8000/v1/response-matrix/{matrix_item_id}:review?project_id={project_id}" \
+  -H "Content-Type: application/json" \
+  -d '{"review_status":"NEEDS_REVIEW","expected_version":2,"review_comment":"请补充参数证据"}'
+
+curl "http://127.0.0.1:8000/v1/response-matrix/{matrix_item_id}/review-history?project_id={project_id}"
+```
+
+规则集合是纯确定性判断，不调用 LLM，每条规则返回 `rule_code`、`status`（`PASS` / `FAIL` / `NEEDS_REVIEW` / `NOT_APPLICABLE`）和固定安全文案：
+
+- `mandatory_response_required`
+- `evidence_required`
+- `technical_parameter_complete`
+- `deleted_source_invalid`
+- `unsupported_claim_requires_review`
+
+不确定结论一律落到 `NEEDS_REVIEW`，不会自动 `PASS`；若一条矩阵项没有任何规则给出 `PASS`（例如全部 `NOT_APPLICABLE`），聚合结果仍是 `NEEDS_REVIEW`。重复调用 `:validate` 在结论未变时不写库，`version` 不会漂移。
+
+审核状态机只允许以下流转，其它组合返回 409 `INVALID_REVIEW_TRANSITION`：
+
+- `DRAFT -> NEEDS_REVIEW`
+- `NEEDS_REVIEW -> APPROVED`
+- `NEEDS_REVIEW -> REJECTED`
+- `REJECTED -> DRAFT`
+- `APPROVED -> NEEDS_REVIEW`
+
+`APPROVED` 还有额外硬性前置：响应文本不能为空、必须已经跑过规则校验、且校验结果不能是 `FAIL`，否则返回 409 `REVIEW_NOT_ALLOWED`。审核写入和响应编辑都基于 `expected_version` 做条件更新，版本过期返回 409 `RESPONSE_MATRIX_VERSION_CONFLICT`，避免并发覆盖。每次审核动作都会在 `response_matrix_reviews` 留下 `project_id`、`matrix_item_id`、`previous_status`、`new_status`、`reviewer_id`、`review_comment`、`request_id` 和 `created_at`。
+
+当前仓库没有用户身份系统，`reviewer_id` 使用显式占位身份 `unauthenticated-api-client`。生产环境必须先补齐认证授权，把真实审核人身份写入审核历史，否则审核记录不具备可追责性。
+
 ## 安全边界
 
 当前最小后端保留以下安全约束：
@@ -355,15 +451,17 @@ python -m cli.evaluate \
 ## 下一步推进
 
 - 真实 Provider 补齐：OCR、Embedding、Reranker、ObjectStorage、VectorStore、Trace Provider 还需要补全，并把 PRIVATE / PUBLIC_DEMO 的启动装配做完整。
-- 核心分析闭环：需求项抽取、技术参数抽取、响应矩阵、规则校验和 ReviewAgent 还没有形成完整链路。
-- 审核流程：人工审核、复核状态流转和可恢复 checkpoint 还需要补齐。
-- 导出能力：当前只有 JSON 导出，Word / Excel 导出仍未实现。
-- 生产化边界：认证授权、按人审计、KMS/密钥管理、生产级对象存储和更完整的部署治理还要继续推进。
+- 核心分析闭环：技术参数抽取和跨文档分析编排还没有形成完整链路。
+- 审核流程：ReviewAgent、真实审核人身份和可恢复 checkpoint 还需要补齐。
+- 导出能力：JSON、响应矩阵 XLSX 和审核报告 DOCX 已进入统一 ExportRun 模型；DOCX 是辅助分析报告，不是最终投标文件。
+- 生产化边界：仍需 OIDC/JWT、KMS/密钥管理、恶意文件扫描、生产级对象存储和更完整的部署治理；当前 7 天过期与 reconciliation 只覆盖本地文件生命周期，不是生产灾备或调度系统。
 
 这些是当前实现边界，不是文档遗漏。
 
 ## 许可与边界
 
 这个仓库面向招投标辅助分析，不做自动报价决策、不生成法律意见、不替代商务承诺。
+
+导出是辅助分析产物。`FINAL` 只表示创建快照时系统内的审核和确定性校验条件满足，不代表法律、商务或投标审批；`DRAFT` 制品明确标记“内部草稿，非投标承诺”。
 
 PUBLIC_DEMO 只应处理公开、合成或不可逆脱敏文件。PRIVATE 只应处理经授权的一般内部敏感文件，且必须满足内网 Provider 和默认无网络出口的要求。当前实现不宣称支持国家秘密环境。

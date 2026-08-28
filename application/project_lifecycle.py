@@ -23,6 +23,7 @@ from domain.document import (
     RequirementRunRecord,
     ScoringRunRecord,
 )
+from infrastructure.artifact_storage import ArtifactStorageProvider, StorageError
 from infrastructure.audit_repository import AuditRepository, AuditWriteError
 from infrastructure.document_repository import DocumentRepository
 from infrastructure.project_repository import ProjectRepository
@@ -63,6 +64,9 @@ class ProjectPurgeSummary:
     ocr_tasks: int
     requirement_runs: int
     scoring_runs: int
+    requirement_items: int
+    response_matrix_items: int
+    response_matrix_reviews: int
 
     def as_payload(self) -> dict[str, int]:
         return {
@@ -73,6 +77,9 @@ class ProjectPurgeSummary:
             "ocr_tasks": self.ocr_tasks,
             "requirement_runs": self.requirement_runs,
             "scoring_runs": self.scoring_runs,
+            "requirement_items": self.requirement_items,
+            "response_matrix_items": self.response_matrix_items,
+            "response_matrix_reviews": self.response_matrix_reviews,
         }
 
 
@@ -99,6 +106,7 @@ class ProjectLifecycleService:
     temp_root: Path
     policy_engine: PolicyEngine = field(default_factory=PolicyEngine)
     export_approval: ExportApprovalConfig = field(default_factory=ExportApprovalConfig)
+    artifact_storage: ArtifactStorageProvider | None = None
 
     def delete_project(
         self,
@@ -133,7 +141,13 @@ class ProjectLifecycleService:
             self.project_repository.delete_project(project_id=project_id)
             self._remove_project_directory(self.storage_root, project_id)
             self._remove_project_directory(self.temp_root, project_id)
-        except (OSError, ValueError) as exc:
+            self._remove_project_directory(self.storage_root.parent / "exports", project_id)
+            if self.artifact_storage is not None:
+                for storage_key in self.artifact_storage.list_project_objects(
+                    project_id=project_id
+                ):
+                    self.artifact_storage.delete(storage_key=storage_key)
+        except (OSError, StorageError, ValueError) as exc:
             self._settle_event(
                 event_id=event.event_id,
                 result=AuditResult.FAILED,
@@ -161,6 +175,32 @@ class ProjectLifecycleService:
         if project is None:
             return None
 
+        self.authorize_export(
+            context=context,
+            approval_token=approval_token,
+            actor=actor,
+        )
+        export = self._build_export(project=project, project_id=project_id)
+        self._record_export_event(
+            context=context,
+            actor=actor,
+            result=AuditResult.SUCCEEDED,
+            detail={
+                "approval_policy": context.export_approval_policy.value,
+                "approval_presented": approval_token is not None,
+                "artifact_bytes": len(export.content),
+                "media_type": export.media_type,
+            },
+        )
+        return export
+
+    def authorize_export(
+        self,
+        *,
+        context: ExecutionContext,
+        approval_token: str | None,
+        actor: str,
+    ) -> None:
         approved = self.export_approval.approves(approval_token)
         decision = self.policy_engine.authorize_export(context=context, approved=approved)
         if not decision.allowed:
@@ -181,20 +221,6 @@ class ProjectLifecycleService:
                 },
             )
             raise ProjectExportDeniedError(code, message)
-
-        export = self._build_export(project=project, project_id=project_id)
-        self._record_export_event(
-            context=context,
-            actor=actor,
-            result=AuditResult.SUCCEEDED,
-            detail={
-                "approval_policy": context.export_approval_policy.value,
-                "approval_presented": approval_token is not None,
-                "artifact_bytes": len(export.content),
-                "media_type": export.media_type,
-            },
-        )
-        return export
 
     def _build_export(self, *, project: ProjectRecord, project_id: str) -> ProjectExportFile:
         documents = self.document_repository.list_documents(project_id=project_id)

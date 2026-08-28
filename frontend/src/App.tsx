@@ -22,6 +22,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { ApiError, createApiClient, resolveApiBase } from './api';
+import { ExportCenter } from './ExportCenterPanel';
 import type {
   AuditEvent,
   DataLevel,
@@ -40,8 +41,19 @@ import type {
   ScoringResultView,
   RetrievalCandidate,
   RequirementItem,
+  RequirementReviewStatus,
   ResponseMatrixItem,
+  ResponseMatrixReviewRecord,
 } from './types';
+import {
+  REVIEW_STATUS_FILTERS,
+  allowedReviewActions,
+  filterByReviewStatus,
+  reviewStatusLabel,
+  ruleStatusLabel,
+  summarizeRuleResults,
+  validationStatusLabel,
+} from './responseMatrix';
 import {
   createEmptyWorkspace,
   loadWorkspace,
@@ -245,8 +257,14 @@ function sortByNewest<T extends { created_at?: string; updated_at?: string }>(it
 function RequirementMatrixPanel({ projectId }: { projectId: string | null }): ReactNode {
   const [requirements, setRequirements] = useState<RequirementItem[]>([]);
   const [matrix, setMatrix] = useState<ResponseMatrixItem[]>([]);
+  const [history, setHistory] = useState<Record<string, ResponseMatrixReviewRecord[]>>({});
+  const [comments, setComments] = useState<Record<string, string>>({});
   const [filter, setFilter] = useState('');
+  const [reviewFilter, setReviewFilter] = useState<RequirementReviewStatus | 'ALL'>('ALL');
   const [loading, setLoading] = useState(false);
+  // Keyed by matrix item so a row disables only its own buttons while a write is in
+  // flight. This is what stops a double-click from sending two review decisions.
+  const [pending, setPending] = useState<Record<string, boolean>>({});
   const [message, setMessage] = useState('');
 
   async function refresh(): Promise<void> {
@@ -271,13 +289,90 @@ function RequirementMatrixPanel({ projectId }: { projectId: string | null }): Re
     void refresh();
   }, [projectId]);
 
-  async function update(item: ResponseMatrixItem, responseText: string): Promise<void> {
+  function replaceItem(updated: ResponseMatrixItem): void {
+    setMatrix((current) =>
+      current.map((row) => (row.matrix_item_id === updated.matrix_item_id ? updated : row)),
+    );
+  }
+
+  async function withPending(matrixItemId: string, action: () => Promise<void>): Promise<void> {
+    if (pending[matrixItemId]) return;
+    setPending((current) => ({ ...current, [matrixItemId]: true }));
+    try {
+      await action();
+    } finally {
+      setPending((current) => ({ ...current, [matrixItemId]: false }));
+    }
+  }
+
+  async function saveResponse(item: ResponseMatrixItem, responseText: string): Promise<void> {
+    if (!projectId || responseText === item.response_text) return;
+    await withPending(item.matrix_item_id, async () => {
+      try {
+        const { data } = await api.updateResponseMatrix(item.matrix_item_id, projectId, {
+          expected_version: item.version,
+          response_text: responseText,
+        });
+        replaceItem(data.item);
+        setMessage('');
+      } catch (error) {
+        setMessage(error instanceof ApiError ? error.message : '响应保存失败');
+      }
+    });
+  }
+
+  async function attachRequirementEvidence(
+    item: ResponseMatrixItem,
+    requirement: RequirementItem,
+  ): Promise<void> {
+    if (!projectId || requirement.evidence.length === 0) return;
+    await withPending(item.matrix_item_id, async () => {
+      try {
+        const { data } = await api.updateResponseMatrix(item.matrix_item_id, projectId, {
+          expected_version: item.version,
+          // Only the locator is sent; the backend re-reads the quote from the stored block.
+          evidence: requirement.evidence.map((reference) => ({
+            document_id: reference.document_id,
+            page_number: reference.page_number,
+            block_id: reference.block_id,
+          })),
+        });
+        replaceItem(data.item);
+        setMessage('');
+      } catch (error) {
+        setMessage(error instanceof ApiError ? error.message : '证据引用失败');
+      }
+    });
+  }
+
+  async function review(
+    item: ResponseMatrixItem,
+    reviewStatus: RequirementReviewStatus,
+  ): Promise<void> {
+    if (!projectId) return;
+    await withPending(item.matrix_item_id, async () => {
+      try {
+        const { data } = await api.reviewResponseMatrix(item.matrix_item_id, projectId, {
+          review_status: reviewStatus,
+          expected_version: item.version,
+          review_comment: comments[item.matrix_item_id] ?? undefined,
+        });
+        replaceItem(data.item);
+        setComments((current) => ({ ...current, [item.matrix_item_id]: '' }));
+        setMessage('');
+      } catch (error) {
+        setMessage(error instanceof ApiError ? error.message : '审核提交失败');
+      }
+    });
+  }
+
+  async function loadHistory(item: ResponseMatrixItem): Promise<void> {
     if (!projectId) return;
     try {
-      const { data } = await api.updateResponseMatrix(item.matrix_item_id, projectId, { response_text: responseText });
-      setMatrix((current) => current.map((row) => row.matrix_item_id === item.matrix_item_id ? data.item : row));
+      const { data } = await api.getResponseMatrixReviewHistory(item.matrix_item_id, projectId);
+      setHistory((current) => ({ ...current, [item.matrix_item_id]: data.reviews }));
     } catch (error) {
-      setMessage(error instanceof ApiError ? error.message : '响应保存失败');
+      setMessage(error instanceof ApiError ? error.message : '审核历史加载失败');
     }
   }
 
@@ -293,46 +388,233 @@ function RequirementMatrixPanel({ projectId }: { projectId: string | null }): Re
     }
   }
 
-  const visibleRequirements = requirements.filter((item) =>
-    `${item.title} ${item.requirement_type}`.toLowerCase().includes(filter.toLowerCase()),
+  async function runValidation(): Promise<void> {
+    if (!projectId) return;
+    setLoading(true);
+    try {
+      const { data } = await api.validateResponseMatrix(projectId);
+      setMatrix(data.items);
+      setMessage('');
+    } catch (error) {
+      setMessage(error instanceof ApiError ? error.message : '规则校验失败');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  const visibleMatrixIds = new Set(
+    filterByReviewStatus(matrix, reviewFilter).map((item) => item.matrix_item_id),
   );
+  const visibleRequirements = requirements.filter((requirement) => {
+    const matches = `${requirement.title} ${requirement.requirement_type}`
+      .toLowerCase()
+      .includes(filter.toLowerCase());
+    if (!matches) return false;
+    if (reviewFilter === 'ALL') return true;
+    const item = matrix.find((row) => row.requirement_id === requirement.requirement_id);
+    return item !== undefined && visibleMatrixIds.has(item.matrix_item_id);
+  });
   if (!projectId) return null;
   return (
     <section className="panel panel-response-matrix">
-      <div className="panel-heading">
-        <div>
-          <p className="eyebrow">Requirements / Matrix</p>
-          <h2>需求项与响应矩阵</h2>
+      <div className="section-heading">
+        <div className="section-title">
+          <span className="section-icon">
+            <ScrollText size={16} />
+          </span>
+          <div>
+            <h2>需求项与响应矩阵</h2>
+            <p>规则校验为确定性判断，人工复核结论由审核动作显式落库。</p>
+          </div>
         </div>
-        <button type="button" className="button button-secondary" onClick={() => void refresh()} disabled={loading}>
-          {loading ? '加载中…' : '刷新'}
-        </button>
-        <button type="button" className="button button-primary" onClick={() => void initializeMatrix()} disabled={loading || requirements.length === 0}>
-          生成矩阵
-        </button>
       </div>
-      <div className="toolbar">
-        <input aria-label="筛选需求" placeholder="按标题或类型筛选" value={filter} onChange={(event) => setFilter(event.target.value)} />
+      <div className="stack">
+        <div className="button-row wrap">
+          <button
+            type="button"
+            className="button button-secondary"
+            onClick={() => void refresh()}
+            disabled={loading}
+          >
+            {loading ? '加载中…' : '刷新'}
+          </button>
+          <button
+            type="button"
+            className="button button-secondary"
+            onClick={() => void initializeMatrix()}
+            disabled={loading || requirements.length === 0}
+          >
+            生成矩阵
+          </button>
+          <button
+            type="button"
+            className="button button-primary"
+            onClick={() => void runValidation()}
+            disabled={loading || matrix.length === 0}
+          >
+            运行规则校验
+          </button>
+        </div>
+        <div className="field-grid">
+          <label className="field">
+            <span>筛选需求</span>
+            <input
+              aria-label="筛选需求"
+              placeholder="按标题或类型筛选"
+              value={filter}
+              onChange={(event) => setFilter(event.target.value)}
+            />
+          </label>
+          <label className="field">
+            <span>审核状态</span>
+            <select
+              aria-label="按审核状态筛选"
+              value={reviewFilter}
+              onChange={(event) =>
+                setReviewFilter(event.target.value as RequirementReviewStatus | 'ALL')
+              }
+            >
+              {REVIEW_STATUS_FILTERS.map((status) => (
+                <option key={status} value={status}>
+                  {status === 'ALL' ? '全部' : reviewStatusLabel(status)}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
       </div>
-      {message && <p className="feedback feedback-error">{message}</p>}
-      {visibleRequirements.length === 0 ? (
+      {message && <p className="banner banner-error">{message}</p>}
+      {loading && visibleRequirements.length === 0 ? (
+        <p className="empty-state">加载中…</p>
+      ) : visibleRequirements.length === 0 ? (
         <p className="empty-state">暂无已持久化需求项，请先完成解析和需求抽取。</p>
       ) : (
         <div className="table-scroll">
           <table>
-            <thead><tr><th>需求</th><th>类型</th><th>证据</th><th>响应</th><th>校验</th></tr></thead>
+            <thead>
+              <tr>
+                <th>需求</th>
+                <th>类型</th>
+                <th>证据</th>
+                <th>响应</th>
+                <th>规则校验</th>
+                <th>审核</th>
+              </tr>
+            </thead>
             <tbody>
               {visibleRequirements.map((requirement) => {
                 const item = matrix.find((row) => row.requirement_id === requirement.requirement_id);
+                if (!item) {
+                  return (
+                    <tr key={requirement.requirement_id}>
+                      <td><strong>{requirement.title}</strong><small>{requirement.normalized_text}</small></td>
+                      <td>{requirement.requirement_type}</td>
+                      <td colSpan={4}>未生成矩阵项</td>
+                    </tr>
+                  );
+                }
+                const busy = pending[item.matrix_item_id] === true;
+                const summary = summarizeRuleResults(item.rule_results);
                 return (
                   <tr key={requirement.requirement_id}>
                     <td><strong>{requirement.title}</strong><small>{requirement.normalized_text}</small></td>
-                    <td>{requirement.requirement_type}</td>
-                    <td>{requirement.evidence.length} 条</td>
                     <td>
-                      {item ? <textarea aria-label={`响应 ${requirement.title}`} defaultValue={item.response_text} onBlur={(event) => void update(item, event.target.value)} /> : '未生成矩阵项'}
+                      {requirement.requirement_type}
+                      {requirement.mandatory && <span className="status-chip">强制</span>}
                     </td>
-                    <td><span className="status-chip">{item?.validation_status ?? 'DRAFT'}</span></td>
+                    <td>
+                      {item.evidence.length} 条
+                      <button
+                        type="button"
+                        className="button button-ghost"
+                        disabled={busy || requirement.evidence.length === 0}
+                        onClick={() => void attachRequirementEvidence(item, requirement)}
+                      >
+                        引用招标原文
+                      </button>
+                    </td>
+                    <td>
+                      <textarea
+                        aria-label={`响应 ${requirement.title}`}
+                        defaultValue={item.response_text}
+                        disabled={busy}
+                        onBlur={(event) => void saveResponse(item, event.target.value)}
+                      />
+                    </td>
+                    <td>
+                      <span className="status-chip">{validationStatusLabel(item.validation_status)}</span>
+                      {item.rule_results.length === 0 ? (
+                        <small>尚未运行规则校验</small>
+                      ) : (
+                        <>
+                          <small>
+                            通过 {summary.PASS} / 不通过 {summary.FAIL} / 待复核 {summary.NEEDS_REVIEW}
+                          </small>
+                          <ul className="rule-results">
+                            {item.rule_results.map((result) => (
+                              <li key={result.rule_code}>
+                                <code>{result.rule_code}</code>
+                                <span className="status-chip">{ruleStatusLabel(result.status)}</span>
+                                <small>{result.message}</small>
+                              </li>
+                            ))}
+                          </ul>
+                        </>
+                      )}
+                    </td>
+                    <td>
+                      <span className="status-chip">{reviewStatusLabel(item.review_status)}</span>
+                      <textarea
+                        aria-label={`审核意见 ${requirement.title}`}
+                        placeholder="审核意见（可选）"
+                        value={comments[item.matrix_item_id] ?? ''}
+                        disabled={busy}
+                        onChange={(event) =>
+                          setComments((current) => ({
+                            ...current,
+                            [item.matrix_item_id]: event.target.value,
+                          }))
+                        }
+                      />
+                      {allowedReviewActions(item.review_status).map((next) => (
+                        <button
+                          key={next}
+                          type="button"
+                          className="button button-secondary"
+                          disabled={busy}
+                          onClick={() => void review(item, next)}
+                        >
+                          {busy ? '提交中…' : `置为${reviewStatusLabel(next)}`}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        className="button button-ghost"
+                        disabled={busy}
+                        onClick={() => void loadHistory(item)}
+                      >
+                        审核历史
+                      </button>
+                      {history[item.matrix_item_id] !== undefined && (
+                        history[item.matrix_item_id].length === 0 ? (
+                          <small>暂无审核记录</small>
+                        ) : (
+                          <ul className="review-history">
+                            {history[item.matrix_item_id].map((record) => (
+                              <li key={record.review_id}>
+                                {reviewStatusLabel(record.previous_status)} →{' '}
+                                {reviewStatusLabel(record.new_status)}
+                                <small>
+                                  {record.reviewer_id}
+                                  {record.created_at ? ` · ${record.created_at}` : ''}
+                                  {record.review_comment ? ` · ${record.review_comment}` : ''}
+                                </small>
+                              </li>
+                            ))}
+                          </ul>
+                        )
+                      )}
+                    </td>
                   </tr>
                 );
               })}
@@ -1306,6 +1588,10 @@ function App() {
 
       <main className="workspace-grid">
         <RequirementMatrixPanel projectId={workspace.selectedProjectId} />
+        <ExportCenter
+          projectId={workspace.selectedProjectId}
+          approvalToken={exportApproval}
+        />
         <section className="panel panel-project">
           <SectionHeading icon={<FolderOpen size={16} />} title="项目" subtitle="创建、加载和后端项目列表" />
           <StatusBanner feedback={projectFeedback} />

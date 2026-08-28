@@ -5,6 +5,11 @@ import type {
   DocumentListResponse,
   DocumentRecord,
   DocumentUploadResponse,
+  ExportMode,
+  ExportReconciliationResponse,
+  ExportRun,
+  ExportRunListResponse,
+  ExportType,
   HealthResponse,
   OcrPageInput,
   OcrTaskActionResponse,
@@ -12,6 +17,7 @@ import type {
   OcrTaskView,
   ParsedDocument,
   ProjectListResponse,
+  ProjectPermissionsResponse,
   ProjectRecord,
   ProjectSearchResponse,
   ReadyResponse,
@@ -19,7 +25,13 @@ import type {
   ScoringResultView,
   ScoringRunCreateResponse,
   RequirementItem,
+  RequirementReviewStatus,
+  EvidenceSelection,
   ResponseMatrixItem,
+  ResponseMatrixListResponse,
+  ResponseMatrixReviewHistoryResponse,
+  ResponseMatrixReviewRecord,
+  ResponseMatrixValidationResponse,
 } from './types';
 
 export class ApiError extends Error {
@@ -216,6 +228,14 @@ export function createApiClient(baseUrl: string = DEFAULT_API_BASE) {
       ),
     getProject: async (projectId: string): Promise<ApiResponse<ProjectRecord>> =>
       requestJson<ProjectRecord>(`/v1/projects/${encodeURIComponent(projectId)}`, {}, baseUrl),
+    getProjectPermissions: async (
+      projectId: string,
+    ): Promise<ApiResponse<ProjectPermissionsResponse>> =>
+      requestJson<ProjectPermissionsResponse>(
+        `/v1/projects/${encodeURIComponent(projectId)}/permissions`,
+        {},
+        baseUrl,
+      ),
     deleteProject: async (
       projectId: string,
     ): Promise<ApiResponse<{ deleted: boolean; project_id: string; purged: Record<string, number> }>> =>
@@ -230,6 +250,60 @@ export function createApiClient(baseUrl: string = DEFAULT_API_BASE) {
         `bid-agent-project-${projectId}.json`,
         baseUrl,
         approvalToken?.trim() ? { [EXPORT_APPROVAL_HEADER]: approvalToken.trim() } : {},
+      ),
+    createExportRun: async (
+      projectId: string,
+      payload: { export_type: ExportType; export_mode: ExportMode },
+      idempotencyKey?: string,
+      approvalToken?: string,
+    ): Promise<ApiResponse<{ export_run: ExportRun }>> => {
+      const headers = new Headers({ 'Content-Type': 'application/json' });
+      if (idempotencyKey) headers.set('Idempotency-Key', idempotencyKey);
+      if (approvalToken?.trim()) headers.set(EXPORT_APPROVAL_HEADER, approvalToken.trim());
+      return requestJson<{ export_run: ExportRun }>(
+        `/v1/projects/${encodeURIComponent(projectId)}/export-runs`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+        },
+        baseUrl,
+      );
+    },
+    listExportRuns: async (
+      projectId: string,
+    ): Promise<ApiResponse<ExportRunListResponse>> =>
+      requestJson<ExportRunListResponse>(
+        `/v1/projects/${encodeURIComponent(projectId)}/export-runs`,
+        {},
+        baseUrl,
+      ),
+    getExportRun: async (
+      exportRunId: string,
+      projectId: string,
+    ): Promise<ApiResponse<{ export_run: ExportRun }>> =>
+      requestJson<{ export_run: ExportRun }>(
+        `/v1/export-runs/${encodeURIComponent(exportRunId)}${buildQueryString({ project_id: projectId })}`,
+        {},
+        baseUrl,
+      ),
+    downloadExportArtifact: async (
+      artifactId: string,
+      projectId: string,
+      fallbackFilename: string,
+    ): Promise<ApiDownload> =>
+      requestDownload(
+        `/v1/export-artifacts/${encodeURIComponent(artifactId)}/download${buildQueryString({ project_id: projectId })}`,
+        fallbackFilename,
+        baseUrl,
+      ),
+    reconcileExportArtifacts: async (
+      projectId: string,
+    ): Promise<ApiResponse<ExportReconciliationResponse>> =>
+      requestJson<ExportReconciliationResponse>(
+        `/v1/projects/${encodeURIComponent(projectId)}/export-artifacts:reconcile`,
+        { method: 'POST' },
+        baseUrl,
       ),
     listProjectAuditEvents: async (
       projectId: string,
@@ -426,11 +500,18 @@ export function createApiClient(baseUrl: string = DEFAULT_API_BASE) {
         {},
         baseUrl,
       ),
-    listRequirements: async (projectId: string): Promise<ApiResponse<{ project_id: string; requirements: RequirementItem[]; total: number }>> =>
-      requestJson(`/v1/projects/${encodeURIComponent(projectId)}/requirements`, {}, baseUrl),
+    listRequirements: async (
+      projectId: string,
+      reviewStatus?: RequirementReviewStatus,
+    ): Promise<ApiResponse<{ project_id: string; requirements: RequirementItem[]; total: number }>> =>
+      requestJson(
+        `/v1/projects/${encodeURIComponent(projectId)}/requirements${reviewStatus ? buildQueryString({ review_status: reviewStatus }) : ''}`,
+        {},
+        baseUrl,
+      ),
     createRequirementRun: async (
       projectId: string,
-      payload: { document_id: string; model_name?: string; prompt_version?: string },
+      payload: { document_id: string; timeout_seconds?: number; max_retries?: number },
       idempotencyKey?: string,
     ): Promise<ApiResponse<Record<string, unknown>>> => {
       const headers = new Headers({ 'Content-Type': 'application/json' });
@@ -439,17 +520,64 @@ export function createApiClient(baseUrl: string = DEFAULT_API_BASE) {
         method: 'POST', headers, body: JSON.stringify(payload),
       }, baseUrl);
     },
-    createResponseMatrix: async (projectId: string): Promise<ApiResponse<{ project_id: string; items: ResponseMatrixItem[]; total: number }>> =>
+    createResponseMatrix: async (
+      projectId: string,
+    ): Promise<ApiResponse<ResponseMatrixListResponse>> =>
       requestJson(`/v1/projects/${encodeURIComponent(projectId)}/response-matrix`, { method: 'POST' }, baseUrl),
-    listResponseMatrix: async (projectId: string): Promise<ApiResponse<{ project_id: string; items: ResponseMatrixItem[]; total: number }>> =>
-      requestJson(`/v1/projects/${encodeURIComponent(projectId)}/response-matrix`, {}, baseUrl),
+    listResponseMatrix: async (
+      projectId: string,
+      reviewStatus?: RequirementReviewStatus,
+    ): Promise<ApiResponse<ResponseMatrixListResponse>> =>
+      requestJson(
+        `/v1/projects/${encodeURIComponent(projectId)}/response-matrix${reviewStatus ? buildQueryString({ review_status: reviewStatus }) : ''}`,
+        {},
+        baseUrl,
+      ),
     updateResponseMatrix: async (
-      matrixItemId: string, projectId: string, payload: { response_text?: string; review_status?: string },
+      matrixItemId: string,
+      projectId: string,
+      payload: {
+        expected_version: number;
+        response_text?: string;
+        evidence?: EvidenceSelection[];
+      },
     ): Promise<ApiResponse<{ item: ResponseMatrixItem }>> =>
       requestJson(`/v1/response-matrix/${encodeURIComponent(matrixItemId)}${buildQueryString({ project_id: projectId })}`, {
         method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
       }, baseUrl),
-    validateResponseMatrix: async (projectId: string): Promise<ApiResponse<{ project_id: string; items: ResponseMatrixItem[]; total: number }>> =>
+    validateResponseMatrix: async (
+      projectId: string,
+    ): Promise<ApiResponse<ResponseMatrixListResponse>> =>
       requestJson(`/v1/projects/${encodeURIComponent(projectId)}/response-matrix:validate`, { method: 'POST' }, baseUrl),
+    getResponseMatrixValidation: async (
+      matrixItemId: string,
+      projectId: string,
+    ): Promise<ApiResponse<ResponseMatrixValidationResponse>> =>
+      requestJson(
+        `/v1/response-matrix/${encodeURIComponent(matrixItemId)}/validation${buildQueryString({ project_id: projectId })}`,
+        {},
+        baseUrl,
+      ),
+    reviewResponseMatrix: async (
+      matrixItemId: string,
+      projectId: string,
+      payload: {
+        review_status: RequirementReviewStatus;
+        expected_version: number;
+        review_comment?: string;
+      },
+    ): Promise<ApiResponse<{ item: ResponseMatrixItem; review: ResponseMatrixReviewRecord }>> =>
+      requestJson(`/v1/response-matrix/${encodeURIComponent(matrixItemId)}:review${buildQueryString({ project_id: projectId })}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+      }, baseUrl),
+    getResponseMatrixReviewHistory: async (
+      matrixItemId: string,
+      projectId: string,
+    ): Promise<ApiResponse<ResponseMatrixReviewHistoryResponse>> =>
+      requestJson(
+        `/v1/response-matrix/${encodeURIComponent(matrixItemId)}/review-history${buildQueryString({ project_id: projectId })}`,
+        {},
+        baseUrl,
+      ),
   };
 }

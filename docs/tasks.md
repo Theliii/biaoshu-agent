@@ -16,6 +16,24 @@
 
 本次已实现并验证“文档解析 Provider 和结构化入库”这一真实能力。已通过正式 API 门面跑通：上传公开/合成 PDF 或 DOCX -> 创建解析任务 -> 调用真实本地解析 Provider -> 提取页、文本块、DOCX 表格结构和可用位置信息 -> SQLite 持久化 -> API 查询解析块/表格 -> 删除清理。`T08 - 文档解析 Provider` 和 `T09 - 页面、文本块和表格结构化存储` 可标记为 `DONE`；`T07 - 文件上传与对象存储` 仍不整体标记 `DONE`，因为当前只有本地文件存储和上传校验，没有 ObjectStorageProvider。真实 OCR、业务 Agent、响应矩阵和前端未实现。
 
+## 2026-08-28 可审计导出增量
+
+- 已增加 `ExportRun`、`ExportArtifact`、幂等创建、不可变快照、JSON/XLSX 制品、SHA-256 下载校验和项目删除清理。
+- FINAL 由确定性规则检查审批、必填响应、校验结果和证据来源；DRAFT 明确标记为“内部草稿，非投标承诺”。
+- XLSX 包含项目信息、响应矩阵、校验明细和审核历史四个工作表，并执行公式注入防护。
+- React 导出中心已接入工作台，展示 JSON/XLSX/DOCX；支持 FINAL/DRAFT、`project.export` 权限提示、幂等创建、有限轮询、完成制品下载和安全错误展示。
+- 本地制品默认保留 7 天；下载前执行项目归属、状态、路径边界、文件存在、大小和 SHA-256 校验。提供受权限保护的 reconciliation API，处理过期、缺失、孤立、越界和哈希不匹配文件。
+- 生产对象存储、制品扫描、自动调度和生产级备份/告警仍为 `PENDING`。本地 reconciliation 不是生产灾备能力。
+
+## 2026-08-28 异步任务与 Provider Contract 增量
+
+- 通用 `TaskRun` 已支持完整状态集合、项目级幂等指纹冲突、持久化执行上下文摘要、取消、恢复、heartbeat 和 stale recovery。
+- Worker 领取任务使用 `lease_owner`、`lease_expires_at` 和 `lease_version`；完成、失败、重试写回必须匹配当前租约，旧 Worker 不能覆盖新 Worker。
+- 可重试错误使用服务端有限指数退避，并持久化 `next_retry_at`；客户端不能提交 provider、endpoint、model、timeout 或 retry policy。
+- OCR、LLM、Embedding 已提供统一的 network-free fake ContractProvider，仅供 development/test。没有接入真实云端 Provider。
+- 当前 Worker 是最小 in-process daemon thread，用于本地演练和测试；它不是分布式可靠队列，也不承诺进程崩溃后的 exactly-once 执行。
+- 同步解析、需求抽取、评分、审核和导出 API 保持原有路径与生命周期，异步 API 当前只创建和管理通用 TaskRun，未强行重写既有业务链路。
+
 ## 排除范围
 
 以下内容不纳入当前 MVP 任务：

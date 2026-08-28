@@ -40,6 +40,13 @@ REQUIREMENT_RECOVERY_EXHAUSTED_MESSAGE = (
     "requirement extraction did not finish after repeated recovery attempts"
 )
 
+# Fallbacks for a deployment that does not name its requirement provider explicitly. The
+# assembled service overrides both from configuration, and the HTTP layer reads them off
+# the service instead of accepting them from a request body: a client must not be able to
+# select the model or prompt a project's documents are sent to.
+REQUIREMENT_MODEL_NAME_DEFAULT = "requirement-extraction"
+REQUIREMENT_PROMPT_VERSION_DEFAULT = "requirements-v1"
+
 
 @dataclass(frozen=True, slots=True)
 class RequirementExtractionService:
@@ -49,6 +56,8 @@ class RequirementExtractionService:
     dns_resolver: Callable[[str, int | None], Sequence[str]] | None = None
     requirement_agent: RequirementAgentLike | None = None
     response_matrix_service: ResponseMatrixService | None = None
+    model_name: str = REQUIREMENT_MODEL_NAME_DEFAULT
+    prompt_version: str = REQUIREMENT_PROMPT_VERSION_DEFAULT
     lease_seconds: int = RUN_LEASE_SECONDS_DEFAULT
     max_attempts: int = RUN_MAX_ATTEMPTS_DEFAULT
 
@@ -458,4 +467,8 @@ def _build_request_fingerprint(
     return hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
 
 
-__all__ = ["RequirementExtractionService"]
+__all__ = [
+    "REQUIREMENT_MODEL_NAME_DEFAULT",
+    "REQUIREMENT_PROMPT_VERSION_DEFAULT",
+    "RequirementExtractionService",
+]

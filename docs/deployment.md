@@ -27,6 +27,54 @@ uvicorn api.launch:create_deployment_app --factory --host 127.0.0.1 --port 8000
 
 如果要接真实 OCR Provider，把 `BID_AGENT_OCR_PROVIDER_KIND` 改成 `http` 或 `vendor`，并补齐下面的 OCR 配置。
 
+制品治理配置：
+
+```bash
+export BID_AGENT_ENVIRONMENT=production
+export BID_AGENT_ARTIFACT_SCANNER=clamav
+export BID_AGENT_CLAMAV_HOST=127.0.0.1
+export BID_AGENT_CLAMAV_PORT=3310
+export BID_AGENT_CLAMAV_TIMEOUT_SECONDS=5
+export BID_AGENT_ARTIFACT_RETENTION_DAYS=7
+export BID_AGENT_ENABLE_ARTIFACT_MAINTENANCE=true
+export BID_AGENT_ARTIFACT_MAINTENANCE_POLL_INTERVAL_SECONDS=300
+```
+
+`noop` 扫描器仅在显式 development/test 的 PUBLIC_DEMO local 配置时可用。
+生产 local、PRIVATE 和所有 S3 配置都必须接入真实扫描器；未扫描或扫描异常的
+制品保持不可下载。维护任务会按项目执行过期清理和对象 reconciliation，也可由
+受保护的 `/v1/operations/artifacts:reconcile` 手工触发。
+`/v1/operations/artifacts/metrics` 只返回数量和状态，不返回文件内容、密钥或扫描报告。
+
+## 1.1 异步任务 Worker 与 fake Provider
+
+异步任务 API 使用数据库中的 `task_runs` 表保存状态、幂等指纹、执行上下文摘要和租约信息：
+
+```text
+POST /v1/projects/{project_id}/tasks
+GET  /v1/projects/{project_id}/tasks
+GET  /v1/projects/{project_id}/tasks/{task_id}
+POST /v1/projects/{project_id}/tasks/{task_id}:cancel
+POST /v1/projects/{project_id}/tasks/{task_id}:recover
+```
+
+`api.main` 中的最小 `TaskWorker` 是 in-process daemon thread，仅用于 development/test
+和本地演练。它具备数据库租约与 fencing，但不等价于跨进程可靠调度、持久队列或
+exactly-once 执行；生产部署不得据此宣称任务已经可靠后台运行。
+
+任务重试由服务端决定，使用有限指数退避并受最大延迟限制。客户端不能提交 provider、
+endpoint、model、timeout 或 retry policy。当前异步 API 只管理通用 TaskRun，既有同步
+解析、需求抽取、评分和导出链路不因该 Worker 自动改写。
+
+开发测试可使用 network-free fake ContractProvider：
+
+```python
+from providers import FakeProviderRegistry
+```
+
+Fake Provider 支持成功、超时、临时失败、永久失败、策略拒绝、取消和无效响应；
+development/test 之外不得将其作为生产 Provider。
+
 容器化部署见第 6 节 Docker Compose。
 
 ## 2. OCR Provider 环境变量
@@ -98,7 +146,46 @@ uvicorn api.launch:create_deployment_app --factory --host 127.0.0.1 --port 8000
 
 审计保留窗口由 `BID_AGENT_AUDIT_RETENTION_DAYS` 提供（单位：天，1 到 3650）。默认未设置，未设置就什么都不做，不套用默认窗口。
 
+## 2.4 可审计导出制品
+
+导出运行使用 SQLite 保存不可变快照和制品元数据，本地制品位于数据目录下的项目隔离 `exports/` 子目录。文件先写临时文件，再通过原子替换发布；下载前重新校验项目归属和 SHA-256。
+
+本地文件存储只适合单机开发与验收，不是生产对象存储。生产环境必须替换为项目隔离的内网对象存储，并补充恶意文件扫描、加密、备份、保留/过期策略和运维告警。`FINAL` 仅表示系统审核条件满足，不构成法律或商务批准。
+
+本地制品默认保留 7 天。制品清理和一致性检查通过显式 API 执行，调用方应提供项目 ID 和已认证的 `project.export` 权限：
+
+```bash
+curl -X POST \
+  http://127.0.0.1:8000/v1/projects/{project_id}/export-artifacts:reconcile
+```
+
+响应只返回 `checked`、`expired`、`missing`、`orphaned`、`hash_mismatch`、`cleaned` 和 `failed` 等统计。该接口只扫描受控的项目导出目录，使用 realpath/resolve 边界校验；它不是自动调度、备份或生产灾备方案，生产环境应由部署方调度并接入内网对象存储和告警。
+
+导出中心前端提供 `PROJECT_JSON`、`RESPONSE_MATRIX_XLSX` 和 `REVIEW_REPORT_DOCX`。DOCX 是基于不可变快照的辅助审核报告，不是最终投标文件。`FINAL` 与 `DRAFT` 都需要遵守系统的法律/商务边界，DRAFT 明确显示“内部草稿，非投标承诺”。
+
 过期事件不被删除，只被搬进同库冷表 `audit_events_archive`，读取入口对两张表取并集，所以删除审计在归档后仍然可读，只是响应里 `archived` 为 `true`。
+
+## 2.5 生产对象存储
+
+制品通过 `ArtifactStorageProvider` 访问。默认 `local` 继续把文件放在数据目录的项目隔离 `exports/` 下；生产环境可切换为 S3 兼容对象存储：
+
+```bash
+export BID_AGENT_ARTIFACT_STORAGE=s3
+export BID_AGENT_S3_ENDPOINT_URL=https://s3.internal.example
+export BID_AGENT_S3_BUCKET=bid-agent-artifacts
+export BID_AGENT_S3_REGION=cn-north-1
+export BID_AGENT_S3_PREFIX=bid-agent
+export BID_AGENT_S3_PRESIGN_SECONDS=300
+export BID_AGENT_S3_CONNECT_TIMEOUT_SECONDS=5
+export BID_AGENT_S3_READ_TIMEOUT_SECONDS=30
+export BID_AGENT_S3_MAX_ATTEMPTS=3
+```
+
+访问密钥通过部署平台 Secret 注入 `BID_AGENT_S3_ACCESS_KEY_ID` 和 `BID_AGENT_S3_SECRET_ACCESS_KEY`，不得写入镜像、仓库或普通日志。S3 endpoint 会进入启动期 Provider 安全校验；PRIVATE 环境必须将其配置为允许的内网地址。
+
+下载请求仍先由服务端执行项目归属、`project.export`、运行状态、过期、对象大小和 SHA-256 校验。S3 模式校验成功后只返回短时 `307` 预签名地址，不向客户端暴露 bucket、内部路径或长期公开 URL；本地模式保持原始文件响应。
+
+对象写入失败会删除已上传对象并将运行标记为 `FAILED`。过期清理、孤立对象 reconciliation 和项目删除均通过 Provider 执行，数据库中的 `storage_key` 仍是项目隔离的相对 key，不保存绝对路径。
 
 仓库没有调度器，归档是显式维护命令：
 

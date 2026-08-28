@@ -28,12 +28,26 @@ from domain.document import (
     ScoringRunStatus,
     ScoringRunView,
 )
-from domain.requirements import RequirementItemRecord, ResponseMatrixItem
+from domain.requirements import (
+    RequirementItemRecord,
+    RequirementReviewStatus,
+    ResponseMatrixItem,
+    ResponseMatrixReviewRecord,
+)
 
 from .migrations import SQLITE_BUSY_TIMEOUT_SECONDS, migrate_database
 
 RUN_LEASE_SECONDS_DEFAULT = 300
 RUN_MAX_ATTEMPTS_DEFAULT = 3
+
+
+class ResponseMatrixVersionConflictError(RuntimeError):
+    """Raised when a response matrix write loses the optimistic-lock race.
+
+    Two reviewers can hold the same read of an item. The conditional UPDATE is fenced on
+    the ``version`` the caller read, so the loser is told to re-read instead of silently
+    overwriting the decision that landed first.
+    """
 
 
 class RunLeaseLostError(RuntimeError):
@@ -611,7 +625,12 @@ class DocumentRepository:
             and (review_status is None or item.review_status.value == review_status)
         ]
 
-    def upsert_response_matrix_item(self, item: ResponseMatrixItem) -> ResponseMatrixItem:
+    def insert_response_matrix_item_if_absent(self, item: ResponseMatrixItem) -> ResponseMatrixItem:
+        """Create a matrix row for a requirement, or return the row that already exists.
+
+        Initialising the matrix twice must not reset an in-progress response, so the
+        insert is a no-op on conflict and the stored row wins.
+        """
         with self._connect() as connection:
             exists = connection.execute(
                 """SELECT 1 FROM requirement_items ri
@@ -623,18 +642,121 @@ class DocumentRepository:
                 raise ValueError("requirement item was not found")
             connection.execute(
                 """INSERT INTO response_matrix_items
-                (matrix_item_id, project_id, requirement_id, payload_json)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(project_id, requirement_id) DO UPDATE SET
-                payload_json=excluded.payload_json, updated_at=CURRENT_TIMESTAMP""",
+                (matrix_item_id, project_id, requirement_id, payload_json, version)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(project_id, requirement_id) DO NOTHING""",
                 (
                     item.matrix_item_id,
                     item.project_id,
                     item.requirement_id,
                     _json_payload(item.model_dump(mode="json")),
+                    item.version,
                 ),
             )
-        return item
+            row = connection.execute(
+                """SELECT payload_json, version FROM response_matrix_items
+                WHERE project_id = ? AND requirement_id = ?""",
+                (item.project_id, item.requirement_id),
+            ).fetchone()
+        if row is None:
+            raise ValueError("response matrix item could not be created")
+        return _response_matrix_item_from_row(row)
+
+    def update_response_matrix_item(
+        self, item: ResponseMatrixItem, *, expected_version: int
+    ) -> ResponseMatrixItem:
+        """Persist a changed item, fenced on the version the caller read."""
+        next_version = expected_version + 1
+        updated = item.model_copy(update={"version": next_version})
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """UPDATE response_matrix_items
+                SET payload_json = ?, version = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ? AND matrix_item_id = ? AND version = ?""",
+                (
+                    _json_payload(updated.model_dump(mode="json")),
+                    next_version,
+                    item.project_id,
+                    item.matrix_item_id,
+                    expected_version,
+                ),
+            )
+            if cursor.rowcount == 0:
+                raise ResponseMatrixVersionConflictError(
+                    "response matrix item was modified by another request"
+                )
+        return updated
+
+    def insert_response_matrix_review(
+        self, record: ResponseMatrixReviewRecord
+    ) -> ResponseMatrixReviewRecord:
+        """Append one immutable review history entry."""
+        with self._connect() as connection:
+            owned = connection.execute(
+                """SELECT 1 FROM response_matrix_items
+                WHERE project_id = ? AND matrix_item_id = ?""",
+                (record.project_id, record.matrix_item_id),
+            ).fetchone()
+            if owned is None:
+                raise ValueError("response matrix item was not found")
+            connection.execute(
+                """INSERT INTO response_matrix_reviews
+                (review_id, project_id, matrix_item_id, previous_status, new_status,
+                 reviewer_id, review_comment, request_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    record.review_id,
+                    record.project_id,
+                    record.matrix_item_id,
+                    record.previous_status.value,
+                    record.new_status.value,
+                    record.reviewer_id,
+                    record.review_comment,
+                    record.request_id,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM response_matrix_reviews WHERE review_id = ?",
+                (record.review_id,),
+            ).fetchone()
+        if row is None:
+            raise ValueError("review history entry could not be created")
+        return _response_matrix_review_from_row(row)
+
+    def list_response_matrix_reviews(
+        self, *, project_id: str, matrix_item_id: str
+    ) -> list[ResponseMatrixReviewRecord]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT * FROM response_matrix_reviews
+                WHERE project_id = ? AND matrix_item_id = ?
+                ORDER BY created_at DESC, rowid DESC""",
+                (project_id, matrix_item_id),
+            ).fetchall()
+        return [_response_matrix_review_from_row(row) for row in rows]
+
+    def list_document_ids_by_status(self, *, project_id: str) -> tuple[frozenset[str], ...]:
+        """Return (active, deleted) document ids for one project.
+
+        The deterministic rules need to tell "document was deleted" apart from "document
+        id is unknown", so both sets are read in a single pass.
+        """
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT document_id, status FROM documents WHERE project_id = ?",
+                (project_id,),
+            ).fetchall()
+        active = {
+            str(row["document_id"])
+            for row in rows
+            if str(row["status"]) != DocumentStatus.DELETED.value
+        }
+        deleted = {
+            str(row["document_id"])
+            for row in rows
+            if str(row["status"]) == DocumentStatus.DELETED.value
+        }
+        return frozenset(active), frozenset(deleted)
 
     def list_response_matrix_items(
         self,
@@ -645,14 +767,14 @@ class DocumentRepository:
     ) -> list[ResponseMatrixItem]:
         with self._connect() as connection:
             rows = connection.execute(
-                """SELECT rm.payload_json FROM response_matrix_items rm
+                """SELECT rm.payload_json, rm.version FROM response_matrix_items rm
                 JOIN requirement_items ri ON ri.requirement_id = rm.requirement_id
                 JOIN documents d ON d.document_id = ri.document_id
                 WHERE rm.project_id = ? AND d.status != ?
-                ORDER BY rm.updated_at, rm.matrix_item_id""",
+                ORDER BY rm.created_at, rm.matrix_item_id""",
                 (project_id, DocumentStatus.DELETED.value),
             ).fetchall()
-        items = [ResponseMatrixItem.model_validate(json.loads(row["payload_json"])) for row in rows]
+        items = [_response_matrix_item_from_row(row) for row in rows]
         return [
             item
             for item in items
@@ -665,13 +787,13 @@ class DocumentRepository:
     ) -> ResponseMatrixItem | None:
         with self._connect() as connection:
             row = connection.execute(
-                """SELECT rm.payload_json FROM response_matrix_items rm
+                """SELECT rm.payload_json, rm.version FROM response_matrix_items rm
                 JOIN requirement_items ri ON ri.requirement_id = rm.requirement_id
                 JOIN documents d ON d.document_id = ri.document_id
                 WHERE rm.project_id = ? AND rm.matrix_item_id = ? AND d.status != ?""",
                 (project_id, matrix_item_id, DocumentStatus.DELETED.value),
             ).fetchone()
-        return ResponseMatrixItem.model_validate(json.loads(row["payload_json"])) if row else None
+        return _response_matrix_item_from_row(row) if row is not None else None
 
     def get_requirement_run_by_run_id(
         self,
@@ -1994,6 +2116,15 @@ class DocumentRepository:
         """
         document_scope = "document_id IN (SELECT document_id FROM documents WHERE project_id = ?)"
         with self._connect() as connection:
+            response_matrix_reviews = connection.execute(
+                "DELETE FROM response_matrix_reviews WHERE project_id = ?", (project_id,)
+            ).rowcount
+            response_matrix_items = connection.execute(
+                "DELETE FROM response_matrix_items WHERE project_id = ?", (project_id,)
+            ).rowcount
+            requirement_items = connection.execute(
+                "DELETE FROM requirement_items WHERE project_id = ?", (project_id,)
+            ).rowcount
             tables = connection.execute(
                 f"DELETE FROM document_tables WHERE {document_scope}", (project_id,)
             ).rowcount
@@ -2023,6 +2154,9 @@ class DocumentRepository:
             "ocr_tasks": ocr_tasks,
             "requirement_runs": requirement_runs,
             "scoring_runs": scoring_runs,
+            "requirement_items": requirement_items,
+            "response_matrix_items": response_matrix_items,
+            "response_matrix_reviews": response_matrix_reviews,
         }
 
     def _connect(self) -> sqlite3.Connection:
@@ -2220,6 +2354,27 @@ def _json_payload(value: dict[str, object] | None) -> str | None:
     if value is None:
         return None
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def _response_matrix_item_from_row(row: sqlite3.Row) -> ResponseMatrixItem:
+    # The version column is authoritative: it is the value the conditional update fences
+    # on, so a payload written by an older schema never contradicts it.
+    item = ResponseMatrixItem.model_validate(json.loads(row["payload_json"]))
+    return item.model_copy(update={"version": int(row["version"])})
+
+
+def _response_matrix_review_from_row(row: sqlite3.Row) -> ResponseMatrixReviewRecord:
+    return ResponseMatrixReviewRecord(
+        review_id=row["review_id"],
+        project_id=row["project_id"],
+        matrix_item_id=row["matrix_item_id"],
+        previous_status=RequirementReviewStatus(row["previous_status"]),
+        new_status=RequirementReviewStatus(row["new_status"]),
+        reviewer_id=row["reviewer_id"],
+        review_comment=row["review_comment"],
+        request_id=row["request_id"],
+        created_at=row["created_at"],
+    )
 
 
 def _bounding_box_from_json(value: str | None) -> BoundingBox | None:

@@ -353,7 +353,7 @@ def test_archived_events_stay_project_scoped(tmp_path: Path) -> None:
 
 
 def test_client_supplied_actor_is_never_trusted(tmp_path: Path) -> None:
-    """There is no authentication layer, so a client cannot name the actor."""
+    """Client-supplied actor fields cannot override the authenticated identity."""
     app = _app(tmp_path)
     with TestClient(app) as client:
         project_id = _create_project(client, name="Retention Actor Case")
@@ -366,7 +366,7 @@ def test_client_supplied_actor_is_never_trusted(tmp_path: Path) -> None:
         events = _audit_events(client, project_id)
 
     actors = {event["actor"] for event in events}
-    assert actors == {AUDIT_ACTOR_UNAUTHENTICATED}
+    assert actors == {"local-development-user"}
 
 
 def test_maintenance_command_refuses_without_a_configured_window(

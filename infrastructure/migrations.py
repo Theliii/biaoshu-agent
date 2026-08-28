@@ -7,7 +7,7 @@ from pathlib import Path
 
 from domain.document import OcrTaskStatus, RequirementRunStatus, ScoringRunStatus
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 16
 
 LEGACY_LEASE_OWNER = "legacy"
 
@@ -182,6 +182,7 @@ CREATE TABLE IF NOT EXISTS response_matrix_items (
     project_id TEXT NOT NULL,
     requirement_id TEXT NOT NULL REFERENCES requirement_items(requirement_id) ON DELETE CASCADE,
     payload_json TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(project_id, requirement_id)
@@ -189,6 +190,27 @@ CREATE TABLE IF NOT EXISTS response_matrix_items (
 
 CREATE INDEX IF NOT EXISTS idx_response_matrix_project
 ON response_matrix_items(project_id, updated_at DESC, matrix_item_id DESC);
+
+-- Append-only review history for response matrix items. Rows record who moved an item
+-- between review states and why, and are never updated or deleted, so a rejected or
+-- reopened decision stays auditable. Only ids, states, the reviewer identity, the
+-- request id and the reviewer's own comment are stored: no document text, no provider
+-- output.
+CREATE TABLE IF NOT EXISTS response_matrix_reviews (
+    review_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    matrix_item_id TEXT NOT NULL
+        REFERENCES response_matrix_items(matrix_item_id) ON DELETE CASCADE,
+    previous_status TEXT NOT NULL,
+    new_status TEXT NOT NULL,
+    reviewer_id TEXT NOT NULL,
+    review_comment TEXT,
+    request_id TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_response_matrix_reviews_item
+ON response_matrix_reviews(project_id, matrix_item_id, created_at DESC);
 
 -- Audit trail for export approval decisions and project deletions. The table has no
 -- foreign key to projects on purpose: a project delete purges every row the project
@@ -237,6 +259,96 @@ CREATE TABLE IF NOT EXISTS audit_events_archive (
 
 CREATE INDEX IF NOT EXISTS idx_audit_events_archive_project
 ON audit_events_archive(project_id, created_at DESC, event_id DESC);
+CREATE TABLE IF NOT EXISTS users (
+    user_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS project_members (
+    project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (project_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_project_members_user ON project_members(user_id, project_id);
+CREATE INDEX IF NOT EXISTS idx_project_members_project ON project_members(project_id, role);
+CREATE TABLE IF NOT EXISTS export_runs (
+    export_run_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    export_type TEXT NOT NULL,
+    export_mode TEXT NOT NULL,
+    status TEXT NOT NULL,
+    requested_by TEXT NOT NULL,
+    idempotency_key TEXT,
+    snapshot_version TEXT NOT NULL,
+    snapshot_json TEXT NOT NULL,
+    artifact_id TEXT,
+    safe_error_code TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    completed_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_export_runs_idempotency
+ON export_runs(project_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_export_runs_project
+ON export_runs(project_id, status, created_at DESC);
+CREATE TABLE IF NOT EXISTS export_artifacts (
+    artifact_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    export_run_id TEXT NOT NULL REFERENCES export_runs(export_run_id) ON DELETE CASCADE,
+    file_name TEXT NOT NULL,
+    media_type TEXT NOT NULL,
+    storage_key TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    scan_status TEXT NOT NULL DEFAULT 'NOT_SCANNED',
+    scanner_name TEXT,
+    scanner_version TEXT,
+    scan_started_at TEXT,
+    scan_completed_at TEXT,
+    scan_error_code TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    expires_at TEXT
+);
+CREATE TABLE IF NOT EXISTS task_runs (
+    task_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    task_type TEXT NOT NULL,
+    status TEXT NOT NULL,
+    requested_by TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    provider_name TEXT,
+    provider_operation TEXT,
+    input_snapshot_id TEXT,
+    input_hash TEXT NOT NULL,
+    request_fingerprint TEXT NOT NULL,
+    execution_context_json TEXT NOT NULL DEFAULT '{}',
+    execution_context_hash TEXT NOT NULL,
+    checkpoint_json TEXT NOT NULL DEFAULT '{}',
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    next_retry_at TEXT,
+    started_at TEXT,
+    heartbeat_at TEXT,
+    lease_owner TEXT,
+    lease_expires_at TEXT,
+    lease_version INTEGER NOT NULL DEFAULT 0,
+    completed_at TEXT,
+    failed_at TEXT,
+    error_code TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(project_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS idx_task_runs_ready
+ON task_runs(status, next_retry_at, created_at);
+CREATE INDEX IF NOT EXISTS idx_task_runs_project
+ON task_runs(project_id, created_at DESC, task_id DESC);
 """
 
 
@@ -258,11 +370,73 @@ def migrate_database(db_path: Path) -> int:
             running_status=ScoringRunStatus.RUNNING.value,
         )
         _ensure_ocr_task_columns(connection)
+        _ensure_response_matrix_version_column(connection)
+        _ensure_artifact_scan_columns(connection)
+        _ensure_task_run_columns(connection)
         connection.execute(
             "INSERT OR IGNORE INTO schema_migrations(version) VALUES (?)",
             (SCHEMA_VERSION,),
         )
     return SCHEMA_VERSION
+
+
+_ARTIFACT_SCAN_COLUMNS = (
+    ("scan_status", "TEXT NOT NULL DEFAULT 'NOT_SCANNED'"),
+    ("scanner_name", "TEXT"),
+    ("scanner_version", "TEXT"),
+    ("scan_started_at", "TEXT"),
+    ("scan_completed_at", "TEXT"),
+    ("scan_error_code", "TEXT"),
+)
+
+
+def _ensure_artifact_scan_columns(connection: sqlite3.Connection) -> None:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(export_artifacts)")}
+    for column_name, column_type in _ARTIFACT_SCAN_COLUMNS:
+        if column_name not in columns:
+            connection.execute(
+                f"ALTER TABLE export_artifacts ADD COLUMN {column_name} {column_type}"
+            )
+
+
+_TASK_RUN_COLUMNS = (
+    ("request_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+    ("execution_context_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("execution_context_hash", "TEXT NOT NULL DEFAULT ''"),
+    ("lease_owner", "TEXT"),
+    ("lease_expires_at", "TEXT"),
+    ("lease_version", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+
+def _ensure_task_run_columns(connection: sqlite3.Connection) -> None:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(task_runs)")}
+    for column_name, column_type in _TASK_RUN_COLUMNS:
+        if column_name not in columns:
+            connection.execute(f"ALTER TABLE task_runs ADD COLUMN {column_name} {column_type}")
+    connection.execute(
+        """
+        UPDATE task_runs
+        SET request_fingerprint = CASE
+                WHEN request_fingerprint = '' THEN lower(hex(randomblob(32)))
+                ELSE request_fingerprint
+            END,
+            execution_context_hash = CASE
+                WHEN execution_context_hash = '' THEN lower(hex(randomblob(32)))
+                ELSE execution_context_hash
+            END
+        WHERE request_fingerprint = '' OR execution_context_hash = ''
+        """
+    )
+    connection.execute(
+        """
+        UPDATE task_runs
+        SET lease_owner = COALESCE(lease_owner, ?),
+            lease_expires_at = COALESCE(lease_expires_at, datetime('now'))
+        WHERE status = 'RUNNING'
+        """,
+        (LEGACY_LEASE_OWNER,),
+    )
 
 
 def _ensure_requirement_run_created_sequence(connection: sqlite3.Connection) -> None:
@@ -358,3 +532,20 @@ def _ensure_ocr_task_columns(connection: sqlite3.Connection) -> None:
         """,
         (LEGACY_LEASE_OWNER, OcrTaskStatus.RUNNING.value),
     )
+
+
+def _ensure_response_matrix_version_column(connection: sqlite3.Connection) -> None:
+    """Add the optimistic-lock column to databases created before schema version 11.
+
+    Rows written before the column existed have no version, so they are adopted at 1:
+    the first conditional update then has a token to compare against instead of
+    silently overwriting a concurrent review decision.
+    """
+    columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(response_matrix_items)").fetchall()
+    }
+    if "version" not in columns:
+        connection.execute(
+            "ALTER TABLE response_matrix_items ADD COLUMN version INTEGER NOT NULL DEFAULT 1"
+        )
+    connection.execute("UPDATE response_matrix_items SET version = 1 WHERE version IS NULL")

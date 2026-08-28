@@ -3,6 +3,13 @@
 from .document_parser import DocumentParserError, LocalDocumentParserProvider
 from .embedding import LocalHashEmbeddingProvider
 from .fake import FakeOCRProvider, FakeOCRRequest, FakeOCRResponse
+from .fake_contract import (
+    FakeEmbeddingContractProvider,
+    FakeLLMContractProvider,
+    FakeOCRContractProvider,
+    FakeProviderBehavior,
+    FakeProviderRegistry,
+)
 from .interfaces import (
     DocumentParserProvider,
     EmbeddingProvider,
@@ -27,6 +34,12 @@ from .ocr_adapter import (
     OCRRecognitionRequest,
     build_ocr_provider_from_environment,
 )
+from .requirement_llm import (
+    DETERMINISTIC_REQUIREMENT_PROVIDER_ENDPOINT,
+    DETERMINISTIC_REQUIREMENT_PROVIDER_NAME,
+    DeterministicRequirementLLMProvider,
+    build_requirement_llm_provider_from_environment,
+)
 from .scoring_llm import (
     DETERMINISTIC_SCORING_PROVIDER_ENDPOINT,
     DETERMINISTIC_SCORING_PROVIDER_NAME,
@@ -35,8 +48,11 @@ from .scoring_llm import (
 )
 
 __all__ = [
+    "DETERMINISTIC_REQUIREMENT_PROVIDER_ENDPOINT",
+    "DETERMINISTIC_REQUIREMENT_PROVIDER_NAME",
     "DETERMINISTIC_SCORING_PROVIDER_ENDPOINT",
     "DETERMINISTIC_SCORING_PROVIDER_NAME",
+    "DeterministicRequirementLLMProvider",
     "DeterministicScoringLLMProvider",
     "DocumentParserError",
     "DocumentParserProvider",
@@ -46,6 +62,11 @@ __all__ = [
     "FakeOCRProvider",
     "FakeOCRRequest",
     "FakeOCRResponse",
+    "FakeEmbeddingContractProvider",
+    "FakeLLMContractProvider",
+    "FakeOCRContractProvider",
+    "FakeProviderBehavior",
+    "FakeProviderRegistry",
     "HttpOCRProviderAdapter",
     "KeywordSearchProvider",
     "LLMProvider",
@@ -62,6 +83,7 @@ __all__ = [
     "ProviderRegistry",
     "ProviderTimeoutError",
     "build_ocr_provider_from_environment",
+    "build_requirement_llm_provider_from_environment",
     "build_scoring_llm_provider_from_environment",
     "VectorIndexNotConfiguredError",
     "VectorStoreProvider",

@@ -19,6 +19,9 @@ export type ScoringResultItemStatus = 'valid' | 'needs_review';
 export type RequirementReviewStatus = 'DRAFT' | 'NEEDS_REVIEW' | 'APPROVED' | 'REJECTED';
 export type MatrixResponseStatus = 'DRAFT' | 'PASS' | 'FAIL' | 'NEEDS_REVIEW';
 export type RetrievalMethod = 'keyword' | 'vector' | 'hybrid';
+export type ExportType = 'PROJECT_JSON' | 'RESPONSE_MATRIX_XLSX' | 'REVIEW_REPORT_DOCX';
+export type ExportMode = 'FINAL' | 'DRAFT';
+export type ExportRunStatus = 'PENDING' | 'GENERATING' | 'COMPLETED' | 'FAILED' | 'EXPIRED';
 
 export interface HealthResponse {
   status: 'ok';
@@ -56,6 +59,52 @@ export interface ProjectRecord {
 export interface ProjectListResponse {
   projects: ProjectRecord[];
   total: number;
+}
+
+export interface ExportRun {
+  export_run_id: string;
+  project_id: string;
+  export_type: ExportType;
+  export_mode: ExportMode;
+  status: ExportRunStatus;
+  requested_by: string;
+  snapshot_version: string;
+  artifact_id: string | null;
+  safe_error_code: string | null;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+  file_name?: string;
+  media_type?: string;
+  size_bytes?: number;
+  sha256?: string;
+  scan_status?: 'NOT_SCANNED' | 'SCANNING' | 'CLEAN' | 'INFECTED' | 'SCAN_FAILED' | 'SCAN_UNAVAILABLE';
+  scanner_name?: string | null;
+  scanner_version?: string | null;
+  scan_error_code?: string | null;
+}
+
+export interface ExportRunListResponse {
+  project_id: string;
+  export_runs: ExportRun[];
+  total: number;
+}
+
+export interface ProjectPermissionsResponse {
+  project_id: string;
+  role: string | null;
+  permissions: string[];
+}
+
+export interface ExportReconciliationResponse {
+  project_id: string;
+  checked: number;
+  expired: number;
+  missing: number;
+  orphaned: number;
+  hash_mismatch: number;
+  cleaned: number;
+  failed: number;
 }
 
 export interface AuditEvent {
@@ -316,6 +365,21 @@ export interface RequirementItem {
   review_status: RequirementReviewStatus;
 }
 
+export type RuleStatus = 'PASS' | 'FAIL' | 'NEEDS_REVIEW' | 'NOT_APPLICABLE';
+
+export type RuleCode =
+  | 'mandatory_response_required'
+  | 'evidence_required'
+  | 'technical_parameter_complete'
+  | 'deleted_source_invalid'
+  | 'unsupported_claim_requires_review';
+
+export interface RuleResult {
+  rule_code: RuleCode;
+  status: RuleStatus;
+  message: string;
+}
+
 export interface ResponseMatrixItem {
   matrix_item_id: string;
   project_id: string;
@@ -324,6 +388,48 @@ export interface ResponseMatrixItem {
   response_status: MatrixResponseStatus;
   evidence: EvidenceReference[];
   validation_status: MatrixResponseStatus;
-  validation_messages: string[];
+  rule_results: RuleResult[];
   review_status: RequirementReviewStatus;
+  review_comment: string | null;
+  reviewer_id: string | null;
+  version: number;
+}
+
+export interface ResponseMatrixReviewRecord {
+  review_id: string;
+  project_id: string;
+  matrix_item_id: string;
+  previous_status: RequirementReviewStatus;
+  new_status: RequirementReviewStatus;
+  reviewer_id: string;
+  review_comment: string | null;
+  request_id: string;
+  created_at: string | null;
+}
+
+export interface ResponseMatrixListResponse {
+  project_id: string;
+  items: ResponseMatrixItem[];
+  total: number;
+}
+
+export interface ResponseMatrixValidationResponse {
+  project_id: string;
+  matrix_item_id: string;
+  validation_status: MatrixResponseStatus;
+  rule_results: RuleResult[];
+  version: number;
+}
+
+export interface ResponseMatrixReviewHistoryResponse {
+  project_id: string;
+  matrix_item_id: string;
+  reviews: ResponseMatrixReviewRecord[];
+  total: number;
+}
+
+export interface EvidenceSelection {
+  document_id: string;
+  page_number: number;
+  block_id: string;
 }

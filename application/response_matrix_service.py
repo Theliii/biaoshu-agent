@@ -2,17 +2,60 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from uuid import uuid4
 
 from domain import (
+    AUDIT_ACTOR_UNAUTHENTICATED,
     EvidenceReference,
     MatrixResponseStatus,
     RequirementItemRecord,
     RequirementReviewStatus,
     ResponseMatrixItem,
+    ResponseMatrixReviewRecord,
+    RuleEvaluationContext,
+    RuleResult,
+    aggregate_rule_status,
+    derive_requirement_attributes,
+    evaluate_response_rules,
+    validate_review_transition,
 )
 from infrastructure.document_repository import DocumentRepository
+
+REQUIREMENT_TITLE_MAX_LENGTH = 120
+EVIDENCE_QUOTE_MAX_LENGTH = 400
+
+# No authentication layer exists in this repository yet, so a reviewer identity cannot be
+# derived from the request. Reviews are attributed to this explicit placeholder instead of
+# an invented user, and README.md records that a production deployment must add real
+# authentication and authorization before the review trail means anything.
+REVIEWER_ID_UNAUTHENTICATED = AUDIT_ACTOR_UNAUTHENTICATED
+
+
+class ResponseMatrixItemNotFoundError(LookupError):
+    """Raised when a matrix item does not exist inside the requested project."""
+
+
+class EvidenceSourceNotFoundError(ValueError):
+    """Raised when a selected evidence block does not exist in the project."""
+
+
+class ReviewNotAllowedError(ValueError):
+    """Raised when a review decision is blocked by the current item state."""
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceSelection:
+    """A caller-selected source block, resolved against the project's own blocks.
+
+    Only the locator is accepted from the caller. The quote is read from the stored
+    block, so a request cannot attach a fabricated quote to a real block id.
+    """
+
+    document_id: str
+    page_number: int
+    block_id: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,47 +72,32 @@ class ResponseMatrixService:
         for raw in raw_items:
             if not isinstance(raw, dict):
                 raise ValueError("requirement item must be an object")
-            refs = raw.get("source_refs", [])
-            item = RequirementItemRecord(
-                requirement_id=str(raw.get("requirement_id", f"req_{uuid4().hex}")),
-                project_id=project_id,
-                requirement_run_id=run_id,
-                document_id=document_id,
-                requirement_type=str(raw["requirement_type"]),
-                title=str(raw["requirement_text"])[:120],
-                normalized_text=str(raw["requirement_text"]),
-                mandatory=bool(raw.get("mandatory", False)),
-                category=str(raw.get("category")) if raw.get("category") else None,
-                parameter_name=(
-                    str(raw.get("parameter_name")) if raw.get("parameter_name") else None
-                ),
-                expected_value=raw.get("expected_value"),
-                operator=str(raw.get("operator")) if raw.get("operator") else None,
-                unit=str(raw.get("unit")) if raw.get("unit") else None,
-                evidence=[EvidenceReference.model_validate(ref) for ref in refs],
-                confidence=float(raw.get("confidence", 0)),
-                review_status=(
-                    RequirementReviewStatus.NEEDS_REVIEW
-                    if raw.get("needs_review")
-                    else RequirementReviewStatus.DRAFT
-                ),
+            items.append(
+                self._requirement_record(
+                    raw=raw,
+                    project_id=project_id,
+                    run_id=run_id,
+                    document_id=document_id,
+                )
             )
-            items.append(item)
         return self.repository.replace_requirement_items(
             project_id=project_id, requirement_run_id=run_id, document_id=document_id, items=items
         )
 
     def create_matrix(self, *, project_id: str) -> list[ResponseMatrixItem]:
-        result = []
+        """Create a matrix row per requirement, leaving existing rows untouched."""
+        existing = {
+            item.requirement_id: item
+            for item in self.repository.list_response_matrix_items(project_id=project_id)
+        }
+        result: list[ResponseMatrixItem] = []
         for requirement in self.repository.list_requirement_items(project_id=project_id):
-            existing = self.repository.list_response_matrix_items(project_id=project_id)
-            current = next(
-                (item for item in existing if item.requirement_id == requirement.requirement_id),
-                None,
-            )
+            current = existing.get(requirement.requirement_id)
+            if current is not None:
+                result.append(current)
+                continue
             result.append(
-                current
-                or self.repository.upsert_response_matrix_item(
+                self.repository.insert_response_matrix_item_if_absent(
                     ResponseMatrixItem(
                         matrix_item_id=f"matrix_{uuid4().hex}",
                         project_id=project_id,
@@ -79,52 +107,219 @@ class ResponseMatrixService:
             )
         return result
 
-    def update_item(
-        self,
-        *,
-        project_id: str,
-        matrix_item_id: str,
-        response_text: str | None = None,
-        review_status: RequirementReviewStatus | None = None,
-    ) -> ResponseMatrixItem:
+    def get_item(self, *, project_id: str, matrix_item_id: str) -> ResponseMatrixItem:
         item = self.repository.get_response_matrix_item(
             project_id=project_id, matrix_item_id=matrix_item_id
         )
         if item is None:
-            raise LookupError("response matrix item was not found")
-        changes = {}
+            raise ResponseMatrixItemNotFoundError("response matrix item was not found")
+        return item
+
+    def update_response(
+        self,
+        *,
+        project_id: str,
+        matrix_item_id: str,
+        expected_version: int,
+        response_text: str | None = None,
+        evidence: Sequence[EvidenceSelection] | None = None,
+    ) -> ResponseMatrixItem:
+        """Edit the authoring fields of one item.
+
+        ``requirement_id`` and ``project_id`` are never taken from the caller, and
+        evidence is re-resolved from stored blocks, so an edit cannot re-point an item at
+        another requirement or another project's source text.
+        """
+        item = self.get_item(project_id=project_id, matrix_item_id=matrix_item_id)
+        changes: dict[str, object] = {}
         if response_text is not None:
             changes["response_text"] = response_text.strip()
-        if review_status is not None:
-            if review_status is RequirementReviewStatus.APPROVED and not item.response_text.strip():
-                raise ValueError("empty response cannot be approved")
-            changes["review_status"] = review_status
-        return self.repository.upsert_response_matrix_item(item.model_copy(update=changes))
+        if evidence is not None:
+            changes["evidence"] = self._resolve_evidence(project_id=project_id, selections=evidence)
+        if changes:
+            # Any authoring change invalidates the previous verdict: rules must run again
+            # before the item can be reviewed.
+            changes["validation_status"] = MatrixResponseStatus.DRAFT
+            changes["rule_results"] = []
+        return self.repository.update_response_matrix_item(
+            item.model_copy(update=changes), expected_version=expected_version
+        )
 
     def validate(self, *, project_id: str) -> list[ResponseMatrixItem]:
-        results = []
+        """Re-run every deterministic rule for the project's matrix.
+
+        The write is skipped when the verdict is unchanged, so repeated validation is
+        idempotent down to the optimistic-lock version.
+        """
         requirements = {
-            item.requirement_id: item
-            for item in self.repository.list_requirement_items(project_id=project_id)
+            requirement.requirement_id: requirement
+            for requirement in self.repository.list_requirement_items(project_id=project_id)
         }
+        active, deleted = self.repository.list_document_ids_by_status(project_id=project_id)
+        context = RuleEvaluationContext(
+            active_document_ids=active,
+            deleted_document_ids=deleted,
+        )
+        results: list[ResponseMatrixItem] = []
         for item in self.repository.list_response_matrix_items(project_id=project_id):
-            requirement = requirements[item.requirement_id]
-            messages: list[str] = []
-            if requirement.mandatory and not item.response_text.strip():
-                messages.append("mandatory requirement has no response")
-            if item.response_text.strip() and not item.evidence:
-                messages.append("response has no evidence")
-            status = MatrixResponseStatus.PASS if not messages else MatrixResponseStatus.FAIL
-            if item.response_text.strip() and not item.evidence:
-                status = MatrixResponseStatus.NEEDS_REVIEW
+            requirement = requirements.get(item.requirement_id)
+            if requirement is None:
+                continue
+            rule_results = list(
+                evaluate_response_rules(requirement=requirement, item=item, context=context)
+            )
+            status = aggregate_rule_status(rule_results)
+            if item.rule_results == rule_results and item.validation_status is status:
+                results.append(item)
+                continue
             results.append(
-                self.repository.upsert_response_matrix_item(
+                self.repository.update_response_matrix_item(
                     item.model_copy(
-                        update={
-                            "validation_status": status,
-                            "validation_messages": messages,
-                        }
-                    )
+                        update={"rule_results": rule_results, "validation_status": status}
+                    ),
+                    expected_version=item.version,
                 )
             )
         return results
+
+    def validation_of(self, *, project_id: str, matrix_item_id: str) -> list[RuleResult]:
+        item = self.get_item(project_id=project_id, matrix_item_id=matrix_item_id)
+        return list(item.rule_results)
+
+    def review(
+        self,
+        *,
+        project_id: str,
+        matrix_item_id: str,
+        review_status: RequirementReviewStatus,
+        expected_version: int,
+        request_id: str,
+        review_comment: str | None = None,
+        reviewer_id: str,
+    ) -> tuple[ResponseMatrixItem, ResponseMatrixReviewRecord]:
+        item = self.get_item(project_id=project_id, matrix_item_id=matrix_item_id)
+        previous = item.review_status
+        validate_review_transition(previous=previous, new=review_status)
+        if review_status is RequirementReviewStatus.APPROVED:
+            self._guard_approval(item)
+        comment = _normalize_comment(review_comment)
+        updated = self.repository.update_response_matrix_item(
+            item.model_copy(
+                update={
+                    "review_status": review_status,
+                    "review_comment": comment,
+                    "reviewer_id": reviewer_id,
+                }
+            ),
+            expected_version=expected_version,
+        )
+        record = self.repository.insert_response_matrix_review(
+            ResponseMatrixReviewRecord(
+                review_id=f"review_{uuid4().hex}",
+                project_id=project_id,
+                matrix_item_id=matrix_item_id,
+                previous_status=previous,
+                new_status=review_status,
+                reviewer_id=reviewer_id,
+                review_comment=comment,
+                request_id=request_id,
+            )
+        )
+        return updated, record
+
+    def list_review_history(
+        self, *, project_id: str, matrix_item_id: str
+    ) -> list[ResponseMatrixReviewRecord]:
+        self.get_item(project_id=project_id, matrix_item_id=matrix_item_id)
+        return self.repository.list_response_matrix_reviews(
+            project_id=project_id, matrix_item_id=matrix_item_id
+        )
+
+    def _guard_approval(self, item: ResponseMatrixItem) -> None:
+        if not item.response_text.strip():
+            raise ReviewNotAllowedError("an empty response cannot be approved")
+        if item.validation_status is MatrixResponseStatus.DRAFT:
+            raise ReviewNotAllowedError("rule validation must run before approval")
+        if item.validation_status is MatrixResponseStatus.FAIL:
+            raise ReviewNotAllowedError("an item that fails rule validation cannot be approved")
+
+    def _requirement_record(
+        self,
+        *,
+        raw: dict[str, object],
+        project_id: str,
+        run_id: str,
+        document_id: str,
+    ) -> RequirementItemRecord:
+        text = str(raw["requirement_text"])
+        derived = derive_requirement_attributes(text)
+        refs = raw.get("source_refs", [])
+        if not isinstance(refs, list):
+            raise ValueError("source_refs must be a list")
+        evidence = [EvidenceReference.model_validate(ref) for ref in refs]
+        if any(reference.document_id != document_id for reference in evidence):
+            raise ValueError("requirement evidence references a foreign document")
+        return RequirementItemRecord(
+            requirement_id=str(raw.get("requirement_id", f"req_{uuid4().hex}")),
+            project_id=project_id,
+            requirement_run_id=run_id,
+            document_id=document_id,
+            requirement_type=str(raw["requirement_type"]),
+            title=text[:REQUIREMENT_TITLE_MAX_LENGTH],
+            normalized_text=text,
+            mandatory=derived.mandatory,
+            parameter_name=derived.parameter_name,
+            expected_value=derived.expected_value,
+            operator=derived.operator,
+            unit=derived.unit,
+            evidence=evidence,
+            confidence=float(str(raw.get("confidence", 0))),
+            review_status=(
+                RequirementReviewStatus.NEEDS_REVIEW
+                if raw.get("needs_review")
+                else RequirementReviewStatus.DRAFT
+            ),
+        )
+
+    def _resolve_evidence(
+        self, *, project_id: str, selections: Sequence[EvidenceSelection]
+    ) -> list[EvidenceReference]:
+        resolved: list[EvidenceReference] = []
+        for selection in selections:
+            block = self.repository.get_block(
+                project_id=project_id,
+                document_id=selection.document_id,
+                page_number=selection.page_number,
+                block_id=selection.block_id,
+            )
+            if block is None or not block.text.strip():
+                raise EvidenceSourceNotFoundError(
+                    "evidence source block was not found in this project"
+                )
+            resolved.append(
+                EvidenceReference(
+                    document_id=block.document_id,
+                    page_number=block.page_number,
+                    block_id=block.block_id,
+                    quote=block.text.strip()[:EVIDENCE_QUOTE_MAX_LENGTH],
+                )
+            )
+        return resolved
+
+
+def _normalize_comment(value: str | None) -> str | None:
+    if value is None:
+        return None
+    comment = value.strip()
+    return comment or None
+
+
+__all__ = [
+    "EVIDENCE_QUOTE_MAX_LENGTH",
+    "REVIEWER_ID_UNAUTHENTICATED",
+    "EvidenceSelection",
+    "EvidenceSourceNotFoundError",
+    "ResponseMatrixItemNotFoundError",
+    "ResponseMatrixService",
+    "ReviewNotAllowedError",
+]

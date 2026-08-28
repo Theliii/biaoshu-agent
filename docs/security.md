@@ -17,6 +17,15 @@
 - Redis、Celery、LangGraph checkpoint 只传对象 ID，不传整份文档。
 - PRIVATE 模式下发现外部依赖必须拒绝执行，不能只提示告警。
 
+### 2.1 异步任务与 Provider Contract
+
+- TaskRun 在创建时保存请求指纹和不可变 `ExecutionContext` 摘要；重试、恢复不会根据当前环境重建历史上下文。
+- `lease_owner`、`lease_expires_at` 和 `lease_version` 由 SQLite 事务保护。只有当前 owner/version 可以 heartbeat 或写回结果，迟到的旧 Worker 只能失败退出。
+- 超时、临时 Provider 故障只按服务端有限 backoff 重试；永久错误、策略拒绝、非法输入和取消不重试。
+- checkpoint 只允许保存结构化最小元数据和对象 ID，不保存原始 prompt、文档正文、token、secret 或完整 Provider 响应。
+- OCR、LLM、Embedding fake ContractProvider 只用于 development/test，默认不访问网络；PRIVATE 生产不能装配 fake Provider。
+- 当前 in-process Worker 不是分布式可靠调度器。租约 fencing 只能阻止迟到写回，不能把线程强行杀死，也不提供 exactly-once 外部副作用保证。
+
 ## 3. 需求冲突与风险点
 
 ### 3.1 PUBLIC_DEMO
@@ -179,7 +188,7 @@
 - 不导出 `storage_path`、`lease_owner`、`execution_context_json`、密钥或堆栈；OCR 任务只导出 `task_id`、`document_id`、`source_parse_task_id`、状态、尝试次数、`error_code`、`retryable` 与 provider 名称版本。
 - 空项目导出 200，返回结构完整、列表为空、计数为 0 的制品，而不是 404 或空响应体。
 - 未知项目或已删除项目导出返回结构化 404 `PROJECT_NOT_FOUND`。
-- 当前只提供 JSON 制品；`docs/roadmap.md` Phase 4 的 Word / Excel 导出仍未实现。
+- 旧接口继续提供 JSON 制品；新的 ExportRun 流程提供快照 JSON、四工作表响应矩阵 XLSX 和基于同一快照的 REVIEW_REPORT_DOCX 审核报告。DOCX 只用于辅助分析，不是最终投标文件。
 
 ### 10.4 导出审批
 
@@ -190,7 +199,7 @@
 - 非法配置在启动期失败：口令短于 16 个字符、带首尾空白或含不可打印字符时，`create_deployment_app` 抛 `ExportApprovalConfigError`，应用不会带着被静默忽略的配置启动。
 - 拒绝返回结构化 403，`code` 取 `PolicyErrorCode`：缺审批是 `EXPORT_APPROVAL_REQUIRED`，策略为 `DISABLED` 时是 `EXPORT_DISABLED`。拒绝发生在序列化之前，因此不产生任何部分制品，响应也没有 `Content-Disposition`。
 - 审批口令只出现在请求头，不写日志、不写审计 `detail`、不回响应体、不进前端 localStorage。审计只记录 `approval_policy`、`approval_presented`、`approval_configured` 和 `denial_code`。
-- 限制：仓库没有认证与用户体系，所以这里是部署级预共享口令，不是按人审批，也没有审批单据和二次确认。真正的人工审批流要先引入认证与 actor 身份。
+- 该口令仍是部署级预共享审批条件，不是审批单据或二次确认；操作者身份由认证后的 `AuthPrincipal` 独立提供。
 - 空项目、已删除文档排除、项目隔离和 JSON 契约在审批接入后保持不变：审批只决定是否放行，不改变制品范围。
 
 ### 10.5 删除与导出审计
@@ -202,9 +211,20 @@
 - `audit_events` 故意不建到 `projects` 的外键，也不在 `purge_project_data` 的清理范围内：删除审计必须比它描述的项目活得更久。这与 AGENTS.md 第 11 节「可删除审计索引对象」一致——被清理的是项目的审计索引对象，不是删除动作本身的记录。
 - 写入失败按操作危险度区分处置：项目删除先预留 `STARTED` 事件，写不进去就抛 `ProjectAuditUnavailableError`，路由返回结构化 503 `AUDIT_UNAVAILABLE`，一行都不清理；导出是只读操作，审计写失败只记 warning 并继续，且不会把拒绝变成放行。清理已发生后补写结果失败同样只记 warning，此时拒绝已无意义。
 - 读取入口 `GET /v1/projects/{project_id}/audit-events`：`project_id` 恒在 WHERE 条件里，跨项目读不到彼此记录；该路由不要求项目仍存在，否则删除审计在删除后就不可读；未知 `project_id` 返回空列表，不泄漏项目是否存在；单次最多 200 条。
-- `actor` 目前是固定占位符 `unauthenticated-api-client`：没有认证层时，与其伪造用户身份，不如显式记录「调用方未认证」。按 `actor` 查询的能力已在仓库层实现，接入认证后可直接使用。
+- `actor` 来自服务端认证后的 `AuthPrincipal`；客户端提交的 actor 或用户 ID 不被采纳。
 
-### 10.6 审计保留与归档
+### 10.6 ExportRun 文件安全
+
+- 创建、列表、查询和下载均要求 `project.export`，非成员和跨项目资源使用统一不可见边界。
+- `snapshot_json` 只在服务端持久化，普通 API 不返回；快照只包含受控业务字段和证据定位，不包含 token、Provider 原始响应、ExecutionContext 或绝对路径。
+- 同一项目下相同 `Idempotency-Key` 和相同参数返回原运行；参数不同返回 `EXPORT_IDEMPOTENCY_CONFLICT`。
+- 本地制品使用临时文件和原子替换发布，失败运行清除 artifact 行并记录安全错误码；下载按数据库 storage key 限定到项目目录并复核 SHA-256。
+- XLSX 对以 `= + - @` 开头的文本加文本前缀，避免公式注入；不含宏。DRAFT 在元数据和响应矩阵中显示“内部草稿，非投标承诺”。
+- 本地制品默认 `expires_at` 为创建后 7 天；过期下载被拒绝并将关联运行标记为 `EXPIRED`。`POST /v1/projects/{project_id}/export-artifacts:reconcile` 只在受控项目导出根目录内扫描，清理过期和孤立文件，并识别缺失、项目不一致、越界路径和哈希不匹配。
+- 下载和 reconciliation 均要求 `project.export`，非成员仍使用项目不可见边界；返回只包含安全错误码和统计，不返回本地路径、storage key 或文件内容。
+- 本地文件系统和显式 reconciliation 不是生产对象存储、备份或灾备机制；生产仍需内网对象存储、恶意文件扫描、加密、保留策略、定时调度、备份和告警。
+
+### 10.7 审计保留与归档
 
 审计不做删除，只做搬迁。归档表 `audit_events_archive` 在 schema 版本 9 引入，列与 `audit_events` 相同并多一个 `archived_at`。
 
@@ -218,13 +238,13 @@
 - 归档内容与热表完全一致，因此同样受 `validate_audit_detail` 约束：没有正文、prompt、密钥、绝对路径、traceback 或执行上下文。
 - 执行入口是显式维护命令 `python -m cli.audit_retention`（`--data-dir` / `--retention-days` / `--batch-size` / `--dry-run`），与 `cli.migrate` 同形。仓库没有调度器、cron 或后台任务框架，这里也不假装有：需要周期执行时由部署方的调度器调用该命令。命令输出只有计数与设置项的一行 JSON。
 
-### 10.7 按 actor 查询与认证的现状结论
+### 10.8 按 actor 查询与认证的现状结论
 
-仓库仍然没有认证层、用户上下文或请求身份来源（无 session、无 token 校验、无 `Depends` 鉴权）。因此：
+仓库已具备认证主体、开发/必需认证模式和项目成员授权。因此：
 
-- 审计的 `actor` 只支持固定值 `unauthenticated-api-client`，按人查询未实现。
-- 客户端提交的 `actor`（查询参数或自定义请求头）一律不被采纳。删除与导出路由不读这类字段，写入的 `actor` 恒为上述占位符，测试 `test_client_supplied_actor_is_never_trusted` 固定这一行为。把一个可伪造的字段当身份，比记「未认证」更危险。
-- 仓库层的 `list_events(actor=...)` 过滤能力已就绪，但在引入可信身份来源、权限边界与跨项目访问控制之前不对外暴露为查询入口。
+- 审计 actor 由服务端认证上下文确定，客户端提交的 actor、用户 ID 或自定义身份头一律不被采纳。
+- 仓库层支持按 actor 过滤；公开查询入口仍受项目可见性和审计权限约束。
+- 生产部署仍需接入组织的 OIDC/JWT 身份源；开发模式固定本地身份不能视为生产认证。
 
 
 ## 11. 失败即拒绝的场景
@@ -256,3 +276,24 @@
 3. 再接入上传、对象存储、OCR 和解析的内网适配层。
 4. 再接入 LangGraph 与 Agent。
 5. 最后做导出、审计和删除。
+
+## 14. 生产制品存储边界
+
+导出制品统一通过 `ArtifactStorageProvider` 访问。应用层负责项目权限、认证主体、导出状态、快照和审计；Provider 只负责对象读写、删除、元数据和预签名 URL。
+
+- storage key 只允许项目隔离的相对路径，禁止绝对路径、`..` 组件和符号链接逃逸。
+- 本地 Provider 使用临时文件、`fsync` 和原子替换；写入失败会清理临时对象。
+- S3 Provider 不生成永久公开 URL。下载必须先完成服务端项目归属、`project.export`、状态、过期、大小和 SHA-256 校验，再返回短时预签名地址。
+- S3 endpoint 纳入 `RuntimeSecurityConfig`，PRIVATE 只允许经过网络 allowlist 的内网 endpoint。
+- 对象存储凭据只从 Secret 注入，不进入数据库、审计、错误响应或日志。
+- reconciliation 和项目删除按项目列举并清理对象，异常对象或 hash 不一致对象不可下载。
+
+### 10.9 制品安全扫描与运维治理
+
+- ExportArtifact 默认处于 `NOT_SCANNED`，只有真实扫描结果为 `CLEAN` 才能下载。
+- `INFECTED`、`SCAN_FAILED`、`SCAN_UNAVAILABLE` 和 `SCANNING` 均 fail closed。
+- Noop scanner 仅允许显式 development/test 的 PUBLIC_DEMO local 配置；PRIVATE、
+  生产 local 和 S3 必须配置真实扫描器，否则启动失败。
+- 自动维护任务按项目执行过期对象删除、缺失对象标记、哈希校验和孤立对象清理。
+- 运维 reconciliation 与指标接口仍经过认证中间件；接口不接收客户端扫描结果，
+  不保存原始病毒报告全文，也不返回制品正文。

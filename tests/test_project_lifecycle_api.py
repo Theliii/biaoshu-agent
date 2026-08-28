@@ -134,6 +134,13 @@ def _row_counts(db_path: Path, project_id: str) -> dict[str, int]:
         "ocr_tasks": "SELECT COUNT(*) FROM ocr_tasks WHERE project_id = ?",
         "requirement_runs": "SELECT COUNT(*) FROM requirement_runs WHERE project_id = ?",
         "scoring_runs": "SELECT COUNT(*) FROM scoring_runs WHERE project_id = ?",
+        "requirement_items": "SELECT COUNT(*) FROM requirement_items WHERE project_id = ?",
+        "response_matrix_items": (
+            "SELECT COUNT(*) FROM response_matrix_items WHERE project_id = ?"
+        ),
+        "response_matrix_reviews": (
+            "SELECT COUNT(*) FROM response_matrix_reviews WHERE project_id = ?"
+        ),
         "blocks": (
             "SELECT COUNT(*) FROM document_blocks WHERE document_id IN "
             "(SELECT document_id FROM documents WHERE project_id = ?)"
@@ -294,6 +301,9 @@ def test_project_delete_purges_every_associated_row_and_the_originals(tmp_path: 
         "ocr_tasks": before["ocr_tasks"],
         "requirement_runs": before["requirement_runs"],
         "scoring_runs": before["scoring_runs"],
+        "requirement_items": before["requirement_items"],
+        "response_matrix_items": before["response_matrix_items"],
+        "response_matrix_reviews": before["response_matrix_reviews"],
     }
 
     # Nothing survives in the database and the originals are gone from disk.

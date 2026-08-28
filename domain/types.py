@@ -25,6 +25,7 @@ class ProviderKind(StrEnum):
     OBJECT_STORAGE = "OBJECT_STORAGE"
     VECTOR_STORE = "VECTOR_STORE"
     TRACE = "TRACE"
+    IDENTITY = "IDENTITY"
 
 
 class NetworkEgressPolicy(StrEnum):

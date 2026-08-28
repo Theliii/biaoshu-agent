@@ -45,3 +45,27 @@ def test_private_deployment_rejects_non_allowlisted_http_provider(tmp_path: Path
 
     codes = {violation.code.value for violation in exc_info.value.violations}
     assert "PRIVATE_ENDPOINT_NOT_ALLOWED" in codes
+
+
+def test_production_local_storage_requires_real_artifact_scanner(tmp_path: Path) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_ENVIRONMENT": "production",
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+    }
+
+    with pytest.raises(RuntimeError, match="ARTIFACT_SCANNER=clamav"):
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+
+def test_s3_storage_requires_real_artifact_scanner(tmp_path: Path) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_ARTIFACT_STORAGE": "s3",
+        "BID_AGENT_S3_BUCKET": "artifacts",
+        "BID_AGENT_S3_REGION": "cn-north-1",
+    }
+
+    with pytest.raises(RuntimeError, match="ARTIFACT_SCANNER=clamav"):
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)

@@ -9,6 +9,15 @@ from .audit import (
     AuditResult,
     validate_audit_detail,
 )
+from .authorization import (
+    ANONYMOUS_PRINCIPAL,
+    ROLE_PERMISSIONS,
+    AuthenticationMethod,
+    AuthPrincipal,
+    Permission,
+    ProjectRole,
+    permissions_for_role,
+)
 from .context import (
     ExecutionContext,
     PolicyAuditMetadata,
@@ -50,14 +59,33 @@ from .document import (
     ScoringRunStatus,
     ScoringRunView,
 )
+from .export import ExportMode, ExportRunStatus, ExportType
 from .policy_engine import PolicyDecision, PolicyEngine, PolicyError, PolicyViolationError
 from .project import ProjectCreateInput, ProjectRecord, ProjectStatus
+from .provider_contract import ContractProvider, ProviderCallContext, ProviderContractError
+from .requirement_rules import (
+    MIN_VERIFIABLE_RESPONSE_LENGTH,
+    DerivedRequirementAttributes,
+    RuleEvaluationContext,
+    aggregate_rule_status,
+    derive_requirement_attributes,
+    evaluate_response_rules,
+    rule_results_for_codes,
+)
 from .requirements import (
+    REVIEW_COMMENT_MAX_LENGTH,
+    REVIEW_TRANSITIONS,
     EvidenceReference,
+    InvalidReviewTransitionError,
     MatrixResponseStatus,
     RequirementItemRecord,
     RequirementReviewStatus,
     ResponseMatrixItem,
+    ResponseMatrixReviewRecord,
+    RuleCode,
+    RuleResult,
+    RuleStatus,
+    validate_review_transition,
 )
 from .retrieval import (
     RetrievalCandidate,
@@ -65,6 +93,7 @@ from .retrieval import (
     RetrievalQuery,
     RetrievalResult,
 )
+from .task_run import ProviderFailureClass, TaskRunStatus, TaskType
 from .types import (
     DataLevel,
     DeploymentMode,
@@ -83,6 +112,13 @@ __all__ = [
     "AuditAction",
     "AuditDetail",
     "AuditEventRecord",
+    "ANONYMOUS_PRINCIPAL",
+    "ROLE_PERMISSIONS",
+    "AuthPrincipal",
+    "AuthenticationMethod",
+    "Permission",
+    "ProjectRole",
+    "permissions_for_role",
     "AuditResult",
     "BoundingBox",
     "DataLevel",
@@ -97,6 +133,12 @@ __all__ = [
     "OcrTaskStatus",
     "OcrTaskView",
     "ExecutionContext",
+    "ContractProvider",
+    "ProviderCallContext",
+    "ProviderContractError",
+    "ExportMode",
+    "ExportRunStatus",
+    "ExportType",
     "ExportApprovalPolicy",
     "NetworkEgressPolicy",
     "ParseDocumentRequest",
@@ -135,6 +177,21 @@ __all__ = [
     "RequirementItemRecord",
     "RequirementReviewStatus",
     "ResponseMatrixItem",
+    "ResponseMatrixReviewRecord",
+    "REVIEW_COMMENT_MAX_LENGTH",
+    "REVIEW_TRANSITIONS",
+    "MIN_VERIFIABLE_RESPONSE_LENGTH",
+    "DerivedRequirementAttributes",
+    "InvalidReviewTransitionError",
+    "RuleCode",
+    "RuleEvaluationContext",
+    "RuleResult",
+    "RuleStatus",
+    "aggregate_rule_status",
+    "derive_requirement_attributes",
+    "evaluate_response_rules",
+    "rule_results_for_codes",
+    "validate_review_transition",
     "ProviderKind",
     "RetentionPolicy",
     "RetrievalCandidate",
@@ -142,6 +199,9 @@ __all__ = [
     "RetrievalQuery",
     "RetrievalResult",
     "TracingPolicy",
+    "ProviderFailureClass",
+    "TaskRunStatus",
+    "TaskType",
     "execution_context_from_json",
     "execution_context_to_json",
     "validate_audit_detail",
