@@ -1,15 +1,15 @@
 # 标书agent
 
-面向政企招投标场景的 Python + TypeScript 工程。当前仓库已经完成了一个可本地运行的“安全边界 + 文档解析 + 检索/评分局部闭环 + React 工作台”版本：后端提供 FastAPI 路由、项目/文档/OCR/检索/评分/导出/审计接口，前端提供本地工作台用于项目管理、文档上传、OCR 任务、搜索、评分、导出和审计查看。
+面向政企招投标场景的 Python + TypeScript 工程。当前仓库已经完成了一个可本地运行的“安全边界 + 文档解析 + 检索/评分/需求/技术参数局部闭环 + React 工作台”版本：后端提供 FastAPI 路由，前端提供本地工作台用于项目管理、文档上传、OCR 任务、搜索、评分、导出和审计查看。
 
-这仍然不是完整产品。仓库目前聚焦后端核心链路和安全边界，真实 LLM/OCR/Embedding/Reranker/ObjectStorage/VectorStore/Trace Provider、技术参数抽取和生产级 OIDC/JWT 仍需要继续推进。
+这仍然不是完整产品。仓库已经包含若干 Provider 适配器、认证/授权骨架和本地/部署两套启动入口，但真实生产环境里的 LLM/OCR/Embedding/Reranker/ObjectStorage/VectorStore/Trace Provider 组合、密钥管理和生产级治理仍需要按部署环境继续配置和硬化。
 
 ## 项目进度总览
 
 - Phase 0 安全与骨架：已完成。`PolicyEngine`、不可变 `ExecutionContext`、启动期安全校验、审计、删除基础链路已经落地。
 - Phase 1 文档解析闭环：已完成。公开/合成文档上传、本地 PDF/DOCX 解析、blocks/tables 落库、OCR 任务状态机和本地 worker 已可用。
-- Phase 2 核心分析 Agent：部分完成。评分项抽取和需求项抽取已有实现，技术参数抽取和完整分析编排还没形成完整产品链路。
-- Phase 3 规则校验与 Review：部分完成。响应矩阵、确定性规则校验和人工审核状态机（含审核历史、乐观锁）已落地，ReviewAgent 和生产级认证授权仍待补齐。
+- Phase 2 核心分析 Agent：部分完成。评分项抽取、需求项抽取、技术参数抽取和项目级 AnalysisRun 编排已有实现；跨文档、多材料的完整产品链路仍待补齐。
+- Phase 3 规则校验与 Review：部分完成。响应矩阵、确定性规则校验、人工审核状态机（含审核历史、乐观锁）和 ReviewAgent 已落地，生产级认证授权仍待补齐。
 - Phase 4 导出与恢复：部分完成。项目 JSON、响应矩阵 XLSX、审核报告 DOCX、不可变快照、导出运行、权限下载、审计、7 天本地制品过期和 reconciliation 已实现；对象存储和完整 checkpoint 恢复仍未完成。
 
 ## 当前能力
@@ -20,31 +20,35 @@
   - FastAPI 启动入口：`api.main:app`
   - 统一错误响应：`code`、`message`、`request_id`、可选 `details`
   - HTTP request id 透传：`x-request-id`
-  - 项目、文档、OCR、检索、评分运行、导出和审计的 REST 路由
+  - 项目、文档、OCR、检索、评分运行、需求运行、技术参数、AnalysisRun、导出和审计的 REST 路由
 - `domain/`
   - `DataLevel`、`DeploymentMode`、`ProviderKind` 等基础枚举
   - 不可变 `ExecutionContext`
   - 确定性 `PolicyEngine`
   - 评分结果、证据引用和状态约束
-  - 需求项、响应矩阵、确定性规则引擎和审核状态机
+  - 技术参数运行记录、技术参数项、AnalysisRun 阶段记录和证据引用
+  - 需求项、响应矩阵、确定性规则引擎、审核状态机和 ReviewAgent 建议记录
 - `application/`
   - 项目创建、导出审批、删除和审计
   - 文件上传前校验
   - 文档上传、解析、删除
   - 项目级关键词检索与混合检索编排
   - 评分抽取服务、幂等和 lease 恢复逻辑
+  - 技术参数抽取服务、幂等、lease 恢复、结构化持久化和证据校验
   - 需求项抽取服务与响应矩阵、规则校验、人工审核编排
+  - 项目级 AnalysisRun 编排，用于串联需求抽取、技术参数抽取、响应矩阵初始化和规则校验
   - OCR task 的 lease claim / takeover / fencing 和 DB-backed polling worker
 - `providers/`
   - LLM 抽象和 Fake Provider
   - 确定性离线需求抽取 Provider
+  - 确定性离线技术参数抽取 Provider
   - 本地文档解析 Provider
   - OCR HTTP Adapter 和 Fake Provider
   - 测试用 Fake Parser
 - `infrastructure/`
   - SQLite 持久化
   - 项目隔离查询
-  - 文档、解析块、表格、任务、需求运行、需求项、响应矩阵、审核历史和评分运行记录
+  - 文档、解析块、表格、任务、需求运行、需求项、技术参数运行、技术参数项、AnalysisRun、响应矩阵、审核历史和评分运行记录
 - `workflow/`
   - 评分项抽取节点
   - 节点级安全校验
@@ -63,20 +67,30 @@
   - 文档解析与结构化入库
   - 检索服务
   - 评分抽取
+  - 技术参数 HTTP 创建、查询、持久化、幂等、未配置和跨项目隔离
+  - AnalysisRun 成功编排、阶段失败、幂等、跨项目隔离、未配置 Provider 和恢复边界
   - 需求规则、审核状态流转、审核并发冲突
   - HTTP 全链路、安全边界、幂等和错误响应
 
 ## HTTP 接口
 
-当前最小后端注册以下路由：
+当前后端注册了以下常用路由（非完整清单）：
 
 - `GET /health`
 - `GET /ready`
+- `GET /v1/auth/session`
 - `POST /v1/projects`
+- `GET /v1/projects`
 - `GET /v1/projects/{project_id}`
+- `GET /v1/projects/{project_id}/permissions`
+- `GET /v1/projects/{project_id}/members`
+- `PUT /v1/projects/{project_id}/members`
+- `DELETE /v1/projects/{project_id}`
 - `POST /v1/projects/{project_id}/documents`
+- `GET /v1/projects/{project_id}/documents`
 - `POST /v1/documents/{document_id}/parse`
 - `POST /v1/documents/{document_id}/ocr-tasks`
+- `GET /v1/ocr-tasks/{task_id}`
 - `POST /v1/ocr-tasks/{task_id}:start`
 - `POST /v1/ocr-tasks/{task_id}:complete`
 - `POST /v1/ocr-tasks/{task_id}:retry`
@@ -90,6 +104,11 @@
 - `POST /v1/projects/{project_id}/requirement-runs`
 - `GET /v1/requirement-runs/{run_id}`
 - `GET /v1/projects/{project_id}/requirements`
+- `POST /v1/projects/{project_id}/technical-parameter-runs`
+- `GET /v1/technical-parameter-runs/{run_id}`
+- `GET /v1/projects/{project_id}/technical-parameters`
+- `POST /v1/projects/{project_id}/analysis-runs`
+- `GET /v1/analysis-runs/{run_id}`
 - `POST /v1/projects/{project_id}/response-matrix`
 - `GET /v1/projects/{project_id}/response-matrix`
 - `PATCH /v1/response-matrix/{matrix_item_id}`
@@ -97,13 +116,25 @@
 - `GET /v1/response-matrix/{matrix_item_id}/validation`
 - `POST /v1/response-matrix/{matrix_item_id}:review`
 - `GET /v1/response-matrix/{matrix_item_id}/review-history`
+- `POST /v1/projects/{project_id}/review-agent-runs`
+- `GET /v1/review-agent-runs/{run_id}`
+- `GET /v1/projects/{project_id}/review-suggestions`
+- `GET /v1/projects/{project_id}/export`
+- `POST /v1/projects/{project_id}/export-runs`
+- `GET /v1/projects/{project_id}/export-runs`
+- `GET /v1/export-runs/{export_run_id}`
+- `GET /v1/export-artifacts/{artifact_id}/download`
+- `POST /v1/projects/{project_id}/export-artifacts:reconcile`
+- `POST /v1/operations/artifacts:reconcile`
+- `GET /v1/operations/artifacts/metrics`
+- `GET /v1/projects/{project_id}/audit-events`
 - `POST /v1/projects/{project_id}/tasks`
 - `GET /v1/projects/{project_id}/tasks`
 - `GET /v1/projects/{project_id}/tasks/{task_id}`
 - `POST /v1/projects/{project_id}/tasks/{task_id}:cancel`
 - `POST /v1/projects/{project_id}/tasks/{task_id}:recover`
 
-路由层只负责参数校验、项目/文档/OCR run 归属查找、`ExecutionContext` 构建、service 调用和响应包装。检索、评分、证据校验、数据策略和幂等逻辑复用 `DocumentApi`、`application/` 和 `domain/` 中的现有实现。
+路由层只负责参数校验、项目/文档/OCR run/抽取 run/AnalysisRun 归属查找、`ExecutionContext` 构建、service 调用和响应包装。检索、评分、技术参数、AnalysisRun、证据校验、数据策略和幂等逻辑复用 `DocumentApi`、`application/` 和 `domain/` 中的现有实现。
 
 ## 快速开始
 
@@ -129,14 +160,26 @@ python3 -m pip install -e ".[dev]"
 uvicorn api.main:app --reload
 ```
 
-`api.main:app` 默认不装配任何真实 LLM Provider。需求项抽取需要显式打开确定性离线 Provider：
+`api.main:app` 是本地开发入口，默认只装配固定的 fake OCR provider。需求项抽取和技术参数抽取需要显式打开确定性离线 Provider：
 
 ```bash
 export BID_AGENT_REQUIREMENT_PROVIDER_KIND=fake
+export BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND=fake
 uvicorn api.main:app --reload
 ```
 
-未设置该变量时，需求抽取和矩阵相关路由返回统一的结构化 503（`REQUIREMENT_SERVICE_UNAVAILABLE` / `RESPONSE_MATRIX_SERVICE_UNAVAILABLE`），不会出现 None service、未捕获异常或 traceback 泄漏。取值只允许 `fake`、`none` 或不设置；`http` / `vendor` 目前会在启动期直接失败，`PRIVATE` 模式下 `fake` 会被 `api.launch` 拒绝。
+未设置对应变量时，需求抽取、技术参数抽取和矩阵相关路由返回统一的结构化 503（`REQUIREMENT_SERVICE_UNAVAILABLE` / `TECHNICAL_PARAMETER_SERVICE_UNAVAILABLE` / `RESPONSE_MATRIX_SERVICE_UNAVAILABLE`），不会出现 None service、未捕获异常或 traceback 泄漏。AnalysisRun 会复用这些服务；如果某个子阶段缺少 Provider/Service，父运行只持久化安全的阶段失败码和失败文案。取值只允许 `fake`、`none` 或不设置；`http` / `vendor` 目前会在启动期直接失败，`PRIVATE` 模式下 `fake` 会被 `api.launch` 拒绝。
+
+如果要启动更完整的部署配置，并让 OCR、评分、需求抽取和技术参数抽取都按环境变量装配，使用：
+
+```bash
+export BID_AGENT_DEPLOYMENT_MODE=PUBLIC_DEMO
+export BID_AGENT_OCR_PROVIDER_KIND=fake
+export BID_AGENT_REQUIREMENT_PROVIDER_KIND=fake
+export BID_AGENT_SCORING_PROVIDER_KIND=fake
+export BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND=fake
+uvicorn api.launch:create_deployment_app --factory --host 127.0.0.1 --port 8000
+```
 
 ### 启动前端工作台
 
@@ -149,14 +192,6 @@ npm run dev
 前端开发服务器默认监听 `http://127.0.0.1:5173`，并代理后端到 `http://127.0.0.1:8000`。如果后端不在本机 8000 端口运行，可以通过 `VITE_API_BASE_URL` 覆盖基础地址。
 
 默认数据目录为当前工作目录下的 `.bid-agent-data/`。测试中通常通过 `create_app(data_dir=...)` 注入临时目录和临时 SQLite，避免依赖固定开发机路径。
-
-如果要走部署入口和启动期安全校验，使用：
-
-```bash
-export BID_AGENT_DEPLOYMENT_MODE=PUBLIC_DEMO
-export BID_AGENT_OCR_PROVIDER_KIND=fake
-uvicorn api.launch:create_deployment_app --factory --host 127.0.0.1 --port 8000
-```
 
 部署和探针口径见 `docs/deployment.md`。
 
@@ -261,7 +296,7 @@ curl "http://127.0.0.1:8000/v1/documents/{document_id}/tables?project_id={projec
 curl -X DELETE "http://127.0.0.1:8000/v1/documents/{document_id}?project_id={project_id}"
 ```
 
-删除会清理解析块、表格、解析任务、需求运行和评分运行，并将文档标记为 deleted。后续 HTTP 查询不应再暴露已删除内容。
+删除会清理解析块、表格、解析任务、需求运行、评分运行、技术参数运行和 AnalysisRun，并将文档标记为 deleted。后续 HTTP 查询不应再暴露已删除内容。
 
 ### 项目级关键词检索
 
@@ -274,6 +309,8 @@ curl -X POST http://127.0.0.1:8000/v1/projects/{project_id}/search \
 当前 HTTP 路径只暴露基于已解析 blocks 的项目级关键词检索。向量检索和混合检索的服务编排存在于应用层，但 HTTP 最小闭环不配置真实 Embedding 或 VectorStore。
 
 ### OCR Provider
+
+OCR 的环境变量装配只对 `api.launch:create_deployment_app` 生效；`api.main:app` 本地入口固定使用 fake OCR provider。
 
 OCR 现在支持显式 provider 装配：
 
@@ -288,7 +325,7 @@ OCR 执行日志只记录 `task_id`、`project_id`、`provider`、`attempt`、`d
 
 ### 评分运行
 
-评分 HTTP 接口复用 `DocumentApi.extract_scoring(...)` 和 `DocumentApi.get_scoring_result(...)`，并要求应用已注入 `ScoringExtractionService`。默认 `api.main:app` 不配置真实 LLM provider，因此生产化评分配置仍需后续补齐。
+评分 HTTP 接口复用 `DocumentApi.extract_scoring(...)` 和 `DocumentApi.get_scoring_result(...)`，并要求应用已注入 `ScoringExtractionService`。默认 `api.main:app` 不配置评分 provider，因此这些路由会返回结构化 503；要在本地跑通评分示例，请使用上面的 `api.launch:create_deployment_app` 启动方式并显式设置 `BID_AGENT_SCORING_PROVIDER_KIND=fake` 或接入真实 provider。
 
 创建评分运行：
 
@@ -306,6 +343,28 @@ curl "http://127.0.0.1:8000/v1/scoring-runs/{run_id}?project_id={project_id}"
 ```
 
 `GET /v1/scoring-runs/{run_id}` 会从持久化记录反查真实项目归属；如果客户端传入不匹配的 `project_id`，返回统一 404，不暴露跨项目数据。
+
+### 技术参数抽取
+
+技术参数抽取要求已装配 technical parameter provider（见上文 `BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND`）。请求体只能选择已解析文档和执行预算，不能传 provider、model、prompt version、data level 或 network policy。
+
+创建技术参数抽取运行：
+
+```bash
+curl -X POST http://127.0.0.1:8000/v1/projects/{project_id}/technical-parameter-runs \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: tech-param-run-key" \
+  -d '{"document_id":"{document_id}","timeout_seconds":30,"max_retries":0}'
+```
+
+查询运行和项目级技术参数：
+
+```bash
+curl "http://127.0.0.1:8000/v1/technical-parameter-runs/{run_id}?project_id={project_id}"
+curl "http://127.0.0.1:8000/v1/projects/{project_id}/technical-parameters"
+```
+
+`POST /v1/projects/{project_id}/technical-parameter-runs` 会先读取当前项目下的 parsed blocks/tables，再调用技术参数抽取服务；未解析文档返回 400 `DOCUMENT_PARSE_REQUIRED`，未配置服务返回 503 `TECHNICAL_PARAMETER_SERVICE_UNAVAILABLE`。模型输出必须通过结构化 schema、source ref 和 quote 校验；最终写入 `technical_parameter_runs` / `technical_parameter_items` 和返回给客户端的 quote 会由后端从解析结果重新读取，不信任客户端或模型提交的正文片段。`GET /v1/technical-parameter-runs/{run_id}` 会反查真实项目归属；传入不匹配的 `project_id` 时返回统一 404 `TECHNICAL_PARAMETER_RUN_NOT_FOUND`。
 
 ### 需求项抽取、响应矩阵与人工审核
 
@@ -354,7 +413,7 @@ curl "http://127.0.0.1:8000/v1/response-matrix/{matrix_item_id}/review-history?p
 - `deleted_source_invalid`
 - `unsupported_claim_requires_review`
 
-不确定结论一律落到 `NEEDS_REVIEW`，不会自动 `PASS`；若一条矩阵项没有任何规则给出 `PASS`（例如全部 `NOT_APPLICABLE`），聚合结果仍是 `NEEDS_REVIEW`。重复调用 `:validate` 在结论未变时不写库，`version` 不会漂移。
+响应矩阵项会在可确定唯一匹配时关联 `requirement_id` 与 `technical_parameter_id`。`technical_parameter_complete` 会同时检查必填响应文本、响应证据、已关联技术参数的值/单位/关键约束完整性、证据文档生命周期和不支持的承诺；不确定结论一律落到 `NEEDS_REVIEW`，不会自动 `PASS`。若一条矩阵项没有任何规则给出 `PASS`（例如全部 `NOT_APPLICABLE`），聚合结果仍是 `NEEDS_REVIEW`。重复调用 `:validate` 在结论未变时不写库，`version` 不会漂移。
 
 审核状态机只允许以下流转，其它组合返回 409 `INVALID_REVIEW_TRANSITION`：
 
@@ -364,9 +423,32 @@ curl "http://127.0.0.1:8000/v1/response-matrix/{matrix_item_id}/review-history?p
 - `REJECTED -> DRAFT`
 - `APPROVED -> NEEDS_REVIEW`
 
-`APPROVED` 还有额外硬性前置：响应文本不能为空、必须已经跑过规则校验、且校验结果不能是 `FAIL`，否则返回 409 `REVIEW_NOT_ALLOWED`。审核写入和响应编辑都基于 `expected_version` 做条件更新，版本过期返回 409 `RESPONSE_MATRIX_VERSION_CONFLICT`，避免并发覆盖。每次审核动作都会在 `response_matrix_reviews` 留下 `project_id`、`matrix_item_id`、`previous_status`、`new_status`、`reviewer_id`、`review_comment`、`request_id` 和 `created_at`。
+`APPROVED` 还有额外硬性前置：响应文本不能为空、必须已经跑过规则校验、且校验结果必须是 `PASS`，否则返回 409 `REVIEW_NOT_ALLOWED`。审核写入和响应编辑都基于 `expected_version` 做条件更新，版本过期返回 409 `RESPONSE_MATRIX_VERSION_CONFLICT`，避免并发覆盖。每次审核动作都会在 `response_matrix_reviews` 留下 `project_id`、`matrix_item_id`、`previous_status`、`new_status`、`reviewer_id`、`review_comment`、`request_id` 和 `created_at`。
 
-当前仓库没有用户身份系统，`reviewer_id` 使用显式占位身份 `unauthenticated-api-client`。生产环境必须先补齐认证授权，把真实审核人身份写入审核历史，否则审核记录不具备可追责性。
+默认本地开发入口使用开发身份；部署入口支持认证/授权配置和 OIDC/JWT。`reviewer_id` 在未接入真实身份时会落到占位主体 `unauthenticated-api-client`。生产环境必须先补齐认证授权，把真实审核人身份写入审核历史，否则审核记录不具备可追责性。
+
+### 项目级 AnalysisRun 编排
+
+AnalysisRun 是项目/文档作用域的同步编排入口，用于按固定顺序串联需求项抽取、技术参数抽取、响应矩阵初始化和确定性规则校验。请求体只能选择已解析的 `document_id`、`timeout_seconds` 和 `max_retries`，不能传 provider、model、prompt version、data level 或 network policy。
+
+创建项目级分析运行：
+
+```bash
+curl -X POST http://127.0.0.1:8000/v1/projects/{project_id}/analysis-runs \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: analysis-run-key" \
+  -d '{"document_id":"{document_id}","timeout_seconds":30,"max_retries":0}'
+```
+
+查询分析运行：
+
+```bash
+curl "http://127.0.0.1:8000/v1/analysis-runs/{run_id}?project_id={project_id}"
+```
+
+父运行状态为 `pending`、`running`、`completed` 或 `failed`。阶段固定为 `REQUIREMENT_EXTRACTION`、`TECHNICAL_PARAMETER_EXTRACTION`、`RESPONSE_MATRIX_INITIALIZATION`、`VALIDATION`，阶段状态为 `PENDING`、`RUNNING`、`SUCCEEDED`、`FAILED` 或 `SKIPPED`。每个阶段只记录子运行 ID、矩阵/校验数量和安全错误码/文案，不保存文档正文、prompt、Provider 原始响应或 traceback。
+
+幂等范围是 `project_id + run_project_analysis + Idempotency-Key`。同键同请求返回原运行；同键不同请求返回稳定冲突错误。父运行会给需求抽取和技术参数抽取派生内部子幂等键，恢复或重试时复用已有子运行，不重复覆盖已完成结果。未解析文档会把需求阶段标记为 `FAILED` 并跳过后续阶段；跨项目查询 `GET /v1/analysis-runs/{run_id}?project_id=...` 返回统一 404 `ANALYSIS_RUN_NOT_FOUND`。
 
 ## 安全边界
 
@@ -379,7 +461,7 @@ curl "http://127.0.0.1:8000/v1/response-matrix/{matrix_item_id}/review-history?p
 - 文档本地绝对存储路径不出现在 HTTP 响应中。
 - 错误响应不返回 SQLite traceback、完整正文、完整 prompt、Provider 原始响应或敏感配置。
 - 跨项目访问统一按不存在处理，避免通过错误差异泄露资源归属。
-- 未解析文档不会产生检索候选，也不会产生伪造评分证据。
+- 未解析文档不会产生检索候选，也不会产生伪造评分或技术参数证据。
 
 ## 测试与验收
 
@@ -396,9 +478,13 @@ python -m mypy .
 
 ```bash
 cd frontend
+npm run typecheck
+npm run build
 npm run lint
 npm run test
 ```
+
+`npm run lint` 目前与 `npm run typecheck` 等价，都是 `tsc -p tsconfig.json --noEmit`。
 
 如果本机只提供 `python3`，使用：
 
@@ -436,11 +522,28 @@ python -m cli.evaluate \
   --output-dir reports/evaluation
 ```
 
+## 运维命令
+
+- 数据库迁移：
+
+```bash
+python -m cli.migrate
+```
+
+- 审计归档与保留清理：
+
+```bash
+python -m cli.audit_retention --dry-run
+python -m cli.audit_retention
+```
+
+`cli.audit_retention` 不会删除审计记录，只会把过期事件移入归档表，`GET /v1/projects/{project_id}/audit-events` 仍可读取。
+
 ## 目录说明
 
 - `api/`：FastAPI 路由和 `DocumentApi` façade
-- `application/`：用例编排、校验、解析、检索、评分服务
-- `domain/`：领域模型、策略、上下文、检索结果、评分结果
+- `application/`：用例编排、校验、解析、检索、评分和技术参数服务
+- `domain/`：领域模型、策略、上下文、检索结果、评分结果、技术参数记录
 - `providers/`：外部能力抽象接口和本地/Fake 实现
 - `infrastructure/`：SQLite 仓库和迁移
 - `workflow/`：评分工作流节点
@@ -450,8 +553,8 @@ python -m cli.evaluate \
 
 ## 下一步推进
 
-- 真实 Provider 补齐：OCR、Embedding、Reranker、ObjectStorage、VectorStore、Trace Provider 还需要补全，并把 PRIVATE / PUBLIC_DEMO 的启动装配做完整。
-- 核心分析闭环：技术参数抽取和跨文档分析编排还没有形成完整链路。
+- 真实 Provider 补齐：OCR、技术参数 LLM、Embedding、Reranker、ObjectStorage、VectorStore、Trace Provider 还需要补全，并把 PRIVATE / PUBLIC_DEMO 的启动装配做完整。
+- 核心分析闭环：需求项、评分项和技术参数已有最小链路，跨文档分析编排还没有形成完整链路。
 - 审核流程：ReviewAgent、真实审核人身份和可恢复 checkpoint 还需要补齐。
 - 导出能力：JSON、响应矩阵 XLSX 和审核报告 DOCX 已进入统一 ExportRun 模型；DOCX 是辅助分析报告，不是最终投标文件。
 - 生产化边界：仍需 OIDC/JWT、KMS/密钥管理、恶意文件扫描、生产级对象存储和更完整的部署治理；当前 7 天过期与 reconciliation 只覆盖本地文件生命周期，不是生产灾备或调度系统。

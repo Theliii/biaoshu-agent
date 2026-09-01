@@ -1,5 +1,12 @@
 """Application-level services."""
 
+from .analysis_run_service import (
+    ANALYSIS_RECOVERY_EXHAUSTED_ERROR_CODE,
+    ANALYSIS_RECOVERY_EXHAUSTED_MESSAGE,
+    ANALYSIS_RUN_OPERATION,
+    AnalysisRunDocumentApiLike,
+    AnalysisRunService,
+)
 from .artifact_maintenance import ArtifactMaintenanceWorker
 from .artifact_security import (
     ArtifactScanResult,
@@ -99,6 +106,12 @@ from .retrieval_service import (
     RetrievalSecurityError,
     VectorRetrievalService,
 )
+from .review_agent_service import (
+    REVIEW_AGENT_OPERATION,
+    REVIEW_AGENT_RULE_VERSION,
+    ReviewAgentError,
+    ReviewAgentService,
+)
 from .scoring_service import ScoringExtractionError, ScoringExtractionService
 from .security_validation import (
     DataRetention,
@@ -117,9 +130,18 @@ from .security_validation import (
 )
 from .task_service import AsyncTaskService
 from .task_worker import TaskWorker
+from .technical_parameter_service import (
+    TECHNICAL_PARAMETER_MODEL_NAME_DEFAULT,
+    TECHNICAL_PARAMETER_PROMPT_VERSION_DEFAULT,
+    TechnicalParameterExtractionError,
+    TechnicalParameterExtractionService,
+)
 
 __all__ = [
     "AUDIT_ARCHIVE_MAX_BATCHES",
+    "ANALYSIS_RECOVERY_EXHAUSTED_ERROR_CODE",
+    "ANALYSIS_RECOVERY_EXHAUSTED_MESSAGE",
+    "ANALYSIS_RUN_OPERATION",
     "AuthConfig",
     "ArtifactScanResult",
     "ArtifactScanStatus",
@@ -129,6 +151,8 @@ __all__ = [
     "ProviderContractError",
     "TaskWorker",
     "AsyncTaskService",
+    "AnalysisRunDocumentApiLike",
+    "AnalysisRunService",
     "classify_provider_error",
     "redact_provider_log",
     "ArtifactMaintenanceWorker",
@@ -187,10 +211,14 @@ __all__ = [
     "REQUIREMENT_MODEL_NAME_DEFAULT",
     "REQUIREMENT_PROMPT_VERSION_DEFAULT",
     "REVIEWER_ID_UNAUTHENTICATED",
+    "REVIEW_AGENT_OPERATION",
+    "REVIEW_AGENT_RULE_VERSION",
     "EvidenceSelection",
     "EvidenceSourceNotFoundError",
     "ResponseMatrixItemNotFoundError",
     "ResponseMatrixService",
+    "ReviewAgentError",
+    "ReviewAgentService",
     "ReviewNotAllowedError",
     "HybridFailurePolicy",
     "HybridRetrievalConfig",
@@ -210,6 +238,10 @@ __all__ = [
     "SecurityViolation",
     "ScoringExtractionError",
     "ScoringExtractionService",
+    "TECHNICAL_PARAMETER_MODEL_NAME_DEFAULT",
+    "TECHNICAL_PARAMETER_PROMPT_VERSION_DEFAULT",
+    "TechnicalParameterExtractionError",
+    "TechnicalParameterExtractionService",
     "VectorRetrievalService",
     "build_audit_retention_config_from_environment",
     "build_export_approval_config_from_environment",

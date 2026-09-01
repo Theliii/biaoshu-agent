@@ -134,13 +134,22 @@ def _row_counts(db_path: Path, project_id: str) -> dict[str, int]:
         "ocr_tasks": "SELECT COUNT(*) FROM ocr_tasks WHERE project_id = ?",
         "requirement_runs": "SELECT COUNT(*) FROM requirement_runs WHERE project_id = ?",
         "scoring_runs": "SELECT COUNT(*) FROM scoring_runs WHERE project_id = ?",
+        "technical_parameter_runs": (
+            "SELECT COUNT(*) FROM technical_parameter_runs WHERE project_id = ?"
+        ),
+        "analysis_runs": "SELECT COUNT(*) FROM analysis_runs WHERE project_id = ?",
         "requirement_items": "SELECT COUNT(*) FROM requirement_items WHERE project_id = ?",
+        "technical_parameter_items": (
+            "SELECT COUNT(*) FROM technical_parameter_items WHERE project_id = ?"
+        ),
         "response_matrix_items": (
             "SELECT COUNT(*) FROM response_matrix_items WHERE project_id = ?"
         ),
         "response_matrix_reviews": (
             "SELECT COUNT(*) FROM response_matrix_reviews WHERE project_id = ?"
         ),
+        "review_agent_runs": ("SELECT COUNT(*) FROM review_agent_runs WHERE project_id = ?"),
+        "review_suggestions": ("SELECT COUNT(*) FROM review_suggestions WHERE project_id = ?"),
         "blocks": (
             "SELECT COUNT(*) FROM document_blocks WHERE document_id IN "
             "(SELECT document_id FROM documents WHERE project_id = ?)"
@@ -254,6 +263,43 @@ def _seed_project_with_data(client: TestClient, *, data_dir: Path, name: str) ->
         },
     )
     assert scoring.status_code == 200, scoring.json()
+    with sqlite3.connect(db_path) as connection:
+        connection.execute(
+            """
+            INSERT INTO analysis_runs(
+                run_id,
+                document_id,
+                project_id,
+                operation_name,
+                idempotency_key,
+                request_fingerprint,
+                status,
+                stages_json,
+                result_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                f"analysis-{project_id}",
+                document_id,
+                project_id,
+                "run_project_analysis",
+                f"{name}:analysis",
+                f"{name}:analysis:fingerprint",
+                "completed",
+                json.dumps(
+                    [
+                        {
+                            "stage": "REQUIREMENT_EXTRACTION",
+                            "status": "SUCCEEDED",
+                            "requirement_run_id": run_id,
+                        }
+                    ],
+                    sort_keys=True,
+                ),
+                json.dumps({"status": "completed"}, sort_keys=True),
+            ),
+        )
     return {
         "project_id": project_id,
         "document_id": document_id,
@@ -285,6 +331,7 @@ def test_project_delete_purges_every_associated_row_and_the_originals(tmp_path: 
     assert before["tables"] > 0
     assert before["ocr_tasks"] == 1
     assert before["scoring_runs"] == 1
+    assert before["analysis_runs"] == 1
     storage_dir = data_dir / "documents" / project_id
     assert storage_dir.is_dir()
 
@@ -301,9 +348,14 @@ def test_project_delete_purges_every_associated_row_and_the_originals(tmp_path: 
         "ocr_tasks": before["ocr_tasks"],
         "requirement_runs": before["requirement_runs"],
         "scoring_runs": before["scoring_runs"],
+        "technical_parameter_runs": before["technical_parameter_runs"],
+        "analysis_runs": before["analysis_runs"],
         "requirement_items": before["requirement_items"],
+        "technical_parameter_items": before["technical_parameter_items"],
         "response_matrix_items": before["response_matrix_items"],
         "response_matrix_reviews": before["response_matrix_reviews"],
+        "review_agent_runs": before["review_agent_runs"],
+        "review_suggestions": before["review_suggestions"],
     }
 
     # Nothing survives in the database and the originals are gone from disk.

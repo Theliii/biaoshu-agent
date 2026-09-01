@@ -64,7 +64,12 @@ class ProjectPurgeSummary:
     ocr_tasks: int
     requirement_runs: int
     scoring_runs: int
+    technical_parameter_runs: int
+    analysis_runs: int
+    review_agent_runs: int
+    review_suggestions: int
     requirement_items: int
+    technical_parameter_items: int
     response_matrix_items: int
     response_matrix_reviews: int
 
@@ -77,7 +82,12 @@ class ProjectPurgeSummary:
             "ocr_tasks": self.ocr_tasks,
             "requirement_runs": self.requirement_runs,
             "scoring_runs": self.scoring_runs,
+            "technical_parameter_runs": self.technical_parameter_runs,
+            "analysis_runs": self.analysis_runs,
+            "review_agent_runs": self.review_agent_runs,
+            "review_suggestions": self.review_suggestions,
             "requirement_items": self.requirement_items,
+            "technical_parameter_items": self.technical_parameter_items,
             "response_matrix_items": self.response_matrix_items,
             "response_matrix_reviews": self.response_matrix_reviews,
         }

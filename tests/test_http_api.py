@@ -23,11 +23,17 @@ from application import (
     ProviderEndpointConfig,
     RuntimeSecurityConfig,
     ScoringExtractionService,
+    TechnicalParameterExtractionService,
 )
 from domain import DataLevel, DeploymentMode, NetworkEgressPolicy, PolicyEngine, ProviderKind
 from domain.document import RequirementRunRecord, RequirementRunStatus
 from infrastructure import DocumentRepository, ProjectRepository
-from providers import FakeOCRProvider, ProviderRegistry
+from providers import (
+    DETERMINISTIC_TECHNICAL_PARAMETER_PROVIDER_ENDPOINT,
+    DeterministicTechnicalParameterLLMProvider,
+    FakeOCRProvider,
+    ProviderRegistry,
+)
 from providers.fake import FakeLLMProvider
 
 
@@ -93,16 +99,41 @@ def _scoring_service(data_dir: Path) -> ScoringExtractionService:
     )
 
 
+def _technical_parameter_service(data_dir: Path) -> TechnicalParameterExtractionService:
+    provider = DeterministicTechnicalParameterLLMProvider()
+    return TechnicalParameterExtractionService(
+        document_repository=DocumentRepository(data_dir / "app.sqlite3"),
+        provider_registry=ProviderRegistry(public_llm=provider),
+        runtime_security_config=RuntimeSecurityConfig(
+            mode=DeploymentMode.PUBLIC_DEMO,
+            providers=(
+                ProviderEndpointConfig(
+                    kind=ProviderKind.LLM,
+                    name=provider.provider_name,
+                    endpoint=DETERMINISTIC_TECHNICAL_PARAMETER_PROVIDER_ENDPOINT,
+                    deployment_scope=DeploymentScope.PUBLIC,
+                    data_retention=DataRetention.NONE,
+                    telemetry_enabled=False,
+                ),
+            ),
+            private_allowlist=NetworkAllowlist(),
+            environment={},
+        ),
+    )
+
+
 def _app(
     data_dir: Path,
     *,
     scoring_service: ScoringExtractionService | None = None,
+    technical_parameter_service: TechnicalParameterExtractionService | None = None,
     enable_ocr_worker: bool = False,
     ocr_worker_poll_interval_seconds: float = 1.0,
 ) -> FastAPI:
     return create_app(
         data_dir=data_dir,
         scoring_service=scoring_service,
+        technical_parameter_service=technical_parameter_service,
         ocr_provider=FakeOCRProvider(responses=[]),
         enable_ocr_worker=enable_ocr_worker,
         ocr_worker_poll_interval_seconds=ocr_worker_poll_interval_seconds,
@@ -399,6 +430,9 @@ def test_http_routes_are_registered(tmp_path: Path) -> None:
         ("POST", "/v1/projects/{project_id}/search"),
         ("POST", "/v1/projects/{project_id}/scoring-runs"),
         ("GET", "/v1/scoring-runs/{run_id}"),
+        ("POST", "/v1/projects/{project_id}/technical-parameter-runs"),
+        ("GET", "/v1/technical-parameter-runs/{run_id}"),
+        ("GET", "/v1/projects/{project_id}/technical-parameters"),
         ("GET", "/v1/ocr-tasks/{task_id}"),
         ("POST", "/v1/ocr-tasks/{task_id}:start"),
         ("POST", "/v1/ocr-tasks/{task_id}:complete"),
@@ -1107,6 +1141,170 @@ def test_scoring_run_http_create_get_and_project_isolation(
     )
     assert mismatch_response.status_code == 404
     assert _response_json(mismatch_response)["code"] == "SCORING_RUN_NOT_FOUND"
+
+
+def test_technical_parameter_http_create_get_list_idempotency_and_project_isolation(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    client = TestClient(
+        _app(
+            data_dir,
+            technical_parameter_service=_technical_parameter_service(data_dir),
+        )
+    )
+    project_id = _create_project(client, name="Technical parameter project")
+    other_project_id = _create_project(client, name="Other technical parameter project")
+    document = _upload_document(
+        client,
+        project_id=project_id,
+        filename="technical-parameters.docx",
+        paragraph="服务器CPU核心数不低于8核；内存容量不小于32GB。",
+        rows=[["参数", "要求"], ["并发用户数", "不低于2000人"]],
+    )
+    document_id = cast(str, document["document"]["document_id"])
+    parsed = _parse_document(client, document_id=document_id)
+    text_block_id = cast(str, parsed["parsed_document"]["blocks"][0]["block_id"])
+
+    body = {"document_id": document_id, "timeout_seconds": 30.0, "max_retries": 0}
+    create_response = client.post(
+        f"/v1/projects/{project_id}/technical-parameter-runs",
+        headers={"Idempotency-Key": "tech-param-http-key"},
+        json=body,
+    )
+    assert create_response.status_code == 200, _response_json(create_response)
+    created = _response_json(create_response)
+    run = created["technical_parameter_run"]
+    result = created["result"]
+    run_id = cast(str, run["run_id"])
+    assert run["project_id"] == project_id
+    assert run["document_id"] == document_id
+    assert run["status"] == "completed"
+    assert result["technical_parameter_run_id"] == run_id
+    assert result["status"] == "completed"
+    assert result["parameters"]
+
+    cpu_parameter = next(item for item in result["parameters"] if item["name"] == "服务器CPU核心数")
+    assert cpu_parameter["operator"] == ">="
+    assert cpu_parameter["expected_value"] == 8
+    assert cpu_parameter["unit"] == "核"
+    assert cpu_parameter["category"] == "capacity"
+    assert cpu_parameter["source_refs"] == [
+        {
+            "document_id": document_id,
+            "page_number": 1,
+            "block_id": text_block_id,
+            "quote": "服务器CPU核心数不低于8核；内存容量不小于32GB。",
+        }
+    ]
+
+    replay_response = client.post(
+        f"/v1/projects/{project_id}/technical-parameter-runs",
+        headers={"Idempotency-Key": "tech-param-http-key"},
+        json=body,
+    )
+    assert replay_response.status_code == 200
+    assert _response_json(replay_response) == created
+
+    get_response = client.get(f"/v1/technical-parameter-runs/{run_id}")
+    assert get_response.status_code == 200
+    assert _response_json(get_response)["technical_parameter_run"] == run
+
+    mismatch_response = client.get(
+        f"/v1/technical-parameter-runs/{run_id}",
+        params={"project_id": other_project_id},
+    )
+    assert mismatch_response.status_code == 404
+    assert _response_json(mismatch_response)["code"] == "TECHNICAL_PARAMETER_RUN_NOT_FOUND"
+
+    list_response = client.get(f"/v1/projects/{project_id}/technical-parameters")
+    assert list_response.status_code == 200
+    listed = _response_json(list_response)
+    assert listed["project_id"] == project_id
+    assert listed["total"] == len(result["parameters"])
+    assert all(item["project_id"] == project_id for item in listed["technical_parameters"])
+    assert {item["technical_parameter_run_id"] for item in listed["technical_parameters"]} == {
+        run_id
+    }
+    assert any(
+        item["name"] == "服务器CPU核心数" and item["evidence"] == cpu_parameter["source_refs"]
+        for item in listed["technical_parameters"]
+    )
+
+    other_list_response = client.get(f"/v1/projects/{other_project_id}/technical-parameters")
+    assert other_list_response.status_code == 200
+    assert _response_json(other_list_response)["technical_parameters"] == []
+
+
+def test_technical_parameter_http_rejects_unconfigured_unparsed_and_body_overrides(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    unconfigured_client = TestClient(_app(data_dir))
+    project_id = _create_project(unconfigured_client, name="Unconfigured technical parameters")
+    upload = _upload_document(
+        unconfigured_client,
+        project_id=project_id,
+        filename="unconfigured-tech-parameters.docx",
+        paragraph="CPU核心数不低于8核。",
+        rows=[],
+    )
+    document_id = cast(str, upload["document"]["document_id"])
+
+    unconfigured_response = unconfigured_client.post(
+        f"/v1/projects/{project_id}/technical-parameter-runs",
+        headers={"Idempotency-Key": "tech-param-unconfigured"},
+        json={"document_id": document_id, "max_retries": 0},
+    )
+    assert unconfigured_response.status_code == 503
+    _error_payload_has_contract(
+        unconfigured_response,
+        code="TECHNICAL_PARAMETER_SERVICE_UNAVAILABLE",
+    )
+
+    client = TestClient(
+        _app(
+            tmp_path / "configured-data",
+            technical_parameter_service=_technical_parameter_service(tmp_path / "configured-data"),
+        )
+    )
+    configured_project_id = _create_project(client, name="Configured technical parameters")
+    configured_upload = _upload_document(
+        client,
+        project_id=configured_project_id,
+        filename="configured-tech-parameters.docx",
+        paragraph="CPU核心数不低于8核。",
+        rows=[],
+    )
+    configured_document_id = cast(str, configured_upload["document"]["document_id"])
+
+    body_override_response = client.post(
+        f"/v1/projects/{configured_project_id}/technical-parameter-runs",
+        headers={"Idempotency-Key": "tech-param-body-override"},
+        json={
+            "document_id": configured_document_id,
+            "provider": "https://evil.example.test",
+            "model_name": "request-body-model",
+            "max_retries": 0,
+        },
+    )
+    assert body_override_response.status_code == 422
+    _error_payload_has_contract(body_override_response, code="VALIDATION_ERROR")
+
+    unparsed_response = client.post(
+        f"/v1/projects/{configured_project_id}/technical-parameter-runs",
+        headers={"Idempotency-Key": "tech-param-unparsed"},
+        json={"document_id": configured_document_id, "max_retries": 0},
+    )
+    assert unparsed_response.status_code == 400
+    _error_payload_has_contract(unparsed_response, code="DOCUMENT_PARSE_REQUIRED")
+
+    missing_run_response = client.get("/v1/technical-parameter-runs/run-missing")
+    assert missing_run_response.status_code == 404
+    _error_payload_has_contract(
+        missing_run_response,
+        code="TECHNICAL_PARAMETER_RUN_NOT_FOUND",
+    )
 
 
 def test_http_security_boundaries_and_stable_errors(

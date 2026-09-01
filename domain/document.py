@@ -46,6 +46,35 @@ class ScoringRunStatus(StrEnum):
     FAILED = "failed"
 
 
+class TechnicalParameterRunStatus(StrEnum):
+    PENDING = "pending"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class AnalysisRunStatus(StrEnum):
+    PENDING = "pending"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class AnalysisRunStage(StrEnum):
+    REQUIREMENT_EXTRACTION = "REQUIREMENT_EXTRACTION"
+    TECHNICAL_PARAMETER_EXTRACTION = "TECHNICAL_PARAMETER_EXTRACTION"
+    RESPONSE_MATRIX_INITIALIZATION = "RESPONSE_MATRIX_INITIALIZATION"
+    VALIDATION = "VALIDATION"
+
+
+class AnalysisRunStageStatus(StrEnum):
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    SKIPPED = "SKIPPED"
+
+
 class ScoringResultStatus(StrEnum):
     OK = "ok"
     PARTIAL = "partial"
@@ -409,6 +438,123 @@ class ScoringResultView(BaseModel):
         "created_at",
         "updated_at",
     )
+    @classmethod
+    def _non_empty(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be empty")
+        return value.strip()
+
+
+class TechnicalParameterRunRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    project_id: str
+    document_id: str
+    operation_name: str
+    idempotency_key: str
+    request_fingerprint: str
+    status: TechnicalParameterRunStatus
+    result_json: dict[str, object] | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+
+    @field_validator(
+        "run_id",
+        "project_id",
+        "document_id",
+        "operation_name",
+        "idempotency_key",
+        "request_fingerprint",
+    )
+    @classmethod
+    def _non_empty(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be empty")
+        return value.strip()
+
+
+class TechnicalParameterRunView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    project_id: str
+    document_id: str
+    status: TechnicalParameterRunStatus
+    error_code: str | None = None
+    error_message: str | None = None
+    created_at: str
+    updated_at: str
+    result_json: dict[str, object] | None = None
+
+    @field_validator("run_id", "project_id", "document_id", "created_at", "updated_at")
+    @classmethod
+    def _non_empty(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be empty")
+        return value.strip()
+
+
+class AnalysisRunStageRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    stage: AnalysisRunStage
+    status: AnalysisRunStageStatus
+    error_code: str | None = None
+    error_message: str | None = None
+    requirement_run_id: str | None = None
+    technical_parameter_run_id: str | None = None
+    matrix_item_count: int | None = Field(default=None, ge=0)
+    validation_item_count: int | None = Field(default=None, ge=0)
+
+
+class AnalysisRunRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    project_id: str
+    document_id: str
+    operation_name: str
+    idempotency_key: str
+    request_fingerprint: str
+    status: AnalysisRunStatus
+    stages: list[AnalysisRunStageRecord]
+    result_json: dict[str, object] | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    execution_context_json: dict[str, Any] | None = None
+
+    @field_validator(
+        "run_id",
+        "project_id",
+        "document_id",
+        "operation_name",
+        "idempotency_key",
+        "request_fingerprint",
+    )
+    @classmethod
+    def _non_empty(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be empty")
+        return value.strip()
+
+
+class AnalysisRunView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    project_id: str
+    document_id: str
+    status: AnalysisRunStatus
+    stages: list[AnalysisRunStageRecord]
+    error_code: str | None = None
+    error_message: str | None = None
+    created_at: str
+    updated_at: str
+    result_json: dict[str, object] | None = None
+    execution_context_json: dict[str, Any] | None = None
+
+    @field_validator("run_id", "project_id", "document_id", "created_at", "updated_at")
     @classmethod
     def _non_empty(cls, value: str) -> str:
         if not value.strip():

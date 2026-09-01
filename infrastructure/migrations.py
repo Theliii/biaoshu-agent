@@ -5,9 +5,16 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-from domain.document import OcrTaskStatus, RequirementRunStatus, ScoringRunStatus
+from domain.document import (
+    AnalysisRunStatus,
+    OcrTaskStatus,
+    RequirementRunStatus,
+    ScoringRunStatus,
+    TechnicalParameterRunStatus,
+)
+from domain.requirements import ReviewAgentRunStatus
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 19
 
 LEGACY_LEASE_OWNER = "legacy"
 
@@ -163,6 +170,64 @@ CREATE TABLE IF NOT EXISTS scoring_runs (
     UNIQUE(project_id, operation_name, idempotency_key)
 );
 
+CREATE TABLE IF NOT EXISTS technical_parameter_runs (
+    run_id TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL REFERENCES documents(document_id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL,
+    operation_name TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    request_fingerprint TEXT NOT NULL,
+    status TEXT NOT NULL,
+    result_json TEXT,
+    error_code TEXT,
+    error_message TEXT,
+    created_sequence INTEGER,
+    lease_owner TEXT,
+    lease_expires_at TEXT,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(project_id, operation_name, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS analysis_runs (
+    run_id TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL REFERENCES documents(document_id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL,
+    operation_name TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    request_fingerprint TEXT NOT NULL,
+    status TEXT NOT NULL,
+    stages_json TEXT NOT NULL,
+    result_json TEXT,
+    error_code TEXT,
+    error_message TEXT,
+    created_sequence INTEGER,
+    lease_owner TEXT,
+    lease_expires_at TEXT,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    execution_context_json TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(project_id, operation_name, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS review_agent_runs (
+    run_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    operation_name TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    request_fingerprint TEXT NOT NULL,
+    status TEXT NOT NULL,
+    result_json TEXT,
+    error_code TEXT,
+    error_message TEXT,
+    execution_context_json TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(project_id, operation_name, idempotency_key)
+);
+
 CREATE TABLE IF NOT EXISTS requirement_items (
     requirement_id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL,
@@ -176,6 +241,21 @@ CREATE TABLE IF NOT EXISTS requirement_items (
 
 CREATE INDEX IF NOT EXISTS idx_requirement_items_project
 ON requirement_items(project_id, created_at DESC, requirement_id DESC);
+
+CREATE TABLE IF NOT EXISTS technical_parameter_items (
+    parameter_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    technical_parameter_run_id TEXT NOT NULL
+        REFERENCES technical_parameter_runs(run_id) ON DELETE CASCADE,
+    document_id TEXT NOT NULL REFERENCES documents(document_id) ON DELETE CASCADE,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(project_id, parameter_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_technical_parameter_items_project
+ON technical_parameter_items(project_id, created_at DESC, parameter_id DESC);
 
 CREATE TABLE IF NOT EXISTS response_matrix_items (
     matrix_item_id TEXT PRIMARY KEY,
@@ -211,6 +291,26 @@ CREATE TABLE IF NOT EXISTS response_matrix_reviews (
 
 CREATE INDEX IF NOT EXISTS idx_response_matrix_reviews_item
 ON response_matrix_reviews(project_id, matrix_item_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS review_suggestions (
+    suggestion_id TEXT PRIMARY KEY,
+    review_agent_run_id TEXT NOT NULL REFERENCES review_agent_runs(run_id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL,
+    matrix_item_id TEXT NOT NULL REFERENCES response_matrix_items(matrix_item_id) ON DELETE CASCADE,
+    reason_code TEXT NOT NULL,
+    suggested_action TEXT NOT NULL,
+    message TEXT NOT NULL,
+    evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+    validation_rule_code TEXT,
+    validation_rule_status TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_review_suggestions_project
+ON review_suggestions(project_id, created_at DESC, suggestion_id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_review_suggestions_run
+ON review_suggestions(project_id, review_agent_run_id, created_at, suggestion_id);
 
 -- Audit trail for export approval decisions and project deletions. The table has no
 -- foreign key to projects on purpose: a project delete purges every row the project
@@ -359,6 +459,8 @@ def migrate_database(db_path: Path) -> int:
         connection.executescript(MIGRATION_SQL)
         _ensure_requirement_run_created_sequence(connection)
         _ensure_scoring_run_created_sequence(connection)
+        _ensure_technical_parameter_run_created_sequence(connection)
+        _ensure_analysis_run_created_sequence(connection)
         _ensure_run_lease_columns(
             connection,
             table="requirement_runs",
@@ -369,6 +471,18 @@ def migrate_database(db_path: Path) -> int:
             table="scoring_runs",
             running_status=ScoringRunStatus.RUNNING.value,
         )
+        _ensure_run_lease_columns(
+            connection,
+            table="technical_parameter_runs",
+            running_status=TechnicalParameterRunStatus.RUNNING.value,
+        )
+        _ensure_run_lease_columns(
+            connection,
+            table="analysis_runs",
+            running_status=AnalysisRunStatus.RUNNING.value,
+        )
+        _ensure_review_agent_tables(connection)
+        _ensure_analysis_run_execution_context_column(connection)
         _ensure_ocr_task_columns(connection)
         _ensure_response_matrix_version_column(connection)
         _ensure_artifact_scan_columns(connection)
@@ -467,13 +581,47 @@ def _ensure_scoring_run_created_sequence(connection: sqlite3.Connection) -> None
     )
 
 
+def _ensure_technical_parameter_run_created_sequence(connection: sqlite3.Connection) -> None:
+    columns = {
+        row[1]
+        for row in connection.execute("PRAGMA table_info(technical_parameter_runs)").fetchall()
+    }
+    if "created_sequence" not in columns:
+        connection.execute(
+            "ALTER TABLE technical_parameter_runs ADD COLUMN created_sequence INTEGER"
+        )
+    connection.execute(
+        """
+        UPDATE technical_parameter_runs
+        SET created_sequence = rowid
+        WHERE created_sequence IS NULL
+        """
+    )
+
+
 _RUN_LEASE_COLUMNS = (
     ("lease_owner", "TEXT"),
     ("lease_expires_at", "TEXT"),
     ("attempt_count", "INTEGER NOT NULL DEFAULT 0"),
 )
 
-_LEASED_RUN_TABLES = frozenset({"requirement_runs", "scoring_runs"})
+
+def _ensure_analysis_run_created_sequence(connection: sqlite3.Connection) -> None:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(analysis_runs)").fetchall()}
+    if "created_sequence" not in columns:
+        connection.execute("ALTER TABLE analysis_runs ADD COLUMN created_sequence INTEGER")
+    connection.execute(
+        """
+        UPDATE analysis_runs
+        SET created_sequence = rowid
+        WHERE created_sequence IS NULL
+        """
+    )
+
+
+_LEASED_RUN_TABLES = frozenset(
+    {"requirement_runs", "scoring_runs", "technical_parameter_runs", "analysis_runs"}
+)
 _OCR_TASK_COLUMNS = (
     ("lease_owner", "TEXT"),
     ("lease_expires_at", "TEXT"),
@@ -531,6 +679,28 @@ def _ensure_ocr_task_columns(connection: sqlite3.Connection) -> None:
         WHERE status = ?
         """,
         (LEGACY_LEASE_OWNER, OcrTaskStatus.RUNNING.value),
+    )
+
+
+def _ensure_analysis_run_execution_context_column(connection: sqlite3.Connection) -> None:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(analysis_runs)").fetchall()}
+    if "execution_context_json" not in columns:
+        connection.execute("ALTER TABLE analysis_runs ADD COLUMN execution_context_json TEXT")
+
+
+def _ensure_review_agent_tables(connection: sqlite3.Connection) -> None:
+    columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(review_agent_runs)").fetchall()
+    }
+    if "execution_context_json" not in columns:
+        connection.execute("ALTER TABLE review_agent_runs ADD COLUMN execution_context_json TEXT")
+    connection.execute(
+        """
+        UPDATE review_agent_runs
+        SET status = ?
+        WHERE status = ?
+        """,
+        (ReviewAgentRunStatus.FAILED.value, ReviewAgentRunStatus.RUNNING.value),
     )
 
 

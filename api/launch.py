@@ -11,6 +11,7 @@ from uvicorn import run
 
 from api.main import (
     build_requirement_extraction_service,
+    build_technical_parameter_extraction_service,
     create_app,
     resolve_data_root,
     resolve_database_path,
@@ -27,6 +28,7 @@ from application import (
     ProviderEndpointConfig,
     RuntimeSecurityConfig,
     ScoringExtractionService,
+    TechnicalParameterExtractionService,
     build_authentication_service_from_environment,
     build_export_approval_config_from_environment,
     validate_startup_security,
@@ -41,11 +43,13 @@ from infrastructure import (
 from providers import (
     DeterministicRequirementLLMProvider,
     DeterministicScoringLLMProvider,
+    DeterministicTechnicalParameterLLMProvider,
     OCRProvider,
     ProviderRegistry,
     build_ocr_provider_from_environment,
     build_requirement_llm_provider_from_environment,
     build_scoring_llm_provider_from_environment,
+    build_technical_parameter_llm_provider_from_environment,
 )
 
 _LOCAL_DOCUMENT_PARSER_ENDPOINT = "local://local-document-parser"
@@ -133,6 +137,7 @@ def _build_runtime_security_config(
     ocr_provider: OCRProvider,
     scoring_llm_provider: DeterministicScoringLLMProvider | None = None,
     requirement_llm_provider: DeterministicRequirementLLMProvider | None = None,
+    technical_parameter_llm_provider: DeterministicTechnicalParameterLLMProvider | None = None,
     authentication_service: AuthenticationService | None = None,
     artifact_storage: ArtifactStorageProvider | None = None,
     environment: Mapping[str, str] | None = None,
@@ -179,6 +184,17 @@ def _build_runtime_security_config(
                 kind=ProviderKind.LLM,
                 name=requirement_llm_provider.provider_name,
                 endpoint=requirement_llm_provider.endpoint,
+                deployment_scope=DeploymentScope.PRIVATE,
+                data_retention=DataRetention.NONE,
+                telemetry_enabled=False,
+            )
+        )
+    if technical_parameter_llm_provider is not None:
+        providers.append(
+            ProviderEndpointConfig(
+                kind=ProviderKind.LLM,
+                name=technical_parameter_llm_provider.provider_name,
+                endpoint=technical_parameter_llm_provider.endpoint,
                 deployment_scope=DeploymentScope.PRIVATE,
                 data_retention=DataRetention.NONE,
                 telemetry_enabled=False,
@@ -264,6 +280,21 @@ def _build_requirement_llm_provider(
     return provider
 
 
+def _build_technical_parameter_llm_provider(
+    *,
+    mode: DeploymentMode,
+    environment: Mapping[str, str],
+) -> DeterministicTechnicalParameterLLMProvider | None:
+    provider = build_technical_parameter_llm_provider_from_environment(environment=environment)
+    if provider is None:
+        return None
+    if mode is DeploymentMode.PRIVATE:
+        raise RuntimeError(
+            "BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND=fake is not allowed in PRIVATE mode"
+        )
+    return provider
+
+
 def create_deployment_app(
     *,
     data_dir: Path | None = None,
@@ -275,6 +306,10 @@ def create_deployment_app(
     ocr_provider = build_ocr_provider_from_environment(environment=env)
     scoring_llm_provider = _build_scoring_llm_provider(mode=mode, environment=env)
     requirement_llm_provider = _build_requirement_llm_provider(mode=mode, environment=env)
+    technical_parameter_llm_provider = _build_technical_parameter_llm_provider(
+        mode=mode,
+        environment=env,
+    )
     authentication_service = build_authentication_service_from_environment(
         deployment_mode=mode, environment=env
     )
@@ -289,6 +324,7 @@ def create_deployment_app(
         ocr_provider=ocr_provider,
         scoring_llm_provider=scoring_llm_provider,
         requirement_llm_provider=requirement_llm_provider,
+        technical_parameter_llm_provider=technical_parameter_llm_provider,
         authentication_service=authentication_service,
         artifact_storage=artifact_storage,
         environment=env,
@@ -326,11 +362,22 @@ def create_deployment_app(
             model_name=requirement_llm_provider.provider_name,
         )
     )
+    technical_parameter_service: TechnicalParameterExtractionService | None = (
+        None
+        if technical_parameter_llm_provider is None
+        else build_technical_parameter_extraction_service(
+            data_dir=resolved_data_dir,
+            runtime_security_config=runtime_security_config,
+            technical_parameter_llm_provider=technical_parameter_llm_provider,
+            model_name=technical_parameter_llm_provider.provider_name,
+        )
+    )
     app = create_app(
         data_dir=resolved_data_dir,
         ocr_provider=ocr_provider,
         scoring_service=scoring_service,
         requirement_service=requirement_service,
+        technical_parameter_service=technical_parameter_service,
         enable_ocr_worker=_parse_bool(env.get("BID_AGENT_ENABLE_OCR_WORKER")),
         ocr_worker_poll_interval_seconds=float(
             env.get("BID_AGENT_OCR_WORKER_POLL_INTERVAL_SECONDS", "1.0")

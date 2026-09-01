@@ -41,6 +41,30 @@ class RuleCode(StrEnum):
     UNSUPPORTED_CLAIM_REQUIRES_REVIEW = "unsupported_claim_requires_review"
 
 
+class ReviewAgentRunStatus(StrEnum):
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+
+
+class ReviewSuggestionAction(StrEnum):
+    NEEDS_REVIEW = "NEEDS_REVIEW"
+    REJECTED = "REJECTED"
+    HUMAN_REVIEW = "HUMAN_REVIEW"
+
+
+class ReviewSuggestionReasonCode(StrEnum):
+    MISSING_MANDATORY_RESPONSE_TEXT = "missing_mandatory_response_text"
+    RESPONSE_MISSING_EVIDENCE = "response_missing_evidence"
+    DELETED_OR_UNAVAILABLE_EVIDENCE_SOURCE = "deleted_or_unavailable_evidence_source"
+    INCOMPLETE_TECHNICAL_PARAMETER = "incomplete_technical_parameter"
+    VALIDATION_FAIL = "validation_fail"
+    VALIDATION_NEEDS_REVIEW = "validation_needs_review"
+    VALIDATION_NOT_RUN = "validation_not_run"
+    UNSUPPORTED_COMMITMENT_WITHOUT_EVIDENCE = "unsupported_commitment_without_evidence"
+
+
 class InvalidReviewTransitionError(ValueError):
     """Raised when a review status change is not part of the allowed state machine."""
 
@@ -130,6 +154,7 @@ class ResponseMatrixItem(BaseModel):
     matrix_item_id: str
     project_id: str
     requirement_id: str
+    technical_parameter_id: str | None = None
     response_text: str = ""
     response_status: MatrixResponseStatus = MatrixResponseStatus.DRAFT
     evidence: list[EvidenceReference] = Field(default_factory=list)
@@ -157,3 +182,82 @@ class ResponseMatrixReviewRecord(BaseModel):
     review_comment: str | None = Field(default=None, max_length=REVIEW_COMMENT_MAX_LENGTH)
     request_id: str
     created_at: str | None = None
+
+
+class ReviewSuggestionRecord(BaseModel):
+    """One deterministic reviewer checklist entry produced for a matrix item."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    suggestion_id: str
+    review_agent_run_id: str
+    project_id: str
+    matrix_item_id: str
+    reason_code: ReviewSuggestionReasonCode
+    suggested_action: ReviewSuggestionAction
+    message: str = Field(min_length=1, max_length=300)
+    evidence_refs: list[EvidenceReference] = Field(default_factory=list)
+    validation_rule_code: RuleCode | None = None
+    validation_rule_status: RuleStatus | None = None
+    created_at: str | None = None
+
+    @field_validator(
+        "suggestion_id",
+        "review_agent_run_id",
+        "project_id",
+        "matrix_item_id",
+        "message",
+    )
+    @classmethod
+    def _non_empty(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be empty")
+        return value
+
+
+class ReviewAgentRunRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    project_id: str
+    operation_name: str
+    idempotency_key: str
+    request_fingerprint: str
+    status: ReviewAgentRunStatus
+    result_json: dict[str, object] | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    execution_context_json: dict[str, object] | None = None
+
+    @field_validator(
+        "run_id", "project_id", "operation_name", "idempotency_key", "request_fingerprint"
+    )
+    @classmethod
+    def _non_empty(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be empty")
+        return value
+
+
+class ReviewAgentRunView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    project_id: str
+    status: ReviewAgentRunStatus
+    error_code: str | None = None
+    error_message: str | None = None
+    created_at: str
+    updated_at: str
+    result_json: dict[str, object] | None = None
+    execution_context_json: dict[str, object] | None = None
+
+    @field_validator("run_id", "project_id", "created_at", "updated_at")
+    @classmethod
+    def _non_empty(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be empty")
+        return value

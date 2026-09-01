@@ -160,9 +160,9 @@
 
 `DELETE /v1/documents/{document_id}`（`DocumentRepository.delete_document`）在一个事务内：
 
-- 物理删除 `document_tables`、`document_blocks`、`parse_tasks`、`scoring_runs`、`requirement_runs` 中该文档的行；`ocr_tasks` 通过 `source_parse_task_id` 上的 `ON DELETE CASCADE` 随解析任务一起删除，因此正文与 OCR 结果不会残留。
+- 物理删除 `document_tables`、`document_blocks`、`parse_tasks`、`scoring_runs`、`requirement_runs`、`technical_parameter_runs`、`analysis_runs` 中该文档的行；`technical_parameter_items` 通过 `technical_parameter_run_id` 上的 `ON DELETE CASCADE` 随技术参数运行一起删除，`ocr_tasks` 通过 `source_parse_task_id` 上的 `ON DELETE CASCADE` 随解析任务一起删除，因此正文、OCR 结果、技术参数证据与项目级分析状态不会残留。
 - 检索建立在 `document_blocks` 之上，块被删除后该文档不再出现在检索候选中。
-- `documents` 行本身是软删除（`status = deleted`），只保留文件名、校验和等元数据用于去重与追溯，不保留正文；所有读接口都按 `status != deleted` 过滤，因此文档详情、blocks、tables、OCR 任务和评分运行都返回结构化 404。
+- `documents` 行本身是软删除（`status = deleted`），只保留文件名、校验和等元数据用于去重与追溯，不保留正文；所有读接口都按 `status != deleted` 或项目归属复核过滤，因此文档详情、blocks、tables、OCR 任务、抽取运行和 AnalysisRun 都返回结构化 404。
 - 原件与该项目的临时目录由 `DocumentParsingService.delete_document` 清理。
 - 删除按 `project_id` 作用域执行：其他项目既不能删除也不能读取该文档，只会得到 404。
 - 软删除行是墓碑：再次上传相同字节时，`DocumentRepository.insert_document_if_absent` 通过 `ON CONFLICT(document_id) DO UPDATE ... WHERE documents.status = 'deleted'` 把该行复活为全新的 `uploaded` 文档（`page_count` 归零、解析器字段清空）；未删除的行保持不变，因此重复上传仍然幂等。关联数据在删除时已被物理清理，复活不会带回任何旧正文或旧任务。
@@ -172,23 +172,54 @@
 
 `DELETE /v1/projects/{project_id}`（`ProjectLifecycleService.delete_project`）是彻底清除，不是软删除：
 
-- `DocumentRepository.purge_project_data` 在一个事务内按子表先于父表的顺序物理删除 `document_tables`、`document_blocks`、`ocr_tasks`、`parse_tasks`、`scoring_runs`、`requirement_runs`、`documents` 中属于该项目的行，并返回各表删除行数用于响应中的 `purged` 计数。
-- `ProjectRepository.delete_project` 物理删除 `projects` 行。项目行消失后 `_get_project_or_404` 让所有项目内读接口（文档列表、blocks、tables、OCR 任务、评分运行、导出）都返回结构化 404，因此不需要保留任何墓碑。
+- `DocumentRepository.purge_project_data` 在一个事务内按子表先于父表的顺序物理删除 `document_tables`、`document_blocks`、`ocr_tasks`、`parse_tasks`、`scoring_runs`、`requirement_runs`、`technical_parameter_items`、`technical_parameter_runs`、`analysis_runs`、`documents` 中属于该项目的行，并返回各表删除行数用于响应中的 `purged` 计数。
+- `ProjectRepository.delete_project` 物理删除 `projects` 行。项目行消失后 `_get_project_or_404` 让所有项目内读接口（文档列表、blocks、tables、OCR 任务、抽取运行、AnalysisRun、导出）都返回结构化 404，因此不需要保留任何墓碑。
 - 原件目录 `storage_root/{project_id}` 与临时目录 `temp_root/{project_id}` 被整体删除；`_remove_project_directory` 先校验目标路径仍在各自根目录内，越界则拒绝，避免递归删除逃出存储根。
 - 检索建立在 `document_blocks` 之上，块被物理删除后该项目不再产生任何检索候选。
 - 删除按 `project_id` 作用域执行：路径参数是唯一入口，其他项目的行与目录都不在语句范围内；未知项目返回结构化 404，重复删除同样返回 404，而不是静默成功。
 - 删除动作写审计（见 10.5）：审计事件在清理开始前预留，`audit_events` 不属于清理范围，因此删除记录在项目消失后仍可查。
+
 ### 10.3 项目导出的范围与边界
 
 `GET /v1/projects/{project_id}/export`（`ProjectLifecycleService.export_project`）返回单个 JSON 制品，`Content-Type: application/json`，`Content-Disposition: attachment; filename="bid-agent-project-{project_id}.json"`：
 
-- 范围是该项目自身的结构化数据：项目元数据、未删除文档及其 blocks / tables、OCR 任务、需求运行与评分运行的结构化结果，并带 `counts` 汇总。制品用 `sort_keys` 序列化，同一份数据导出结果稳定可比。
+- 范围是该项目自身的结构化数据：项目元数据、未删除文档及其 blocks / tables、OCR 任务、需求运行与评分运行的结构化结果，并带 `counts` 汇总。旧 JSON 导出当前不包含 `technical_parameter_runs` / `technical_parameter_items`；技术参数结果通过专用项目接口读取。制品用 `sort_keys` 序列化，同一份数据导出结果稳定可比。
 - 项目隔离：所有读取都按 `project_id` 查询，`documents` 之外的表再与 `documents` join 一次，导出物不含其他项目的任何 ID 或正文。
 - 已软删除的文档不进入导出，`excludes_deleted_documents: true` 把这一点写进制品本身；随该文档一起被清理的评分与需求运行自然也不出现。
 - 不导出 `storage_path`、`lease_owner`、`execution_context_json`、密钥或堆栈；OCR 任务只导出 `task_id`、`document_id`、`source_parse_task_id`、状态、尝试次数、`error_code`、`retryable` 与 provider 名称版本。
 - 空项目导出 200，返回结构完整、列表为空、计数为 0 的制品，而不是 404 或空响应体。
 - 未知项目或已删除项目导出返回结构化 404 `PROJECT_NOT_FOUND`。
 - 旧接口继续提供 JSON 制品；新的 ExportRun 流程提供快照 JSON、四工作表响应矩阵 XLSX 和基于同一快照的 REVIEW_REPORT_DOCX 审核报告。DOCX 只用于辅助分析，不是最终投标文件。
+
+### 10.3.1 技术参数抽取的证据边界
+
+`POST /v1/projects/{project_id}/technical-parameter-runs` 只允许从已解析文档的 `document_blocks` 与 `document_tables` 构造证据输入；未解析文档或没有解析块的文档返回结构化 400 `DOCUMENT_PARSE_REQUIRED`，不会把原件正文直接交给抽取流程。
+
+- 请求体不接受 provider、model 或 prompt 配置，实际 Provider 与 prompt 版本由服务端装配和审计边界决定；未装配服务时返回结构化 503 `TECHNICAL_PARAMETER_SERVICE_UNAVAILABLE`。
+- Agent 输出必须先通过 JSON 与 Pydantic Schema 校验，再校验 `source_ref` 是否指向本次输入的 block/table，且 `quote` 必须能在对应解析文本或表格单元中找到；校验失败的输出不持久化。持久化和 API 返回的最终 quote 由后端从解析结果重新读取，不能信任客户端或模型提交的正文片段。
+- 技术参数结果按 `project_id` 持久化到 `technical_parameter_runs` / `technical_parameter_items`。查询运行和列表接口都使用项目作用域或项目归属复核，跨项目访问返回与不存在相同的 404。
+- 幂等范围是 `project_id + extract_technical_parameters + Idempotency-Key`；同键同请求返回原运行，同键不同请求返回稳定冲突错误，避免重复运行覆盖已审计结果。
+- 响应矩阵只在确定唯一匹配时把需求项关联到技术参数项。`technical_parameter_complete` 必须用已持久化技术参数、响应文本和后端解析证据做确定性校验；缺少响应文本、缺少证据、证据源文档被删除、参数值/单位/关键约束不完整或出现不支持承诺时，只能返回 `FAIL` 或 `NEEDS_REVIEW`。任何不确定性不得自动升级为 `PASS`，人工 `APPROVED` 只能在矩阵校验结果为 `PASS` 后提交。
+
+### 10.3.2 AnalysisRun 编排的安全边界
+
+`POST /v1/projects/{project_id}/analysis-runs` 只接受 `document_id`、`timeout_seconds` 和 `max_retries`，不允许客户端选择 provider、model、prompt version、data level 或 network policy。父运行复用同一个不可变 `ExecutionContext`，并按固定阶段调用既有需求抽取、技术参数抽取、响应矩阵初始化和确定性规则校验能力。
+
+- `analysis_runs` 只保存项目/文档 ID、幂等键、请求指纹、父运行状态、阶段状态、子运行 ID、矩阵/校验计数、有限 `result_json` 和安全 `error_code` / `error_message`；不保存文档正文、完整 prompt、Provider 原始响应、traceback、密钥或客户端提交的 quote。
+- 需求和技术参数阶段继续走各自服务的证据边界：输入来自已解析 blocks/tables，模型输出先经过 schema/source ref/quote 校验，最终 quote 由后端从解析结果重新读取。响应矩阵初始化和规则校验是确定性应用/领域逻辑，不调用 LLM。
+- 幂等范围是 `project_id + run_project_analysis + Idempotency-Key`；同键同请求返回原运行，同键不同请求返回冲突。父运行派生内部子幂等键，恢复和重试时复用已经完成的子运行，避免重复执行覆盖已审计结果。
+- 失败只落稳定错误码和安全文案。活动阶段标记为 `FAILED`，后续阶段标记为 `SKIPPED`；未配置 Provider、未解析文档、超时、租约丢失和恢复耗尽都不会把正文、prompt、Provider payload 或堆栈写入数据库或响应体。
+- 查询入口 `GET /v1/analysis-runs/{run_id}?project_id=...` 会反查真实项目归属；未知运行或跨项目访问返回同一个 404 `ANALYSIS_RUN_NOT_FOUND`。
+
+### 10.3.3 ReviewAgent 审核辅助的安全边界
+
+`POST /v1/projects/{project_id}/review-agent-runs` 只接受空请求体，不允许客户端提交 provider、model、prompt、rule version 或任何会改变建议逻辑的参数。该接口在 LLM 未配置时也必须可用，因为它是基于已持久化响应矩阵、需求项、技术参数和证据的确定性审核辅助，而不是生成式审批器。
+
+- ReviewAgent 只输出建议，不直接修改 `review_status`，也不允许绕过既有审核状态机或 `expected_version` 校验；真正的批准、拒绝和状态流转仍然只能走现有 `:review` 接口。
+- 建议动作只允许 `NEEDS_REVIEW`、`REJECTED` 和人工复核类建议；不允许自动 `APPROVED`。每条建议都必须带 `matrix_item_id`、`reason_code`、`message`，并附带证据引用或规则引用。
+- 证据检查沿用项目内已解析的 blocks / tables 和持久化证据引用；缺少响应文本、缺少证据、证据源文档已删除或不可用、技术参数不完整、规则校验 `FAIL`、规则校验 `NEEDS_REVIEW`、或出现不受支持的承诺时，只能生成辅助建议，不能自动通过。
+- 查询入口 `GET /v1/review-agent-runs/{run_id}?project_id=...` 和 `GET /v1/projects/{project_id}/review-suggestions` 都按项目作用域返回结果；跨项目访问返回与不存在相同的 404，不泄漏其他项目是否存在。
+- `review_agent_runs` 和 `review_suggestions` 只保存项目归属、幂等键、请求指纹、结构化结果和安全错误码/文案，不保存正文、prompt、LLM 原始响应或 traceback。
 
 ### 10.4 导出审批
 

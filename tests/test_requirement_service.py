@@ -645,7 +645,8 @@ def test_requirement_extraction_stays_single_provider_call_under_write_lock_cont
 def test_delete_document_removes_requirement_runs_and_keeps_other_documents(
     tmp_path: Path,
 ) -> None:
-    repository = DocumentRepository(tmp_path / "db.sqlite3")
+    db_path = tmp_path / "db.sqlite3"
+    repository = DocumentRepository(db_path)
     _seed_requirement_document(repository, tmp_path, document_id="doc-001")
     _seed_requirement_document(repository, tmp_path, document_id="doc-002")
     _seed_requirement_run(
@@ -664,6 +665,42 @@ def test_delete_document_removes_requirement_runs_and_keeps_other_documents(
         request_fingerprint="fingerprint-b",
         run_id="reqrun-b",
     )
+    with sqlite3.connect(db_path) as connection:
+        for suffix, document_id in (("a", "doc-001"), ("b", "doc-002")):
+            connection.execute(
+                """
+                INSERT INTO analysis_runs(
+                    run_id,
+                    document_id,
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    status,
+                    stages_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    f"analysis-{suffix}",
+                    document_id,
+                    "project-001",
+                    "run_project_analysis",
+                    f"analysis-{suffix}:key",
+                    f"analysis-{suffix}:fingerprint",
+                    "completed",
+                    json.dumps(
+                        [
+                            {
+                                "stage": "REQUIREMENT_EXTRACTION",
+                                "status": "SUCCEEDED",
+                                "requirement_run_id": f"reqrun-{suffix}",
+                            }
+                        ],
+                        sort_keys=True,
+                    ),
+                ),
+            )
 
     deleted = repository.delete_document(project_id="project-001", document_id="doc-001")
 
@@ -685,6 +722,19 @@ def test_delete_document_removes_requirement_runs_and_keeps_other_documents(
         )
         is not None
     )
+    with sqlite3.connect(db_path) as connection:
+        assert (
+            connection.execute(
+                "SELECT COUNT(*) FROM analysis_runs WHERE run_id = ?", ("analysis-a",)
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            connection.execute(
+                "SELECT COUNT(*) FROM analysis_runs WHERE run_id = ?", ("analysis-b",)
+            ).fetchone()[0]
+            == 1
+        )
     assert repository.get_document(project_id="project-001", document_id="doc-002") is not None
 
 

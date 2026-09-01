@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .requirements import (
+    EvidenceReference,
     MatrixResponseStatus,
     RequirementItemRecord,
     ResponseMatrixItem,
@@ -55,6 +56,8 @@ _CLAIM_MARKERS: tuple[str, ...] = (
     "行业领先",
     "唯一",
 )
+
+_TECHNICAL_REQUIREMENT_TYPES: frozenset[str] = frozenset({"technical", "technical_parameter"})
 
 _OPERATOR_ALIASES: Mapping[str, str] = {
     "≥": ">=",
@@ -124,10 +127,10 @@ _MESSAGES: Mapping[tuple[RuleCode, RuleStatus], str] = {
         "technical parameter requirement has no response"
     ),
     (RuleCode.TECHNICAL_PARAMETER_COMPLETE, RuleStatus.NEEDS_REVIEW): (
-        "response does not restate the expected parameter value or unit"
+        "technical parameter response or extracted parameter needs review"
     ),
     (RuleCode.TECHNICAL_PARAMETER_COMPLETE, RuleStatus.PASS): (
-        "response restates the expected parameter value and unit"
+        "response restates the linked parameter value, unit and constraint"
     ),
     (RuleCode.DELETED_SOURCE_INVALID, RuleStatus.NOT_APPLICABLE): (
         "response references no evidence document"
@@ -168,11 +171,26 @@ class DerivedRequirementAttributes:
 
 
 @dataclass(frozen=True, slots=True)
+class TechnicalParameterRuleFact:
+    """Minimal extracted-parameter facts needed by deterministic matrix rules."""
+
+    parameter_id: str
+    document_id: str
+    name: str
+    expected_value: str | float | int | None
+    operator: str | None
+    unit: str | None
+    evidence: tuple[EvidenceReference, ...]
+    needs_review: bool
+
+
+@dataclass(frozen=True, slots=True)
 class RuleEvaluationContext:
     """Document lifecycle facts the rules need, resolved by the caller."""
 
     active_document_ids: frozenset[str]
     deleted_document_ids: frozenset[str]
+    technical_parameters: Mapping[str, TechnicalParameterRuleFact] = field(default_factory=dict)
 
 
 def derive_requirement_attributes(text: str) -> DerivedRequirementAttributes:
@@ -221,7 +239,12 @@ def evaluate_response_rules(
     return (
         _mandatory_response_required(requirement=requirement, response_text=response_text),
         _evidence_required(requirement=requirement, item=item, response_text=response_text),
-        _technical_parameter_complete(requirement=requirement, response_text=response_text),
+        _technical_parameter_complete(
+            requirement=requirement,
+            item=item,
+            context=context,
+            response_text=response_text,
+        ),
         _deleted_source_invalid(requirement=requirement, item=item, context=context),
         _unsupported_claim_requires_review(item=item, response_text=response_text),
     )
@@ -278,17 +301,33 @@ def _evidence_required(
 
 
 def _technical_parameter_complete(
-    *, requirement: RequirementItemRecord, response_text: str
+    *,
+    requirement: RequirementItemRecord,
+    item: ResponseMatrixItem,
+    context: RuleEvaluationContext,
+    response_text: str,
 ) -> RuleResult:
     code = RuleCode.TECHNICAL_PARAMETER_COMPLETE
-    if requirement.parameter_name is None and requirement.expected_value is None:
+    if not _is_technical_requirement(requirement) and item.technical_parameter_id is None:
         return _result(code, RuleStatus.NOT_APPLICABLE)
     if not response_text:
         return _result(code, RuleStatus.FAIL)
-    expected = _format_expected_value(requirement.expected_value)
+    if item.technical_parameter_id is None:
+        return _result(code, RuleStatus.NEEDS_REVIEW)
+    parameter = context.technical_parameters.get(item.technical_parameter_id)
+    if parameter is None:
+        return _result(code, RuleStatus.FAIL)
+    if parameter.needs_review:
+        return _result(code, RuleStatus.NEEDS_REVIEW)
+    if _missing_parameter_fact(requirement=requirement, parameter=parameter):
+        return _result(code, RuleStatus.NEEDS_REVIEW)
+    expected = _format_expected_value(parameter.expected_value)
     if expected is not None and expected not in response_text:
         return _result(code, RuleStatus.NEEDS_REVIEW)
-    if requirement.unit is not None and requirement.unit not in response_text:
+    if parameter.unit is not None and parameter.unit not in response_text:
+        return _result(code, RuleStatus.NEEDS_REVIEW)
+    operator_text = _operator_text(parameter.operator)
+    if operator_text is not None and not _contains_operator(response_text, operator_text):
         return _result(code, RuleStatus.NEEDS_REVIEW)
     return _result(code, RuleStatus.PASS)
 
@@ -300,7 +339,11 @@ def _deleted_source_invalid(
     context: RuleEvaluationContext,
 ) -> RuleResult:
     code = RuleCode.DELETED_SOURCE_INVALID
-    referenced = _referenced_document_ids(requirement=requirement, item=item)
+    referenced = _referenced_document_ids(
+        requirement=requirement,
+        item=item,
+        context=context,
+    )
     if referenced & context.deleted_document_ids:
         return _result(code, RuleStatus.FAIL)
     if referenced - context.active_document_ids:
@@ -324,11 +367,60 @@ def _unsupported_claim_requires_review(
 
 
 def _referenced_document_ids(
-    *, requirement: RequirementItemRecord, item: ResponseMatrixItem
+    *,
+    requirement: RequirementItemRecord,
+    item: ResponseMatrixItem,
+    context: RuleEvaluationContext,
 ) -> frozenset[str]:
     ids: set[str] = {requirement.document_id}
     ids.update(evidence.document_id for evidence in item.evidence)
+    if item.technical_parameter_id is not None:
+        parameter = context.technical_parameters.get(item.technical_parameter_id)
+        if parameter is not None:
+            ids.add(parameter.document_id)
+            ids.update(evidence.document_id for evidence in parameter.evidence)
     return frozenset(ids)
+
+
+def _is_technical_requirement(requirement: RequirementItemRecord) -> bool:
+    return (
+        requirement.requirement_type in _TECHNICAL_REQUIREMENT_TYPES
+        or requirement.parameter_name is not None
+        or requirement.expected_value is not None
+        or requirement.operator is not None
+        or requirement.unit is not None
+    )
+
+
+def _missing_parameter_fact(
+    *,
+    requirement: RequirementItemRecord,
+    parameter: TechnicalParameterRuleFact,
+) -> bool:
+    return (
+        not parameter.name.strip()
+        or parameter.expected_value is None
+        or parameter.operator is None
+        or parameter.unit is None
+        or not parameter.evidence
+        or requirement.operator is None
+        or requirement.expected_value is None
+        or requirement.unit is None
+    )
+
+
+def _operator_text(operator: str | None) -> str | None:
+    if operator is None:
+        return None
+    return _OPERATOR_ALIASES.get(operator, operator)
+
+
+def _contains_operator(text: str, operator: str) -> bool:
+    if operator == ">=":
+        return any(marker in text for marker in (">=", "≥", "不低于", "不小于", "不少于"))
+    if operator == "<=":
+        return any(marker in text for marker in ("<=", "≤", "不高于", "不大于", "不超过"))
+    return operator in text
 
 
 def _format_expected_value(value: str | float | int | None) -> str | None:

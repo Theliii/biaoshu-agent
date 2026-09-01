@@ -23,6 +23,8 @@ from api import DocumentApi
 from application import (
     EXPORT_APPROVAL_HEADER,
     REQUIREMENT_MODEL_NAME_DEFAULT,
+    TECHNICAL_PARAMETER_MODEL_NAME_DEFAULT,
+    AnalysisRunService,
     ArtifactMaintenanceWorker,
     ArtifactScanStatus,
     ArtifactSecurityScanner,
@@ -61,11 +63,15 @@ from application import (
     RequirementExtractionService,
     ResponseMatrixItemNotFoundError,
     ResponseMatrixService,
+    ReviewAgentError,
+    ReviewAgentService,
     ReviewNotAllowedError,
     RuntimeSecurityConfig,
     ScoringExtractionError,
     ScoringExtractionService,
     TaskWorker,
+    TechnicalParameterExtractionError,
+    TechnicalParameterExtractionService,
     build_export_approval_config_from_environment,
 )
 from domain import (
@@ -90,9 +96,14 @@ from domain import (
     ResponseMatrixItem,
     RetrievalQuery,
     RetrievalResult,
+    ReviewAgentRunRecord,
+    ReviewAgentRunView,
+    ReviewSuggestionRecord,
     TaskType,
 )
 from domain.document import (
+    AnalysisRunRecord,
+    AnalysisRunView,
     DocumentRecord,
     OcrPageText,
     OcrTaskStatus,
@@ -125,6 +136,9 @@ from providers.fake import FakeOCRProvider
 from providers.interfaces import LLMProvider, OCRProvider, ProviderRegistry
 from providers.ocr_adapter import build_ocr_provider_from_environment
 from providers.requirement_llm import build_requirement_llm_provider_from_environment
+from providers.technical_parameter_llm import (
+    build_technical_parameter_llm_provider_from_environment,
+)
 
 # The response body a bidder writes is prose, not a document dump; the cap keeps an
 # uploaded chapter from being pasted straight back into the matrix.
@@ -208,6 +222,38 @@ class RequirementRunCreateRequest(BaseModel):
     document_id: str = Field(min_length=1)
     timeout_seconds: float = Field(default=30.0, gt=0, le=60.0)
     max_retries: int = Field(default=2, ge=0, le=3)
+
+
+class TechnicalParameterRunCreateRequest(BaseModel):
+    """Body of a technical-parameter extraction request.
+
+    Provider configuration is resolved at startup. The request only selects a parsed
+    document and the execution budget.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str = Field(min_length=1)
+    timeout_seconds: float = Field(default=30.0, gt=0, le=60.0)
+    max_retries: int = Field(default=2, ge=0, le=3)
+
+
+class AnalysisRunCreateRequest(BaseModel):
+    """Body of a project analysis run request.
+
+    Provider, model, prompt, mode and data-level choices are intentionally excluded.
+    The run only selects the parsed source document and the execution budget.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str = Field(min_length=1)
+    timeout_seconds: float = Field(default=30.0, gt=0, le=60.0)
+    max_retries: int = Field(default=2, ge=0, le=3)
+
+
+class ReviewAgentRunCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
 
 class EvidenceSelectionRequest(BaseModel):
@@ -331,7 +377,14 @@ def _permission_for_request(request: Request) -> Permission | None:
         return Permission.DOCUMENT_WRITE if method == "POST" else Permission.DOCUMENT_READ
     if "/members" in path:
         return Permission.PROJECT_ADMIN
-    if "/requirement-runs" in path or "/scoring-runs" in path:
+    if (
+        "/analysis-runs" in path
+        or "/review-agent-runs" in path
+        or "/review-suggestions" in path
+        or "/requirement-runs" in path
+        or "/scoring-runs" in path
+        or "/technical-parameter" in path
+    ):
         return Permission.REQUIREMENT_WRITE if method == "POST" else Permission.REQUIREMENT_READ
     if path.endswith("/search"):
         return Permission.DOCUMENT_READ
@@ -362,7 +415,10 @@ class AppBundle:
     task_worker: TaskWorker | None = None
     scoring_service: ScoringExtractionService | None = None
     requirement_service: RequirementExtractionService | None = None
+    technical_parameter_service: TechnicalParameterExtractionService | None = None
     response_matrix_service: ResponseMatrixService | None = None
+    analysis_run_service: AnalysisRunService | None = None
+    review_agent_service: ReviewAgentService | None = None
 
 
 def create_app(
@@ -371,6 +427,7 @@ def create_app(
     ocr_provider: OCRProvider | None = None,
     scoring_service: ScoringExtractionService | None = None,
     requirement_service: RequirementExtractionService | None = None,
+    technical_parameter_service: TechnicalParameterExtractionService | None = None,
     enable_ocr_worker: bool = False,
     ocr_worker_poll_interval_seconds: float = 1.0,
     export_approval: ExportApprovalConfig | None = None,
@@ -433,6 +490,13 @@ def create_app(
         repository=export_repository,
         storage=selected_artifact_storage,
     )
+    analysis_run_service = AnalysisRunService(
+        document_repository=document_repository,
+        requirement_service=requirement_service,
+        technical_parameter_service=technical_parameter_service,
+        response_matrix_service=response_matrix_service,
+    )
+    review_agent_service = ReviewAgentService(document_repository=document_repository)
     artifact_maintenance = (
         ArtifactMaintenanceWorker(
             lifecycle=export_artifact_lifecycle,
@@ -505,7 +569,10 @@ def create_app(
         policy_engine=policy_engine,
         scoring_service=scoring_service,
         requirement_service=requirement_service,
+        technical_parameter_service=technical_parameter_service,
         response_matrix_service=response_matrix_service,
+        analysis_run_service=analysis_run_service,
+        review_agent_service=review_agent_service,
         identity_repository=identity_repository,
         authentication_service=selected_authentication_service,
         authorization_service=authorization_service,
@@ -1363,6 +1430,294 @@ def create_app(
             raise ApiError(404, "REQUIREMENT_RUN_NOT_FOUND", "requirement run was not found")
         return {"requirement_run": view.model_dump(mode="json")}
 
+    @app.post("/v1/projects/{project_id}/technical-parameter-runs")
+    def create_technical_parameter_run(
+        project_id: str,
+        payload: TechnicalParameterRunCreateRequest,
+        request: Request,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> dict[str, object]:
+        bundle = request.app.state.bundle
+        project = _get_project_or_404(bundle=bundle, project_id=project_id)
+        service = bundle.technical_parameter_service
+        if service is None:
+            raise ApiError(
+                503,
+                "TECHNICAL_PARAMETER_SERVICE_UNAVAILABLE",
+                "technical parameter extraction is not configured for this deployment",
+            )
+        context = _build_execution_context(
+            policy_engine=bundle.policy_engine,
+            project=project,
+            request_id=request.state.request_id,
+        )
+        document_api = _document_api(bundle=bundle, project=project)
+        try:
+            result = document_api.extract_technical_parameters(
+                project_id=project_id,
+                document_id=payload.document_id,
+                execution_context=context,
+                idempotency_key=idempotency_key,
+                timeout_seconds=payload.timeout_seconds,
+                max_retries=payload.max_retries,
+            )
+        except DocumentServiceError as exc:
+            raise _document_service_http_error(exc) from exc
+        except TechnicalParameterExtractionError as exc:
+            raise _technical_parameter_service_http_error(exc) from exc
+        except TimeoutError as exc:
+            raise ApiError(
+                504,
+                "TECHNICAL_PARAMETER_EXTRACTION_TIMEOUT",
+                "technical parameter extraction is still running",
+            ) from exc
+        except ValueError as exc:
+            raise _technical_parameter_value_http_error(exc) from exc
+        except RuntimeError as exc:
+            raise ApiError(
+                503,
+                "TECHNICAL_PARAMETER_SERVICE_ERROR",
+                "technical parameter extraction could not be completed",
+            ) from exc
+        except sqlite3.Error as exc:
+            raise ApiError(
+                503,
+                "TECHNICAL_PARAMETER_STORAGE_ERROR",
+                "technical parameter store unavailable",
+            ) from exc
+        view = bundle.document_repository.get_latest_technical_parameter_run(
+            project_id=project.project_id,
+            document_id=payload.document_id,
+        )
+        return {
+            "result": result,
+            "technical_parameter_run": None if view is None else view.model_dump(mode="json"),
+        }
+
+    @app.get("/v1/technical-parameter-runs/{run_id}")
+    def get_technical_parameter_run(
+        run_id: str,
+        request: Request,
+        project_id: str | None = Query(default=None),
+    ) -> dict[str, object]:
+        bundle = request.app.state.bundle
+        project = _get_technical_parameter_run_scope_or_404(
+            bundle=bundle,
+            run_id=run_id,
+            project_id=project_id,
+        )
+        try:
+            view = _document_api(bundle=bundle, project=project).get_technical_parameter_run(
+                project_id=project.project_id,
+                run_id=run_id,
+            )
+        except ValueError as exc:
+            raise _technical_parameter_value_http_error(exc) from exc
+        except RuntimeError as exc:
+            raise ApiError(503, "TECHNICAL_PARAMETER_SERVICE_ERROR", str(exc)) from exc
+        except sqlite3.Error as exc:
+            raise ApiError(
+                503,
+                "TECHNICAL_PARAMETER_STORAGE_ERROR",
+                "technical parameter store unavailable",
+            ) from exc
+        return {"technical_parameter_run": view.model_dump(mode="json")}
+
+    @app.get("/v1/projects/{project_id}/technical-parameters")
+    def list_technical_parameters(project_id: str, request: Request) -> dict[str, object]:
+        bundle = request.app.state.bundle
+        project = _get_project_or_404(bundle=bundle, project_id=project_id)
+        service = bundle.technical_parameter_service
+        if service is None:
+            raise ApiError(
+                503,
+                "TECHNICAL_PARAMETER_SERVICE_UNAVAILABLE",
+                "technical parameter extraction is not configured for this deployment",
+            )
+        try:
+            parameters = _document_api(bundle=bundle, project=project).list_technical_parameters(
+                project_id=project.project_id
+            )
+        except RuntimeError as exc:
+            raise ApiError(503, "TECHNICAL_PARAMETER_SERVICE_ERROR", str(exc)) from exc
+        except sqlite3.Error as exc:
+            raise ApiError(
+                503,
+                "TECHNICAL_PARAMETER_STORAGE_ERROR",
+                "technical parameter store unavailable",
+            ) from exc
+        return {
+            "project_id": project.project_id,
+            "technical_parameters": [item.model_dump(mode="json") for item in parameters],
+            "total": len(parameters),
+        }
+
+    @app.post("/v1/projects/{project_id}/analysis-runs")
+    def create_analysis_run(
+        project_id: str,
+        payload: AnalysisRunCreateRequest,
+        request: Request,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> dict[str, object]:
+        bundle = request.app.state.bundle
+        project = _get_project_or_404(bundle=bundle, project_id=project_id)
+        context = _build_execution_context(
+            policy_engine=bundle.policy_engine,
+            project=project,
+            request_id=request.state.request_id,
+        )
+        service = _analysis_run_service(bundle)
+        try:
+            run = service.run_analysis(
+                document_api=_document_api(bundle=bundle, project=project),
+                project_id=project.project_id,
+                document_id=payload.document_id,
+                execution_context=context,
+                idempotency_key=idempotency_key,
+                timeout_seconds=payload.timeout_seconds,
+                max_retries=payload.max_retries,
+            )
+        except TimeoutError as exc:
+            raise ApiError(504, "ANALYSIS_RUN_TIMEOUT", "analysis run is still running") from exc
+        except ValueError as exc:
+            raise _analysis_value_http_error(exc) from exc
+        except RuntimeError as exc:
+            raise ApiError(
+                503,
+                "ANALYSIS_RUN_SERVICE_ERROR",
+                "analysis run could not be completed",
+            ) from exc
+        except sqlite3.Error as exc:
+            raise ApiError(
+                503,
+                "ANALYSIS_RUN_STORAGE_ERROR",
+                "analysis run store unavailable",
+            ) from exc
+        return {"analysis_run": _analysis_run_payload(run)}
+
+    @app.get("/v1/analysis-runs/{run_id}")
+    def get_analysis_run(
+        run_id: str,
+        request: Request,
+        project_id: str = Query(...),
+    ) -> dict[str, object]:
+        bundle = request.app.state.bundle
+        project = _get_analysis_run_scope_or_404(
+            bundle=bundle,
+            run_id=run_id,
+            project_id=project_id,
+        )
+        try:
+            run = _analysis_run_service(bundle).get_analysis_run(
+                project_id=project.project_id,
+                run_id=run_id,
+            )
+        except ValueError as exc:
+            raise _analysis_value_http_error(exc) from exc
+        except sqlite3.Error as exc:
+            raise ApiError(
+                503,
+                "ANALYSIS_RUN_STORAGE_ERROR",
+                "analysis run store unavailable",
+            ) from exc
+        return {"analysis_run": _analysis_run_payload(run)}
+
+    @app.post("/v1/projects/{project_id}/review-agent-runs")
+    def create_review_agent_run(
+        project_id: str,
+        payload: ReviewAgentRunCreateRequest,
+        request: Request,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> dict[str, object]:
+        bundle = request.app.state.bundle
+        project = _get_project_or_404(bundle=bundle, project_id=project_id)
+        context = _build_execution_context(
+            policy_engine=bundle.policy_engine,
+            project=project,
+            request_id=request.state.request_id,
+        )
+        service = _review_agent_service(bundle)
+        try:
+            run, suggestions = service.run_review_agent(
+                project_id=project_id,
+                execution_context=context,
+                idempotency_key=idempotency_key,
+            )
+        except ValueError as exc:
+            raise _review_agent_value_http_error(exc) from exc
+        except ReviewAgentError as exc:
+            raise ApiError(503, exc.code.upper(), exc.message) from exc
+        except sqlite3.Error as exc:
+            raise ApiError(
+                503,
+                "REVIEW_AGENT_STORAGE_ERROR",
+                "review agent store unavailable",
+            ) from exc
+        return {
+            "review_agent_run": _review_agent_run_payload(run),
+            "review_suggestions": [_review_suggestion_payload(item) for item in suggestions],
+            "total": len(suggestions),
+        }
+
+    @app.get("/v1/review-agent-runs/{run_id}")
+    def get_review_agent_run(
+        run_id: str,
+        request: Request,
+        project_id: str = Query(...),
+    ) -> dict[str, object]:
+        bundle = request.app.state.bundle
+        project = _get_review_agent_run_scope_or_404(
+            bundle=bundle,
+            run_id=run_id,
+            project_id=project_id,
+        )
+        try:
+            run = _review_agent_service(bundle).get_review_agent_run(
+                project_id=project.project_id,
+                run_id=run_id,
+            )
+        except ValueError as exc:
+            raise _review_agent_value_http_error(exc) from exc
+        except sqlite3.Error as exc:
+            raise ApiError(
+                503,
+                "REVIEW_AGENT_STORAGE_ERROR",
+                "review agent store unavailable",
+            ) from exc
+        return {"review_agent_run": _review_agent_run_payload(run)}
+
+    @app.get("/v1/projects/{project_id}/review-suggestions")
+    def list_review_suggestions(project_id: str, request: Request) -> dict[str, object]:
+        bundle = request.app.state.bundle
+        _get_project_or_404(bundle=bundle, project_id=project_id)
+        latest_run = bundle.document_repository.get_latest_completed_review_agent_run(
+            project_id=project_id
+        )
+        if latest_run is None:
+            return {
+                "project_id": project_id,
+                "review_agent_run_id": None,
+                "review_suggestions": [],
+                "total": 0,
+            }
+        try:
+            suggestions = _review_agent_service(bundle).list_review_suggestions(
+                project_id=project_id,
+                review_agent_run_id=latest_run.run_id,
+            )
+        except sqlite3.Error as exc:
+            raise ApiError(
+                503,
+                "REVIEW_AGENT_STORAGE_ERROR",
+                "review agent store unavailable",
+            ) from exc
+        return {
+            "project_id": project_id,
+            "review_agent_run_id": latest_run.run_id,
+            "review_suggestions": [_review_suggestion_payload(item) for item in suggestions],
+            "total": len(suggestions),
+        }
+
     @app.get("/v1/projects/{project_id}/requirements")
     def list_requirements(
         project_id: str,
@@ -2096,6 +2451,7 @@ def _document_api(*, bundle: AppBundle, project: ProjectRecord) -> DocumentApi:
         retrieval_service=bundle.retrieval_service,
         requirement_service=bundle.requirement_service,
         scoring_service=bundle.scoring_service,
+        technical_parameter_service=bundle.technical_parameter_service,
     )
 
 
@@ -2185,6 +2541,42 @@ def _get_scoring_run_scope_or_404(
         raise ApiError(404, "SCORING_RUN_NOT_FOUND", "scoring run was not found")
     if project_id is not None and project_id != actual_project_id:
         raise ApiError(404, "SCORING_RUN_NOT_FOUND", "scoring run was not found")
+    return _get_project_or_404(bundle=bundle, project_id=actual_project_id)
+
+
+def _get_technical_parameter_run_scope_or_404(
+    *,
+    bundle: AppBundle,
+    run_id: str,
+    project_id: str | None,
+) -> ProjectRecord:
+    actual_project_id = bundle.document_repository.get_technical_parameter_run_project_id(
+        run_id=run_id
+    )
+    if actual_project_id is None:
+        raise ApiError(
+            404,
+            "TECHNICAL_PARAMETER_RUN_NOT_FOUND",
+            "technical parameter run was not found",
+        )
+    if project_id is not None and project_id != actual_project_id:
+        raise ApiError(
+            404,
+            "TECHNICAL_PARAMETER_RUN_NOT_FOUND",
+            "technical parameter run was not found",
+        )
+    return _get_project_or_404(bundle=bundle, project_id=actual_project_id)
+
+
+def _get_analysis_run_scope_or_404(
+    *,
+    bundle: AppBundle,
+    run_id: str,
+    project_id: str,
+) -> ProjectRecord:
+    actual_project_id = bundle.document_repository.get_analysis_run_project_id(run_id=run_id)
+    if actual_project_id is None or project_id != actual_project_id:
+        raise ApiError(404, "ANALYSIS_RUN_NOT_FOUND", "analysis run was not found")
     return _get_project_or_404(bundle=bundle, project_id=actual_project_id)
 
 
@@ -2376,6 +2768,10 @@ def _scoring_service_http_error(exc: ScoringExtractionError) -> ApiError:
     return ApiError(503, exc.error_code.upper(), str(exc))
 
 
+def _technical_parameter_service_http_error(exc: TechnicalParameterExtractionError) -> ApiError:
+    return ApiError(503, exc.code.upper(), exc.message)
+
+
 def _scoring_value_http_error(exc: ValueError) -> ApiError:
     message = str(exc)
     if "not found" in message:
@@ -2401,6 +2797,102 @@ def _requirement_value_http_error(exc: ValueError) -> ApiError:
             "idempotency key was already used for a different request",
         )
     return ApiError(400, "REQUIREMENT_REQUEST_INVALID", "requirement extraction request is invalid")
+
+
+def _technical_parameter_value_http_error(exc: ValueError) -> ApiError:
+    message = str(exc)
+    if "not found" in message:
+        return ApiError(
+            404,
+            "TECHNICAL_PARAMETER_RUN_NOT_FOUND",
+            "technical parameter run was not found",
+        )
+    if "document parse required" in message:
+        return ApiError(
+            400,
+            "DOCUMENT_PARSE_REQUIRED",
+            "document must be parsed before technical parameter extraction",
+        )
+    if "idempotency_key" in message:
+        return ApiError(
+            409,
+            "IDEMPOTENCY_KEY_CONFLICT",
+            "idempotency key was already used for a different request",
+        )
+    return ApiError(
+        400,
+        "TECHNICAL_PARAMETER_REQUEST_INVALID",
+        "technical parameter extraction request is invalid",
+    )
+
+
+def _analysis_value_http_error(exc: ValueError) -> ApiError:
+    message = str(exc)
+    if "not found" in message:
+        return ApiError(404, "ANALYSIS_RUN_NOT_FOUND", "analysis run was not found")
+    if "document parse required" in message:
+        return ApiError(
+            400,
+            "DOCUMENT_PARSE_REQUIRED",
+            "document must be parsed before analysis",
+        )
+    if "idempotency_key" in message:
+        return ApiError(
+            409,
+            "IDEMPOTENCY_KEY_CONFLICT",
+            "idempotency key was already used for a different request",
+        )
+    return ApiError(400, "ANALYSIS_RUN_REQUEST_INVALID", "analysis run request is invalid")
+
+
+def _review_agent_service(bundle: AppBundle) -> ReviewAgentService:
+    service = bundle.review_agent_service
+    if service is None:
+        raise ApiError(
+            503,
+            "REVIEW_AGENT_SERVICE_UNAVAILABLE",
+            "review agent service is not configured for this deployment",
+        )
+    return service
+
+
+def _review_agent_run_payload(run: ReviewAgentRunRecord | ReviewAgentRunView) -> dict[str, object]:
+    return cast(dict[str, object], jsonable_encoder(run.model_dump(mode="json")))
+
+
+def _review_suggestion_payload(suggestion: ReviewSuggestionRecord) -> dict[str, object]:
+    return cast(dict[str, object], jsonable_encoder(suggestion.model_dump(mode="json")))
+
+
+def _review_agent_value_http_error(exc: ValueError) -> ApiError:
+    message = str(exc)
+    if "not found" in message:
+        return ApiError(404, "REVIEW_AGENT_RUN_NOT_FOUND", "review agent run was not found")
+    if "must not be empty" in message:
+        return ApiError(
+            400,
+            "REVIEW_AGENT_REQUEST_INVALID",
+            "review agent request is invalid",
+        )
+    if "idempotency_key" in message:
+        return ApiError(
+            409,
+            "IDEMPOTENCY_KEY_CONFLICT",
+            "idempotency key was already used for a different request",
+        )
+    return ApiError(400, "REVIEW_AGENT_REQUEST_INVALID", "review agent request is invalid")
+
+
+def _get_review_agent_run_scope_or_404(
+    *,
+    bundle: AppBundle,
+    run_id: str,
+    project_id: str,
+) -> ProjectRecord:
+    actual_project_id = bundle.document_repository.get_review_agent_run_project_id(run_id=run_id)
+    if actual_project_id is None or project_id != actual_project_id:
+        raise ApiError(404, "REVIEW_AGENT_RUN_NOT_FOUND", "review agent run was not found")
+    return _get_project_or_404(bundle=bundle, project_id=actual_project_id)
 
 
 # Every failure the response-matrix service can raise, mapped to a stable code below.
@@ -2445,6 +2937,21 @@ def _response_matrix_service(bundle: AppBundle) -> ResponseMatrixService:
     return service
 
 
+def _analysis_run_service(bundle: AppBundle) -> AnalysisRunService:
+    service = bundle.analysis_run_service
+    if service is None:
+        raise ApiError(
+            503,
+            "ANALYSIS_RUN_SERVICE_UNAVAILABLE",
+            "analysis run service is not configured for this deployment",
+        )
+    return service
+
+
+def _analysis_run_payload(run: AnalysisRunRecord | AnalysisRunView) -> dict[str, object]:
+    return cast(dict[str, object], jsonable_encoder(run.model_dump(mode="json")))
+
+
 def _matrix_items_payload(
     *, project_id: str, items: Sequence[ResponseMatrixItem]
 ) -> dict[str, object]:
@@ -2487,6 +2994,25 @@ def build_requirement_extraction_service(
     )
 
 
+def build_technical_parameter_extraction_service(
+    *,
+    data_dir: Path | str | None,
+    runtime_security_config: RuntimeSecurityConfig,
+    technical_parameter_llm_provider: LLMProvider | None,
+    model_name: str,
+) -> TechnicalParameterExtractionService | None:
+    if technical_parameter_llm_provider is None:
+        return None
+    resolve_data_root(data_dir).mkdir(parents=True, exist_ok=True)
+    repository = DocumentRepository(resolve_database_path(data_dir))
+    return TechnicalParameterExtractionService(
+        document_repository=repository,
+        provider_registry=ProviderRegistry(public_llm=technical_parameter_llm_provider),
+        runtime_security_config=runtime_security_config,
+        model_name=model_name,
+    )
+
+
 def _local_dev_app() -> FastAPI:
     """Assemble the app used by ``uvicorn api.main:app`` for local development.
 
@@ -2496,18 +3022,23 @@ def _local_dev_app() -> FastAPI:
     requests with a configuration that was silently rejected.
     """
     requirement_llm_provider = build_requirement_llm_provider_from_environment()
+    technical_parameter_llm_provider = build_technical_parameter_llm_provider_from_environment()
     providers: tuple[ProviderEndpointConfig, ...] = ()
-    if requirement_llm_provider is not None:
-        providers = (
-            ProviderEndpointConfig(
-                kind=ProviderKind.LLM,
-                name=requirement_llm_provider.provider_name,
-                endpoint=requirement_llm_provider.endpoint,
-                deployment_scope=DeploymentScope.PRIVATE,
-                data_retention=DataRetention.NONE,
-                telemetry_enabled=False,
-            ),
-        )
+    provider_configs: list[ProviderEndpointConfig] = []
+    for llm_provider in (requirement_llm_provider, technical_parameter_llm_provider):
+        if llm_provider is not None:
+            provider_configs.append(
+                ProviderEndpointConfig(
+                    kind=ProviderKind.LLM,
+                    name=llm_provider.provider_name,
+                    endpoint=llm_provider.endpoint,
+                    deployment_scope=DeploymentScope.PRIVATE,
+                    data_retention=DataRetention.NONE,
+                    telemetry_enabled=False,
+                )
+            )
+    if provider_configs:
+        providers = tuple(provider_configs)
     runtime_security_config = RuntimeSecurityConfig(
         mode=LOCAL_DEV_DEPLOYMENT_MODE,
         providers=providers,
@@ -2523,6 +3054,16 @@ def _local_dev_app() -> FastAPI:
                 REQUIREMENT_MODEL_NAME_DEFAULT
                 if requirement_llm_provider is None
                 else requirement_llm_provider.provider_name
+            ),
+        ),
+        technical_parameter_service=build_technical_parameter_extraction_service(
+            data_dir=None,
+            runtime_security_config=runtime_security_config,
+            technical_parameter_llm_provider=technical_parameter_llm_provider,
+            model_name=(
+                TECHNICAL_PARAMETER_MODEL_NAME_DEFAULT
+                if technical_parameter_llm_provider is None
+                else technical_parameter_llm_provider.provider_name
             ),
         ),
     )

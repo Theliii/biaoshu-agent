@@ -15,6 +15,9 @@ from agents import (
     REQUIREMENT_MAX_OUTPUT_TOKENS,
     REQUIREMENT_MAX_RETRIES,
     REQUIREMENT_MAX_TIMEOUT_SECONDS,
+    TECHNICAL_PARAMETER_MAX_OUTPUT_TOKENS,
+    TECHNICAL_PARAMETER_MAX_RETRIES,
+    TECHNICAL_PARAMETER_MAX_TIMEOUT_SECONDS,
     TableReference,
 )
 from application.document_service import DocumentParsingService, ParsedDocumentView
@@ -26,6 +29,7 @@ from application.retrieval_service import (
 from domain import ExecutionContext
 from domain.document import (
     DocumentRecord,
+    DocumentStatus,
     DocumentUploadInput,
     OcrPageText,
     OcrTaskView,
@@ -35,8 +39,10 @@ from domain.document import (
     RequirementRunView,
     ScoringResultView,
     ScoringRunView,
+    TechnicalParameterRunView,
 )
 from domain.retrieval import RetrievalQuery, RetrievalResult
+from domain.technical_parameters import TechnicalParameterItemRecord
 
 
 class RequirementExtractionServiceLike(Protocol):
@@ -91,11 +97,45 @@ class ScoringExtractionServiceLike(Protocol):
     ) -> ScoringResultView: ...
 
 
+class TechnicalParameterExtractionServiceLike(Protocol):
+    @property
+    def model_name(self) -> str: ...
+
+    @property
+    def prompt_version(self) -> str: ...
+
+    def extract_technical_parameters(
+        self,
+        *,
+        project_id: str,
+        document_id: str,
+        execution_context: ExecutionContext,
+        source_blocks: Sequence[ParsedDocumentBlock],
+        source_table_references: Sequence[TableReference] | None = None,
+        section_ids: list[str] | tuple[str, ...] | None = None,
+        idempotency_key: str | None = None,
+        timeout_seconds: float = 30.0,
+        max_retries: int = 2,
+        max_output_tokens: int = 4096,
+    ) -> Mapping[str, object]: ...
+
+    def get_technical_parameter_run(
+        self, *, project_id: str, run_id: str
+    ) -> TechnicalParameterRunView: ...
+
+    def list_technical_parameters(
+        self,
+        *,
+        project_id: str,
+    ) -> list[TechnicalParameterItemRecord]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class DocumentApi:
     service: DocumentParsingService
     requirement_service: RequirementExtractionServiceLike | None = None
     scoring_service: ScoringExtractionServiceLike | None = None
+    technical_parameter_service: TechnicalParameterExtractionServiceLike | None = None
     retrieval_service: DocumentRetrievalService | None = None
     vector_retrieval_service: VectorRetrievalService | None = None
     hybrid_retrieval_service: HybridSearchService | None = None
@@ -378,6 +418,65 @@ class DocumentApi:
             max_retries=max_retries,
         )
 
+    def extract_technical_parameters(
+        self,
+        *,
+        project_id: str,
+        document_id: str,
+        execution_context: ExecutionContext,
+        section_ids: list[str] | tuple[str, ...] | None = None,
+        idempotency_key: str | None = None,
+        timeout_seconds: float = 30.0,
+        max_retries: int = 2,
+        max_output_tokens: int = 4096,
+    ) -> Mapping[str, object]:
+        """POST /v1/projects/{project_id}/technical-parameter-runs"""
+        if execution_context.project_id != project_id:
+            raise ValueError("execution_context.project_id must match project_id")
+        _validate_technical_parameter_execution_parameters(
+            timeout_seconds=timeout_seconds,
+            max_retries=max_retries,
+            max_output_tokens=max_output_tokens,
+        )
+        if self.technical_parameter_service is None:
+            raise RuntimeError("technical parameter service is not configured")
+        parsed_document = self.get_parsed_document(project_id=project_id, document_id=document_id)
+        if (
+            parsed_document.document.status is not DocumentStatus.PARSED
+            or not parsed_document.blocks
+        ):
+            raise ValueError("document parse required")
+        table_references = tuple(
+            _table_reference_from_parsed_table(document_id=document_id, table=table)
+            for table in parsed_document.tables
+        )
+        return self.technical_parameter_service.extract_technical_parameters(
+            project_id=project_id,
+            document_id=document_id,
+            execution_context=execution_context,
+            source_blocks=parsed_document.blocks,
+            source_table_references=table_references,
+            section_ids=section_ids,
+            idempotency_key=idempotency_key,
+            timeout_seconds=timeout_seconds,
+            max_retries=max_retries,
+            max_output_tokens=max_output_tokens,
+        )
+
+    def get_technical_parameter_run(
+        self, *, project_id: str, run_id: str
+    ) -> TechnicalParameterRunView:
+        if self.technical_parameter_service is None:
+            raise RuntimeError("technical parameter service is not configured")
+        return self.technical_parameter_service.get_technical_parameter_run(
+            project_id=project_id, run_id=run_id
+        )
+
+    def list_technical_parameters(self, *, project_id: str) -> list[TechnicalParameterItemRecord]:
+        if self.technical_parameter_service is None:
+            raise RuntimeError("technical parameter service is not configured")
+        return self.technical_parameter_service.list_technical_parameters(project_id=project_id)
+
     def get_scoring_run(self, *, project_id: str, run_id: str) -> ScoringRunView:
         """GET /v1/projects/{project_id}/scoring-runs/{run_id}"""
         if self.scoring_service is None:
@@ -478,6 +577,36 @@ def _validate_requirement_execution_parameters(
     if max_output_tokens > REQUIREMENT_MAX_OUTPUT_TOKENS:
         raise ValueError(
             f"max_output_tokens must be less than or equal to {REQUIREMENT_MAX_OUTPUT_TOKENS}"
+        )
+
+
+def _validate_technical_parameter_execution_parameters(
+    *,
+    timeout_seconds: float,
+    max_retries: int,
+    max_output_tokens: int,
+) -> None:
+    if not math.isfinite(timeout_seconds):
+        raise ValueError("timeout_seconds must be finite")
+    if timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be positive")
+    if timeout_seconds > TECHNICAL_PARAMETER_MAX_TIMEOUT_SECONDS:
+        raise ValueError(
+            "timeout_seconds must be less than or equal to "
+            f"{TECHNICAL_PARAMETER_MAX_TIMEOUT_SECONDS}"
+        )
+    if max_retries < 0:
+        raise ValueError("max_retries must be non-negative")
+    if max_retries > TECHNICAL_PARAMETER_MAX_RETRIES:
+        raise ValueError(
+            f"max_retries must be less than or equal to {TECHNICAL_PARAMETER_MAX_RETRIES}"
+        )
+    if max_output_tokens <= 0:
+        raise ValueError("max_output_tokens must be positive")
+    if max_output_tokens > TECHNICAL_PARAMETER_MAX_OUTPUT_TOKENS:
+        raise ValueError(
+            "max_output_tokens must be less than or equal to "
+            f"{TECHNICAL_PARAMETER_MAX_OUTPUT_TOKENS}"
         )
 
 

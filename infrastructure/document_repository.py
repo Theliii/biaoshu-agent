@@ -8,6 +8,10 @@ from pathlib import Path
 from typing import Any
 
 from domain.document import (
+    AnalysisRunRecord,
+    AnalysisRunStageRecord,
+    AnalysisRunStatus,
+    AnalysisRunView,
     BoundingBox,
     DocumentFileType,
     DocumentRecord,
@@ -27,13 +31,26 @@ from domain.document import (
     ScoringRunRecord,
     ScoringRunStatus,
     ScoringRunView,
+    TechnicalParameterRunRecord,
+    TechnicalParameterRunStatus,
+    TechnicalParameterRunView,
 )
 from domain.requirements import (
+    EvidenceReference,
     RequirementItemRecord,
     RequirementReviewStatus,
     ResponseMatrixItem,
     ResponseMatrixReviewRecord,
+    ReviewAgentRunRecord,
+    ReviewAgentRunStatus,
+    ReviewAgentRunView,
+    ReviewSuggestionAction,
+    ReviewSuggestionReasonCode,
+    ReviewSuggestionRecord,
+    RuleCode,
+    RuleStatus,
 )
+from domain.technical_parameters import TechnicalParameterItemRecord
 
 from .migrations import SQLITE_BUSY_TIMEOUT_SECONDS, migrate_database
 
@@ -625,6 +642,62 @@ class DocumentRepository:
             and (review_status is None or item.review_status.value == review_status)
         ]
 
+    def replace_technical_parameter_items(
+        self,
+        *,
+        project_id: str,
+        technical_parameter_run_id: str,
+        document_id: str,
+        items: list[TechnicalParameterItemRecord],
+    ) -> list[TechnicalParameterItemRecord]:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                DELETE FROM technical_parameter_items
+                WHERE project_id = ? AND technical_parameter_run_id = ?
+                """,
+                (project_id, technical_parameter_run_id),
+            )
+            for item in items:
+                if (
+                    item.project_id != project_id
+                    or item.document_id != document_id
+                    or item.technical_parameter_run_id != technical_parameter_run_id
+                ):
+                    raise ValueError("technical parameter item ownership mismatch")
+                connection.execute(
+                    """INSERT INTO technical_parameter_items
+                    (parameter_id, project_id, technical_parameter_run_id,
+                     document_id, payload_json)
+                    VALUES (?, ?, ?, ?, ?)""",
+                    (
+                        item.parameter_id,
+                        project_id,
+                        technical_parameter_run_id,
+                        document_id,
+                        _json_payload(item.model_dump(mode="json")),
+                    ),
+                )
+        return items
+
+    def list_technical_parameter_items(
+        self,
+        *,
+        project_id: str,
+    ) -> list[TechnicalParameterItemRecord]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT tp.payload_json FROM technical_parameter_items tp
+                JOIN documents d ON d.document_id = tp.document_id
+                WHERE tp.project_id = ? AND d.status != ?
+                ORDER BY tp.created_at, tp.parameter_id""",
+                (project_id, DocumentStatus.DELETED.value),
+            ).fetchall()
+        return [
+            TechnicalParameterItemRecord.model_validate(json.loads(row["payload_json"]))
+            for row in rows
+        ]
+
     def insert_response_matrix_item_if_absent(self, item: ResponseMatrixItem) -> ResponseMatrixItem:
         """Create a matrix row for a requirement, or return the row that already exists.
 
@@ -734,6 +807,356 @@ class DocumentRepository:
                 (project_id, matrix_item_id),
             ).fetchall()
         return [_response_matrix_review_from_row(row) for row in rows]
+
+    def insert_review_agent_run_if_absent(
+        self, record: ReviewAgentRunRecord
+    ) -> ReviewAgentRunRecord:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO review_agent_runs(
+                    run_id,
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    status,
+                    result_json,
+                    error_code,
+                    error_message,
+                    execution_context_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.run_id,
+                    record.project_id,
+                    record.operation_name,
+                    record.idempotency_key,
+                    record.request_fingerprint,
+                    record.status.value,
+                    _json_payload(record.result_json),
+                    record.error_code,
+                    record.error_message,
+                    _json_payload(record.execution_context_json),
+                ),
+            )
+            row = connection.execute(
+                """
+                SELECT * FROM review_agent_runs
+                WHERE project_id = ? AND operation_name = ? AND idempotency_key = ?
+                """,
+                (record.project_id, record.operation_name, record.idempotency_key),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("review agent run insert did not produce a readable row")
+        return _review_agent_run_from_row(row)
+
+    def get_review_agent_run(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+    ) -> ReviewAgentRunRecord | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM review_agent_runs
+                WHERE project_id = ? AND operation_name = ? AND idempotency_key = ?
+                """,
+                (project_id, operation_name, idempotency_key),
+            ).fetchone()
+        return _review_agent_run_from_row(row) if row is not None else None
+
+    def get_review_agent_run_by_run_id(
+        self, *, project_id: str, run_id: str
+    ) -> ReviewAgentRunView | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM review_agent_runs
+                WHERE project_id = ? AND run_id = ?
+                """,
+                (project_id, run_id),
+            ).fetchone()
+        return _review_agent_run_view_from_row(row) if row is not None else None
+
+    def get_review_agent_run_project_id(self, *, run_id: str) -> str | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT project_id FROM review_agent_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+        return str(row["project_id"]) if row is not None else None
+
+    def get_latest_completed_review_agent_run(
+        self, *, project_id: str
+    ) -> ReviewAgentRunView | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT *
+                FROM review_agent_runs
+                WHERE project_id = ? AND status = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 1
+                """,
+                (project_id, ReviewAgentRunStatus.COMPLETED.value),
+            ).fetchone()
+        return _review_agent_run_view_from_row(row) if row is not None else None
+
+    def mark_review_agent_run_running(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+    ) -> ReviewAgentRunRecord:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE review_agent_runs
+                SET status = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND request_fingerprint = ?
+                  AND status IN (?, ?)
+                """,
+                (
+                    ReviewAgentRunStatus.RUNNING.value,
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    ReviewAgentRunStatus.PENDING.value,
+                    ReviewAgentRunStatus.RUNNING.value,
+                ),
+            )
+            row = connection.execute(
+                """
+                SELECT * FROM review_agent_runs
+                WHERE project_id = ? AND operation_name = ? AND idempotency_key = ?
+                """,
+                (project_id, operation_name, idempotency_key),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("review agent run not found after running update")
+        return _review_agent_run_from_row(row)
+
+    def replace_review_suggestions(
+        self,
+        *,
+        project_id: str,
+        review_agent_run_id: str,
+        suggestions: list[ReviewSuggestionRecord],
+    ) -> list[ReviewSuggestionRecord]:
+        with self._connect() as connection:
+            owned_run = connection.execute(
+                "SELECT 1 FROM review_agent_runs WHERE project_id = ? AND run_id = ?",
+                (project_id, review_agent_run_id),
+            ).fetchone()
+            if owned_run is None:
+                raise ValueError("review agent run was not found")
+            connection.execute(
+                """
+                DELETE FROM review_suggestions
+                WHERE project_id = ? AND review_agent_run_id = ?
+                """,
+                (project_id, review_agent_run_id),
+            )
+            for suggestion in suggestions:
+                if (
+                    suggestion.project_id != project_id
+                    or suggestion.review_agent_run_id != review_agent_run_id
+                ):
+                    raise ValueError("review suggestion ownership mismatch")
+                owned_item = connection.execute(
+                    """
+                    SELECT 1 FROM response_matrix_items
+                    WHERE project_id = ? AND matrix_item_id = ?
+                    """,
+                    (project_id, suggestion.matrix_item_id),
+                ).fetchone()
+                if owned_item is None:
+                    raise ValueError("response matrix item was not found")
+                connection.execute(
+                    """
+                    INSERT INTO review_suggestions(
+                        suggestion_id,
+                        review_agent_run_id,
+                        project_id,
+                        matrix_item_id,
+                        reason_code,
+                        suggested_action,
+                        message,
+                        evidence_refs_json,
+                        validation_rule_code,
+                        validation_rule_status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        suggestion.suggestion_id,
+                        suggestion.review_agent_run_id,
+                        suggestion.project_id,
+                        suggestion.matrix_item_id,
+                        suggestion.reason_code.value,
+                        suggestion.suggested_action.value,
+                        suggestion.message,
+                        _evidence_refs_payload(suggestion.evidence_refs),
+                        None
+                        if suggestion.validation_rule_code is None
+                        else suggestion.validation_rule_code.value,
+                        None
+                        if suggestion.validation_rule_status is None
+                        else suggestion.validation_rule_status.value,
+                    ),
+                )
+            rows = connection.execute(
+                """
+                SELECT * FROM review_suggestions
+                WHERE project_id = ? AND review_agent_run_id = ?
+                ORDER BY created_at, suggestion_id
+                """,
+                (project_id, review_agent_run_id),
+            ).fetchall()
+        return [_review_suggestion_from_row(row) for row in rows]
+
+    def mark_review_agent_run_completed(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+        result_json: dict[str, object],
+    ) -> ReviewAgentRunRecord:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE review_agent_runs
+                SET status = ?,
+                    result_json = ?,
+                    error_code = NULL,
+                    error_message = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND request_fingerprint = ?
+                """,
+                (
+                    ReviewAgentRunStatus.COMPLETED.value,
+                    _json_payload(result_json),
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                ),
+            )
+            row = connection.execute(
+                """
+                SELECT * FROM review_agent_runs
+                WHERE project_id = ? AND operation_name = ? AND idempotency_key = ?
+                """,
+                (project_id, operation_name, idempotency_key),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("review agent run not found after completion")
+        return _review_agent_run_from_row(row)
+
+    def mark_review_agent_run_failed(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+        error_code: str,
+        error_message: str,
+        result_json: dict[str, object] | None = None,
+    ) -> ReviewAgentRunRecord:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE review_agent_runs
+                SET status = ?,
+                    result_json = ?,
+                    error_code = ?,
+                    error_message = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND request_fingerprint = ?
+                """,
+                (
+                    ReviewAgentRunStatus.FAILED.value,
+                    _json_payload(result_json),
+                    error_code,
+                    error_message,
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                ),
+            )
+            row = connection.execute(
+                """
+                SELECT * FROM review_agent_runs
+                WHERE project_id = ? AND operation_name = ? AND idempotency_key = ?
+                """,
+                (project_id, operation_name, idempotency_key),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("review agent run not found after failure")
+        return _review_agent_run_from_row(row)
+
+    def list_review_suggestions(
+        self, *, project_id: str, review_agent_run_id: str | None = None
+    ) -> list[ReviewSuggestionRecord]:
+        with self._connect() as connection:
+            if review_agent_run_id is None:
+                rows = connection.execute(
+                    """
+                    SELECT s.*
+                    FROM review_suggestions s
+                    JOIN review_agent_runs r ON r.run_id = s.review_agent_run_id
+                    WHERE s.project_id = ?
+                      AND r.project_id = ?
+                      AND r.status = ?
+                      AND r.run_id = (
+                          SELECT run_id
+                          FROM review_agent_runs
+                          WHERE project_id = ? AND status = ?
+                          ORDER BY created_at DESC, rowid DESC
+                          LIMIT 1
+                      )
+                    ORDER BY s.created_at, s.suggestion_id
+                    """,
+                    (
+                        project_id,
+                        project_id,
+                        ReviewAgentRunStatus.COMPLETED.value,
+                        project_id,
+                        ReviewAgentRunStatus.COMPLETED.value,
+                    ),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """
+                    SELECT s.*
+                    FROM review_suggestions s
+                    JOIN review_agent_runs r ON r.run_id = s.review_agent_run_id
+                    WHERE s.project_id = ?
+                      AND r.project_id = ?
+                      AND s.review_agent_run_id = ?
+                    ORDER BY s.created_at, s.suggestion_id
+                    """,
+                    (project_id, project_id, review_agent_run_id),
+                ).fetchall()
+        return [_review_suggestion_from_row(row) for row in rows]
 
     def list_document_ids_by_status(self, *, project_id: str) -> tuple[frozenset[str], ...]:
         """Return (active, deleted) document ids for one project.
@@ -1128,6 +1551,758 @@ class DocumentRepository:
         if row is None:
             raise RuntimeError("requirement run not found after failure")
         return _requirement_run_from_row(row)
+
+    def get_technical_parameter_run(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+    ) -> TechnicalParameterRunRecord | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM technical_parameter_runs
+                WHERE project_id = ? AND operation_name = ? AND idempotency_key = ?
+                """,
+                (project_id, operation_name, idempotency_key),
+            ).fetchone()
+        return _technical_parameter_run_from_row(row) if row is not None else None
+
+    def get_technical_parameter_run_by_run_id(
+        self,
+        *,
+        project_id: str,
+        run_id: str,
+    ) -> TechnicalParameterRunView | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT t.*
+                FROM technical_parameter_runs t
+                JOIN documents d ON d.document_id = t.document_id
+                WHERE d.project_id = ? AND t.project_id = ? AND t.run_id = ? AND d.status != ?
+                """,
+                (project_id, project_id, run_id, DocumentStatus.DELETED.value),
+            ).fetchone()
+        return _technical_parameter_run_view_from_row(row) if row is not None else None
+
+    def get_technical_parameter_run_project_id(self, *, run_id: str) -> str | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT t.project_id
+                FROM technical_parameter_runs t
+                JOIN documents d ON d.document_id = t.document_id
+                WHERE t.run_id = ? AND d.status != ?
+                """,
+                (run_id, DocumentStatus.DELETED.value),
+            ).fetchone()
+        return str(row["project_id"]) if row is not None else None
+
+    def get_latest_technical_parameter_run(
+        self,
+        *,
+        project_id: str,
+        document_id: str,
+    ) -> TechnicalParameterRunView | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT t.*
+                FROM technical_parameter_runs t
+                JOIN documents d ON d.document_id = t.document_id
+                WHERE d.project_id = ? AND t.project_id = ? AND t.document_id = ? AND d.status != ?
+                ORDER BY t.created_at DESC, COALESCE(t.created_sequence, t.rowid) DESC
+                LIMIT 1
+                """,
+                (project_id, project_id, document_id, DocumentStatus.DELETED.value),
+            ).fetchone()
+        return _technical_parameter_run_view_from_row(row) if row is not None else None
+
+    def insert_technical_parameter_run_if_absent(
+        self,
+        record: TechnicalParameterRunRecord,
+    ) -> TechnicalParameterRunRecord:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO technical_parameter_runs(
+                    run_id,
+                    document_id,
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    status,
+                    result_json,
+                    error_code,
+                    error_message
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.run_id,
+                    record.document_id,
+                    record.project_id,
+                    record.operation_name,
+                    record.idempotency_key,
+                    record.request_fingerprint,
+                    record.status.value,
+                    _json_payload(record.result_json),
+                    record.error_code,
+                    record.error_message,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE technical_parameter_runs
+                SET created_sequence = rowid
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND created_sequence IS NULL
+                """,
+                (record.project_id, record.operation_name, record.idempotency_key),
+            )
+            row = connection.execute(
+                """
+                SELECT * FROM technical_parameter_runs
+                WHERE project_id = ? AND operation_name = ? AND idempotency_key = ?
+                """,
+                (record.project_id, record.operation_name, record.idempotency_key),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("technical parameter run insert did not produce a readable row")
+        return _technical_parameter_run_from_row(row)
+
+    def claim_technical_parameter_run(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+        lease_owner: str,
+        lease_seconds: int = RUN_LEASE_SECONDS_DEFAULT,
+    ) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE technical_parameter_runs
+                SET status = ?,
+                    lease_owner = ?,
+                    lease_expires_at = datetime('now', ?),
+                    attempt_count = attempt_count + 1,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND request_fingerprint = ?
+                  AND status = ?
+                """,
+                (
+                    TechnicalParameterRunStatus.RUNNING.value,
+                    lease_owner,
+                    _lease_modifier(lease_seconds),
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    TechnicalParameterRunStatus.PENDING.value,
+                ),
+            )
+        return cursor.rowcount > 0
+
+    def takeover_technical_parameter_run(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+        lease_owner: str,
+        lease_seconds: int = RUN_LEASE_SECONDS_DEFAULT,
+        max_attempts: int = RUN_MAX_ATTEMPTS_DEFAULT,
+    ) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE technical_parameter_runs
+                SET lease_owner = ?,
+                    lease_expires_at = datetime('now', ?),
+                    attempt_count = attempt_count + 1,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND request_fingerprint = ?
+                  AND status = ?
+                  AND lease_owner IS NOT NULL
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at <= datetime('now')
+                  AND attempt_count < ?
+                """,
+                (
+                    lease_owner,
+                    _lease_modifier(lease_seconds),
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    TechnicalParameterRunStatus.RUNNING.value,
+                    max_attempts,
+                ),
+            )
+        return cursor.rowcount > 0
+
+    def fail_technical_parameter_run_after_exhausted_recovery(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+        error_code: str,
+        error_message: str,
+        result_json: dict[str, object] | None = None,
+        max_attempts: int = RUN_MAX_ATTEMPTS_DEFAULT,
+    ) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE technical_parameter_runs
+                SET status = ?,
+                    result_json = ?,
+                    error_code = ?,
+                    error_message = ?,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND request_fingerprint = ?
+                  AND status = ?
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at <= datetime('now')
+                  AND attempt_count >= ?
+                """,
+                (
+                    TechnicalParameterRunStatus.FAILED.value,
+                    _json_payload(result_json),
+                    error_code,
+                    error_message,
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    TechnicalParameterRunStatus.RUNNING.value,
+                    max_attempts,
+                ),
+            )
+        return cursor.rowcount > 0
+
+    def mark_technical_parameter_run_completed(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+        result_json: dict[str, object],
+        lease_owner: str,
+    ) -> TechnicalParameterRunRecord:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE technical_parameter_runs
+                SET status = ?,
+                    result_json = ?,
+                    error_code = NULL,
+                    error_message = NULL,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND request_fingerprint = ?
+                  AND status = ?
+                  AND lease_owner = ?
+                """,
+                (
+                    TechnicalParameterRunStatus.COMPLETED.value,
+                    _json_payload(result_json),
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    TechnicalParameterRunStatus.RUNNING.value,
+                    lease_owner,
+                ),
+            )
+            if cursor.rowcount == 0:
+                raise RunLeaseLostError("technical parameter run lease is no longer held")
+            row = connection.execute(
+                """
+                SELECT * FROM technical_parameter_runs
+                WHERE project_id = ? AND operation_name = ? AND idempotency_key = ?
+                """,
+                (project_id, operation_name, idempotency_key),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("technical parameter run not found after completion")
+        return _technical_parameter_run_from_row(row)
+
+    def mark_technical_parameter_run_failed(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+        error_code: str,
+        error_message: str,
+        lease_owner: str,
+        result_json: dict[str, object] | None = None,
+    ) -> TechnicalParameterRunRecord:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE technical_parameter_runs
+                SET status = ?,
+                    result_json = ?,
+                    error_code = ?,
+                    error_message = ?,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND request_fingerprint = ?
+                  AND status = ?
+                  AND lease_owner = ?
+                """,
+                (
+                    TechnicalParameterRunStatus.FAILED.value,
+                    _json_payload(result_json),
+                    error_code,
+                    error_message,
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    TechnicalParameterRunStatus.RUNNING.value,
+                    lease_owner,
+                ),
+            )
+            if cursor.rowcount == 0:
+                raise RunLeaseLostError("technical parameter run lease is no longer held")
+            row = connection.execute(
+                """
+                SELECT * FROM technical_parameter_runs
+                WHERE project_id = ? AND operation_name = ? AND idempotency_key = ?
+                """,
+                (project_id, operation_name, idempotency_key),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("technical parameter run not found after failure")
+        return _technical_parameter_run_from_row(row)
+
+    def get_analysis_run(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+    ) -> AnalysisRunRecord | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM analysis_runs
+                WHERE project_id = ? AND operation_name = ? AND idempotency_key = ?
+                """,
+                (project_id, operation_name, idempotency_key),
+            ).fetchone()
+        return _analysis_run_from_row(row) if row is not None else None
+
+    def get_analysis_run_by_run_id(
+        self,
+        *,
+        project_id: str,
+        run_id: str,
+    ) -> AnalysisRunView | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT a.*
+                FROM analysis_runs a
+                JOIN documents d ON d.document_id = a.document_id
+                WHERE d.project_id = ? AND a.project_id = ? AND a.run_id = ? AND d.status != ?
+                """,
+                (project_id, project_id, run_id, DocumentStatus.DELETED.value),
+            ).fetchone()
+        return _analysis_run_view_from_row(row) if row is not None else None
+
+    def get_analysis_run_project_id(self, *, run_id: str) -> str | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT a.project_id
+                FROM analysis_runs a
+                JOIN documents d ON d.document_id = a.document_id
+                WHERE a.run_id = ? AND d.status != ?
+                """,
+                (run_id, DocumentStatus.DELETED.value),
+            ).fetchone()
+        return str(row["project_id"]) if row is not None else None
+
+    def insert_analysis_run_if_absent(self, record: AnalysisRunRecord) -> AnalysisRunRecord:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO analysis_runs(
+                    run_id,
+                    document_id,
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    status,
+                    stages_json,
+                    result_json,
+                    error_code,
+                    error_message,
+                    execution_context_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.run_id,
+                    record.document_id,
+                    record.project_id,
+                    record.operation_name,
+                    record.idempotency_key,
+                    record.request_fingerprint,
+                    record.status.value,
+                    _analysis_stages_payload(record.stages),
+                    _json_payload(record.result_json),
+                    record.error_code,
+                    record.error_message,
+                    _json_payload(record.execution_context_json),
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE analysis_runs
+                SET created_sequence = rowid
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND created_sequence IS NULL
+                """,
+                (record.project_id, record.operation_name, record.idempotency_key),
+            )
+            row = connection.execute(
+                """
+                SELECT * FROM analysis_runs
+                WHERE project_id = ? AND operation_name = ? AND idempotency_key = ?
+                """,
+                (record.project_id, record.operation_name, record.idempotency_key),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("analysis run insert did not produce a readable row")
+        return _analysis_run_from_row(row)
+
+    def claim_analysis_run(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+        lease_owner: str,
+        lease_seconds: int = RUN_LEASE_SECONDS_DEFAULT,
+    ) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE analysis_runs
+                SET status = ?,
+                    lease_owner = ?,
+                    lease_expires_at = datetime('now', ?),
+                    attempt_count = attempt_count + 1,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND request_fingerprint = ?
+                  AND status = ?
+                """,
+                (
+                    AnalysisRunStatus.RUNNING.value,
+                    lease_owner,
+                    _lease_modifier(lease_seconds),
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    AnalysisRunStatus.PENDING.value,
+                ),
+            )
+        return cursor.rowcount > 0
+
+    def takeover_analysis_run(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+        lease_owner: str,
+        lease_seconds: int = RUN_LEASE_SECONDS_DEFAULT,
+        max_attempts: int = RUN_MAX_ATTEMPTS_DEFAULT,
+    ) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE analysis_runs
+                SET lease_owner = ?,
+                    lease_expires_at = datetime('now', ?),
+                    attempt_count = attempt_count + 1,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND request_fingerprint = ?
+                  AND status = ?
+                  AND lease_owner IS NOT NULL
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at <= datetime('now')
+                  AND attempt_count < ?
+                """,
+                (
+                    lease_owner,
+                    _lease_modifier(lease_seconds),
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    AnalysisRunStatus.RUNNING.value,
+                    max_attempts,
+                ),
+            )
+        return cursor.rowcount > 0
+
+    def update_analysis_run_stages(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+        lease_owner: str,
+        stages: list[AnalysisRunStageRecord],
+    ) -> AnalysisRunRecord:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE analysis_runs
+                SET stages_json = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND request_fingerprint = ?
+                  AND status = ?
+                  AND lease_owner = ?
+                """,
+                (
+                    _analysis_stages_payload(stages),
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    AnalysisRunStatus.RUNNING.value,
+                    lease_owner,
+                ),
+            )
+            if cursor.rowcount == 0:
+                raise RunLeaseLostError("analysis run lease is no longer held")
+            row = connection.execute(
+                """
+                SELECT * FROM analysis_runs
+                WHERE project_id = ? AND operation_name = ? AND idempotency_key = ?
+                """,
+                (project_id, operation_name, idempotency_key),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("analysis run not found after stage update")
+        return _analysis_run_from_row(row)
+
+    def mark_analysis_run_completed(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+        stages: list[AnalysisRunStageRecord],
+        result_json: dict[str, object],
+        lease_owner: str,
+    ) -> AnalysisRunRecord:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE analysis_runs
+                SET status = ?,
+                    stages_json = ?,
+                    result_json = ?,
+                    error_code = NULL,
+                    error_message = NULL,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND request_fingerprint = ?
+                  AND status = ?
+                  AND lease_owner = ?
+                """,
+                (
+                    AnalysisRunStatus.COMPLETED.value,
+                    _analysis_stages_payload(stages),
+                    _json_payload(result_json),
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    AnalysisRunStatus.RUNNING.value,
+                    lease_owner,
+                ),
+            )
+            if cursor.rowcount == 0:
+                raise RunLeaseLostError("analysis run lease is no longer held")
+            row = connection.execute(
+                """
+                SELECT * FROM analysis_runs
+                WHERE project_id = ? AND operation_name = ? AND idempotency_key = ?
+                """,
+                (project_id, operation_name, idempotency_key),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("analysis run not found after completion")
+        return _analysis_run_from_row(row)
+
+    def mark_analysis_run_failed(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+        stages: list[AnalysisRunStageRecord],
+        error_code: str,
+        error_message: str,
+        lease_owner: str,
+        result_json: dict[str, object] | None = None,
+    ) -> AnalysisRunRecord:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE analysis_runs
+                SET status = ?,
+                    stages_json = ?,
+                    result_json = ?,
+                    error_code = ?,
+                    error_message = ?,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND request_fingerprint = ?
+                  AND status = ?
+                  AND lease_owner = ?
+                """,
+                (
+                    AnalysisRunStatus.FAILED.value,
+                    _analysis_stages_payload(stages),
+                    _json_payload(result_json),
+                    error_code,
+                    error_message,
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    AnalysisRunStatus.RUNNING.value,
+                    lease_owner,
+                ),
+            )
+            if cursor.rowcount == 0:
+                raise RunLeaseLostError("analysis run lease is no longer held")
+            row = connection.execute(
+                """
+                SELECT * FROM analysis_runs
+                WHERE project_id = ? AND operation_name = ? AND idempotency_key = ?
+                """,
+                (project_id, operation_name, idempotency_key),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("analysis run not found after failure")
+        return _analysis_run_from_row(row)
+
+    def fail_analysis_run_after_exhausted_recovery(
+        self,
+        *,
+        project_id: str,
+        operation_name: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+        stages: list[AnalysisRunStageRecord],
+        error_code: str,
+        error_message: str,
+        result_json: dict[str, object] | None = None,
+        max_attempts: int = RUN_MAX_ATTEMPTS_DEFAULT,
+    ) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE analysis_runs
+                SET status = ?,
+                    stages_json = ?,
+                    result_json = ?,
+                    error_code = ?,
+                    error_message = ?,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ?
+                  AND operation_name = ?
+                  AND idempotency_key = ?
+                  AND request_fingerprint = ?
+                  AND status = ?
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at <= datetime('now')
+                  AND attempt_count >= ?
+                """,
+                (
+                    AnalysisRunStatus.FAILED.value,
+                    _analysis_stages_payload(stages),
+                    _json_payload(result_json),
+                    error_code,
+                    error_message,
+                    project_id,
+                    operation_name,
+                    idempotency_key,
+                    request_fingerprint,
+                    AnalysisRunStatus.RUNNING.value,
+                    max_attempts,
+                ),
+            )
+        return cursor.rowcount > 0
 
     def get_scoring_run(
         self,
@@ -2051,6 +3226,10 @@ class DocumentRepository:
             connection.execute("DELETE FROM document_tables WHERE document_id = ?", (document_id,))
             connection.execute("DELETE FROM document_blocks WHERE document_id = ?", (document_id,))
             connection.execute("DELETE FROM parse_tasks WHERE document_id = ?", (document_id,))
+            connection.execute(
+                "DELETE FROM technical_parameter_runs WHERE document_id = ?", (document_id,)
+            )
+            connection.execute("DELETE FROM analysis_runs WHERE document_id = ?", (document_id,))
             connection.execute("DELETE FROM scoring_runs WHERE document_id = ?", (document_id,))
             connection.execute("DELETE FROM requirement_runs WHERE document_id = ?", (document_id,))
             connection.execute(
@@ -2105,6 +3284,22 @@ class DocumentRepository:
             ).fetchall()
         return [_scoring_run_from_row(row) for row in rows]
 
+    def list_technical_parameter_runs(
+        self, *, project_id: str
+    ) -> list[TechnicalParameterRunRecord]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT t.*
+                FROM technical_parameter_runs t
+                JOIN documents d ON d.document_id = t.document_id
+                WHERE t.project_id = ? AND d.status != ?
+                ORDER BY t.rowid
+                """,
+                (project_id, DocumentStatus.DELETED.value),
+            ).fetchall()
+        return [_technical_parameter_run_from_row(row) for row in rows]
+
     def purge_project_data(self, *, project_id: str) -> dict[str, int]:
         """Physically remove every row owned by a project.
 
@@ -2116,6 +3311,12 @@ class DocumentRepository:
         """
         document_scope = "document_id IN (SELECT document_id FROM documents WHERE project_id = ?)"
         with self._connect() as connection:
+            review_suggestions = connection.execute(
+                "DELETE FROM review_suggestions WHERE project_id = ?", (project_id,)
+            ).rowcount
+            review_agent_runs = connection.execute(
+                "DELETE FROM review_agent_runs WHERE project_id = ?", (project_id,)
+            ).rowcount
             response_matrix_reviews = connection.execute(
                 "DELETE FROM response_matrix_reviews WHERE project_id = ?", (project_id,)
             ).rowcount
@@ -2124,6 +3325,9 @@ class DocumentRepository:
             ).rowcount
             requirement_items = connection.execute(
                 "DELETE FROM requirement_items WHERE project_id = ?", (project_id,)
+            ).rowcount
+            technical_parameter_items = connection.execute(
+                "DELETE FROM technical_parameter_items WHERE project_id = ?", (project_id,)
             ).rowcount
             tables = connection.execute(
                 f"DELETE FROM document_tables WHERE {document_scope}", (project_id,)
@@ -2140,6 +3344,12 @@ class DocumentRepository:
             scoring_runs = connection.execute(
                 "DELETE FROM scoring_runs WHERE project_id = ?", (project_id,)
             ).rowcount
+            technical_parameter_runs = connection.execute(
+                "DELETE FROM technical_parameter_runs WHERE project_id = ?", (project_id,)
+            ).rowcount
+            analysis_runs = connection.execute(
+                "DELETE FROM analysis_runs WHERE project_id = ?", (project_id,)
+            ).rowcount
             requirement_runs = connection.execute(
                 "DELETE FROM requirement_runs WHERE project_id = ?", (project_id,)
             ).rowcount
@@ -2154,7 +3364,12 @@ class DocumentRepository:
             "ocr_tasks": ocr_tasks,
             "requirement_runs": requirement_runs,
             "scoring_runs": scoring_runs,
+            "technical_parameter_runs": technical_parameter_runs,
+            "analysis_runs": analysis_runs,
+            "review_agent_runs": review_agent_runs,
+            "review_suggestions": review_suggestions,
             "requirement_items": requirement_items,
+            "technical_parameter_items": technical_parameter_items,
             "response_matrix_items": response_matrix_items,
             "response_matrix_reviews": response_matrix_reviews,
         }
@@ -2318,6 +3533,95 @@ def _scoring_run_view_from_row(row: sqlite3.Row) -> ScoringRunView:
     )
 
 
+def _technical_parameter_run_from_row(row: sqlite3.Row) -> TechnicalParameterRunRecord:
+    result_json_raw = row["result_json"]
+    return TechnicalParameterRunRecord(
+        run_id=row["run_id"],
+        project_id=row["project_id"],
+        document_id=row["document_id"],
+        operation_name=row["operation_name"],
+        idempotency_key=row["idempotency_key"],
+        request_fingerprint=row["request_fingerprint"],
+        status=TechnicalParameterRunStatus(row["status"]),
+        result_json=json.loads(result_json_raw) if result_json_raw is not None else None,
+        error_code=row["error_code"],
+        error_message=row["error_message"],
+    )
+
+
+def _technical_parameter_run_view_from_row(row: sqlite3.Row) -> TechnicalParameterRunView:
+    result_json_raw = row["result_json"]
+    return TechnicalParameterRunView(
+        run_id=row["run_id"],
+        project_id=row["project_id"],
+        document_id=row["document_id"],
+        status=TechnicalParameterRunStatus(row["status"]),
+        error_code=row["error_code"],
+        error_message=row["error_message"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        result_json=json.loads(result_json_raw) if result_json_raw is not None else None,
+    )
+
+
+def _analysis_run_from_row(row: sqlite3.Row) -> AnalysisRunRecord:
+    result_json_raw = row["result_json"]
+    execution_context_json_raw = row["execution_context_json"]
+    return AnalysisRunRecord(
+        run_id=row["run_id"],
+        project_id=row["project_id"],
+        document_id=row["document_id"],
+        operation_name=row["operation_name"],
+        idempotency_key=row["idempotency_key"],
+        request_fingerprint=row["request_fingerprint"],
+        status=AnalysisRunStatus(row["status"]),
+        stages=_analysis_stages_from_json(row["stages_json"]),
+        result_json=json.loads(result_json_raw) if result_json_raw is not None else None,
+        error_code=row["error_code"],
+        error_message=row["error_message"],
+        execution_context_json=(
+            json.loads(execution_context_json_raw)
+            if execution_context_json_raw is not None
+            else None
+        ),
+    )
+
+
+def _analysis_run_view_from_row(row: sqlite3.Row) -> AnalysisRunView:
+    result_json_raw = row["result_json"]
+    execution_context_json_raw = row["execution_context_json"]
+    return AnalysisRunView(
+        run_id=row["run_id"],
+        project_id=row["project_id"],
+        document_id=row["document_id"],
+        status=AnalysisRunStatus(row["status"]),
+        stages=_analysis_stages_from_json(row["stages_json"]),
+        error_code=row["error_code"],
+        error_message=row["error_message"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        result_json=json.loads(result_json_raw) if result_json_raw is not None else None,
+        execution_context_json=(
+            json.loads(execution_context_json_raw)
+            if execution_context_json_raw is not None
+            else None
+        ),
+    )
+
+
+def _analysis_stages_from_json(value: str) -> list[AnalysisRunStageRecord]:
+    raw_stages: list[dict[str, Any]] = json.loads(value)
+    return [AnalysisRunStageRecord.model_validate(stage) for stage in raw_stages]
+
+
+def _analysis_stages_payload(stages: list[AnalysisRunStageRecord]) -> str:
+    return json.dumps(
+        [stage.model_dump(mode="json") for stage in stages],
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+
+
 def _block_from_row(row: sqlite3.Row) -> ParsedDocumentBlock:
     metadata: dict[str, Any] = json.loads(row["metadata_json"])
     return ParsedDocumentBlock(
@@ -2374,6 +3678,78 @@ def _response_matrix_review_from_row(row: sqlite3.Row) -> ResponseMatrixReviewRe
         review_comment=row["review_comment"],
         request_id=row["request_id"],
         created_at=row["created_at"],
+    )
+
+
+def _review_agent_run_from_row(row: sqlite3.Row) -> ReviewAgentRunRecord:
+    result_json_raw = row["result_json"]
+    execution_context_json_raw = row["execution_context_json"]
+    return ReviewAgentRunRecord(
+        run_id=row["run_id"],
+        project_id=row["project_id"],
+        operation_name=row["operation_name"],
+        idempotency_key=row["idempotency_key"],
+        request_fingerprint=row["request_fingerprint"],
+        status=ReviewAgentRunStatus(row["status"]),
+        result_json=json.loads(result_json_raw) if result_json_raw is not None else None,
+        error_code=row["error_code"],
+        error_message=row["error_message"],
+        execution_context_json=(
+            json.loads(execution_context_json_raw)
+            if execution_context_json_raw is not None
+            else None
+        ),
+    )
+
+
+def _review_agent_run_view_from_row(row: sqlite3.Row) -> ReviewAgentRunView:
+    result_json_raw = row["result_json"]
+    execution_context_json_raw = row["execution_context_json"]
+    return ReviewAgentRunView(
+        run_id=row["run_id"],
+        project_id=row["project_id"],
+        status=ReviewAgentRunStatus(row["status"]),
+        error_code=row["error_code"],
+        error_message=row["error_message"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        result_json=json.loads(result_json_raw) if result_json_raw is not None else None,
+        execution_context_json=(
+            json.loads(execution_context_json_raw)
+            if execution_context_json_raw is not None
+            else None
+        ),
+    )
+
+
+def _review_suggestion_from_row(row: sqlite3.Row) -> ReviewSuggestionRecord:
+    raw_rule_code = row["validation_rule_code"]
+    raw_rule_status = row["validation_rule_status"]
+    return ReviewSuggestionRecord(
+        suggestion_id=row["suggestion_id"],
+        review_agent_run_id=row["review_agent_run_id"],
+        project_id=row["project_id"],
+        matrix_item_id=row["matrix_item_id"],
+        reason_code=ReviewSuggestionReasonCode(row["reason_code"]),
+        suggested_action=ReviewSuggestionAction(row["suggested_action"]),
+        message=row["message"],
+        evidence_refs=_evidence_refs_from_json(row["evidence_refs_json"]),
+        validation_rule_code=RuleCode(raw_rule_code) if raw_rule_code is not None else None,
+        validation_rule_status=RuleStatus(raw_rule_status) if raw_rule_status is not None else None,
+        created_at=row["created_at"],
+    )
+
+
+def _evidence_refs_from_json(value: str) -> list[EvidenceReference]:
+    raw_refs: list[dict[str, object]] = json.loads(value)
+    return [EvidenceReference.model_validate(ref) for ref in raw_refs]
+
+
+def _evidence_refs_payload(evidence_refs: list[EvidenceReference]) -> str:
+    return json.dumps(
+        [ref.model_dump(mode="json") for ref in evidence_refs],
+        ensure_ascii=False,
+        sort_keys=True,
     )
 
 

@@ -46,14 +46,23 @@ from .scoring_llm import (
     DeterministicScoringLLMProvider,
     build_scoring_llm_provider_from_environment,
 )
+from .technical_parameter_llm import (
+    DETERMINISTIC_TECHNICAL_PARAMETER_PROVIDER_ENDPOINT,
+    DETERMINISTIC_TECHNICAL_PARAMETER_PROVIDER_NAME,
+    DeterministicTechnicalParameterLLMProvider,
+    build_technical_parameter_llm_provider_from_environment,
+)
 
 __all__ = [
     "DETERMINISTIC_REQUIREMENT_PROVIDER_ENDPOINT",
     "DETERMINISTIC_REQUIREMENT_PROVIDER_NAME",
     "DETERMINISTIC_SCORING_PROVIDER_ENDPOINT",
     "DETERMINISTIC_SCORING_PROVIDER_NAME",
+    "DETERMINISTIC_TECHNICAL_PARAMETER_PROVIDER_ENDPOINT",
+    "DETERMINISTIC_TECHNICAL_PARAMETER_PROVIDER_NAME",
     "DeterministicRequirementLLMProvider",
     "DeterministicScoringLLMProvider",
+    "DeterministicTechnicalParameterLLMProvider",
     "DocumentParserError",
     "DocumentParserProvider",
     "EmbeddingProvider",
@@ -85,6 +94,7 @@ __all__ = [
     "build_ocr_provider_from_environment",
     "build_requirement_llm_provider_from_environment",
     "build_scoring_llm_provider_from_environment",
+    "build_technical_parameter_llm_provider_from_environment",
     "VectorIndexNotConfiguredError",
     "VectorStoreProvider",
 ]

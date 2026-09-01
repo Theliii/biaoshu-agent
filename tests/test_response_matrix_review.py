@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from io import BytesIO
 from pathlib import Path
 from typing import Any, cast
@@ -14,31 +15,58 @@ from fastapi.testclient import TestClient
 
 from api.main import build_requirement_extraction_service, create_app
 from application import (
+    ANALYSIS_RECOVERY_EXHAUSTED_ERROR_CODE,
+    ANALYSIS_RECOVERY_EXHAUSTED_MESSAGE,
+    ANALYSIS_RUN_OPERATION,
+    AnalysisRunService,
     DataRetention,
     DeploymentScope,
     NetworkAllowlist,
     ProviderEndpointConfig,
     RuntimeSecurityConfig,
+    TechnicalParameterExtractionService,
 )
+from application.analysis_run_service import _build_request_fingerprint
 from domain import (
+    DataLevel,
     DeploymentMode,
     EvidenceReference,
     InvalidReviewTransitionError,
     MatrixResponseStatus,
+    PolicyEngine,
     ProviderKind,
     RequirementItemRecord,
     RequirementReviewStatus,
     ResponseMatrixItem,
+    ReviewSuggestionReasonCode,
     RuleCode,
     RuleEvaluationContext,
     RuleResult,
     RuleStatus,
+    TechnicalParameterRuleFact,
     aggregate_rule_status,
     derive_requirement_attributes,
     evaluate_response_rules,
     validate_review_transition,
 )
-from providers import DeterministicRequirementLLMProvider, FakeOCRProvider
+from domain.document import (
+    AnalysisRunRecord,
+    AnalysisRunStage,
+    AnalysisRunStageRecord,
+    AnalysisRunStageStatus,
+    AnalysisRunStatus,
+    DocumentFileType,
+    DocumentRecord,
+    DocumentStatus,
+)
+from infrastructure.document_repository import DocumentRepository
+from providers import (
+    DETERMINISTIC_TECHNICAL_PARAMETER_PROVIDER_ENDPOINT,
+    DeterministicRequirementLLMProvider,
+    DeterministicTechnicalParameterLLMProvider,
+    FakeOCRProvider,
+    ProviderRegistry,
+)
 
 SOURCE_DOCUMENT_ID = "doc-tender"
 OTHER_DOCUMENT_ID = "doc-company"
@@ -57,6 +85,39 @@ def _evidence(document_id: str = SOURCE_DOCUMENT_ID) -> EvidenceReference:
         page_number=1,
         block_id="p1-b1",
         quote="投标人必须提供有效的营业执照",
+    )
+
+
+def _technical_parameter_fact(
+    *,
+    parameter_id: str = "techparam-1",
+    document_id: str = SOURCE_DOCUMENT_ID,
+    name: str = "系统响应时间",
+    expected_value: str | float | int | None = 2,
+    operator: str | None = "<=",
+    unit: str | None = "秒",
+    evidence: tuple[EvidenceReference, ...] | None = None,
+    needs_review: bool = False,
+) -> TechnicalParameterRuleFact:
+    return TechnicalParameterRuleFact(
+        parameter_id=parameter_id,
+        document_id=document_id,
+        name=name,
+        expected_value=expected_value,
+        operator=operator,
+        unit=unit,
+        evidence=evidence or (_evidence(),),
+        needs_review=needs_review,
+    )
+
+
+def _context_with_parameter(
+    parameter: TechnicalParameterRuleFact,
+) -> RuleEvaluationContext:
+    return RuleEvaluationContext(
+        active_document_ids=CONTEXT.active_document_ids,
+        deleted_document_ids=CONTEXT.deleted_document_ids,
+        technical_parameters={parameter.parameter_id: parameter},
     )
 
 
@@ -155,18 +216,26 @@ def test_evidence_required_covers_every_status(
     [
         ({}, {"response_text": _LONG_RESPONSE}, RuleStatus.NOT_APPLICABLE),
         (
-            {"parameter_name": "响应时间", "expected_value": 2, "unit": "秒"},
+            {"mandatory": True, "parameter_name": "响应时间", "expected_value": 2, "unit": "秒"},
             {"response_text": ""},
             RuleStatus.FAIL,
         ),
         (
-            {"parameter_name": "响应时间", "expected_value": 2, "unit": "秒"},
+            {"parameter_name": "响应时间", "expected_value": 2, "operator": "<=", "unit": "秒"},
             {"response_text": "我们满足该项要求"},
             RuleStatus.NEEDS_REVIEW,
         ),
         (
-            {"parameter_name": "响应时间", "expected_value": 2, "unit": "秒"},
+            {"parameter_name": "响应时间", "expected_value": 2, "operator": "<=", "unit": "秒"},
             {"response_text": "平均响应时间为2秒"},
+            RuleStatus.NEEDS_REVIEW,
+        ),
+        (
+            {"parameter_name": "响应时间", "expected_value": 2, "operator": "<=", "unit": "秒"},
+            {
+                "technical_parameter_id": "techparam-1",
+                "response_text": "系统响应时间不高于2秒",
+            },
             RuleStatus.PASS,
         ),
     ],
@@ -180,8 +249,57 @@ def test_technical_parameter_complete_covers_every_status(
         rule_code=RuleCode.TECHNICAL_PARAMETER_COMPLETE,
         requirement=_requirement(**requirement_kwargs),
         item=_item(**item_kwargs),
+        context=_context_with_parameter(_technical_parameter_fact()),
     )
     assert result.status is expected
+
+
+@pytest.mark.parametrize(
+    ("parameter_kwargs", "expected"),
+    [
+        ({"expected_value": None}, RuleStatus.NEEDS_REVIEW),
+        ({"operator": None}, RuleStatus.NEEDS_REVIEW),
+        ({"unit": None}, RuleStatus.NEEDS_REVIEW),
+        ({"needs_review": True}, RuleStatus.NEEDS_REVIEW),
+    ],
+)
+def test_technical_parameter_complete_requires_complete_extracted_parameter(
+    parameter_kwargs: dict[str, Any], expected: RuleStatus
+) -> None:
+    parameter = _technical_parameter_fact(**parameter_kwargs)
+    result = _verdict(
+        rule_code=RuleCode.TECHNICAL_PARAMETER_COMPLETE,
+        requirement=_requirement(
+            requirement_type="technical",
+            parameter_name="系统响应时间",
+            expected_value=2,
+            operator="<=",
+            unit="秒",
+        ),
+        item=_item(
+            technical_parameter_id=parameter.parameter_id,
+            response_text="系统响应时间不高于2秒",
+        ),
+        context=_context_with_parameter(parameter),
+    )
+    assert result.status is expected
+
+
+def test_technical_parameter_complete_fails_when_linked_parameter_disappears() -> None:
+    result = _verdict(
+        rule_code=RuleCode.TECHNICAL_PARAMETER_COMPLETE,
+        requirement=_requirement(
+            requirement_type="technical",
+            parameter_name="系统响应时间",
+            expected_value=2,
+            operator="<=",
+            unit="秒",
+        ),
+        item=_item(
+            technical_parameter_id="techparam-missing", response_text="系统响应时间不高于2秒"
+        ),
+    )
+    assert result.status is RuleStatus.FAIL
 
 
 @pytest.mark.parametrize(
@@ -244,6 +362,27 @@ def test_a_mandatory_requirement_without_a_response_fails_the_item() -> None:
         requirement=_requirement(mandatory=True), item=_item(), context=CONTEXT
     )
     assert aggregate_rule_status(results) is MatrixResponseStatus.FAIL
+
+
+def test_complete_technical_parameter_response_can_aggregate_to_pass() -> None:
+    parameter = _technical_parameter_fact()
+    results = evaluate_response_rules(
+        requirement=_requirement(
+            mandatory=True,
+            requirement_type="technical",
+            parameter_name="系统响应时间",
+            expected_value=2,
+            operator="<=",
+            unit="秒",
+        ),
+        item=_item(
+            technical_parameter_id=parameter.parameter_id,
+            response_text="系统响应时间不高于2秒",
+            evidence=[_evidence()],
+        ),
+        context=_context_with_parameter(parameter),
+    )
+    assert aggregate_rule_status(results) is MatrixResponseStatus.PASS
 
 
 def test_an_item_with_only_inapplicable_rules_is_never_auto_passed() -> None:
@@ -360,7 +499,35 @@ def _requirement_security_config(
     )
 
 
-def _app(data_dir: Path, *, with_requirement_provider: bool = True) -> FastAPI:
+def _technical_parameter_service(data_dir: Path) -> TechnicalParameterExtractionService:
+    provider = DeterministicTechnicalParameterLLMProvider()
+    return TechnicalParameterExtractionService(
+        document_repository=DocumentRepository(data_dir / "app.sqlite3"),
+        provider_registry=ProviderRegistry(public_llm=provider),
+        runtime_security_config=RuntimeSecurityConfig(
+            mode=DeploymentMode.PUBLIC_DEMO,
+            providers=(
+                ProviderEndpointConfig(
+                    kind=ProviderKind.LLM,
+                    name=provider.provider_name,
+                    endpoint=DETERMINISTIC_TECHNICAL_PARAMETER_PROVIDER_ENDPOINT,
+                    deployment_scope=DeploymentScope.PRIVATE,
+                    data_retention=DataRetention.NONE,
+                    telemetry_enabled=False,
+                ),
+            ),
+            private_allowlist=NetworkAllowlist(),
+            environment={},
+        ),
+    )
+
+
+def _app(
+    data_dir: Path,
+    *,
+    with_requirement_provider: bool = True,
+    with_technical_parameter_provider: bool = False,
+) -> FastAPI:
     provider = DeterministicRequirementLLMProvider() if with_requirement_provider else None
     return create_app(
         data_dir=data_dir,
@@ -374,6 +541,9 @@ def _app(data_dir: Path, *, with_requirement_provider: bool = True) -> FastAPI:
                 requirement_llm_provider=provider,
                 model_name=provider.provider_name,
             )
+        ),
+        technical_parameter_service=(
+            _technical_parameter_service(data_dir) if with_technical_parameter_provider else None
         ),
     )
 
@@ -436,6 +606,276 @@ def _mandatory_item(
     matching = [item for item in items if item["requirement_id"] == requirement["requirement_id"]]
     assert len(matching) == 1
     return matching[0], requirement
+
+
+def _technical_requirement_item(
+    client: TestClient, *, project_id: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    requirements = _json(client.get(f"/v1/projects/{project_id}/requirements"))["requirements"]
+    technical = [
+        item
+        for item in requirements
+        if item["parameter_name"] == "系统响应时间" and item["expected_value"] == 2
+    ]
+    assert len(technical) == 1, requirements
+    requirement = technical[0]
+    created = client.post(f"/v1/projects/{project_id}/response-matrix")
+    assert created.status_code == 200, _json(created)
+    items = _json(created)["items"]
+    matching = [item for item in items if item["requirement_id"] == requirement["requirement_id"]]
+    assert len(matching) == 1
+    return matching[0], requirement
+
+
+def test_analysis_run_orchestrates_extraction_matrix_and_validation(tmp_path: Path) -> None:
+    client = TestClient(_app(tmp_path / "data", with_technical_parameter_provider=True))
+    project_id = _create_project(client, name="Analysis")
+    document_id = _upload(client, project_id=project_id)
+    _parse(client, document_id=document_id)
+
+    response = client.post(
+        f"/v1/projects/{project_id}/analysis-runs",
+        json={"document_id": document_id, "max_retries": 0},
+        headers={"Idempotency-Key": "analysis-success"},
+    )
+
+    assert response.status_code == 200, _json(response)
+    run = _json(response)["analysis_run"]
+    assert run["project_id"] == project_id
+    assert run["document_id"] == document_id
+    assert run["status"] == "completed"
+    assert [stage["stage"] for stage in run["stages"]] == [
+        "REQUIREMENT_EXTRACTION",
+        "TECHNICAL_PARAMETER_EXTRACTION",
+        "RESPONSE_MATRIX_INITIALIZATION",
+        "VALIDATION",
+    ]
+    assert {stage["status"] for stage in run["stages"]} == {"SUCCEEDED"}
+    result = run["result_json"]
+    assert result["requirement_run_id"]
+    assert result["technical_parameter_run_id"]
+    assert result["matrix_item_count"] >= 1
+    assert result["validation_item_count"] == result["matrix_item_count"]
+
+    requirements = _json(client.get(f"/v1/projects/{project_id}/requirements"))
+    parameters = _json(client.get(f"/v1/projects/{project_id}/technical-parameters"))
+    matrix = _json(client.get(f"/v1/projects/{project_id}/response-matrix"))
+    assert requirements["total"] >= 1
+    assert parameters["total"] >= 1
+    assert matrix["total"] == result["matrix_item_count"]
+
+    fetched = client.get(f"/v1/analysis-runs/{run['run_id']}?project_id={project_id}")
+    assert fetched.status_code == 200, _json(fetched)
+    assert _json(fetched)["analysis_run"]["run_id"] == run["run_id"]
+
+
+def test_analysis_run_idempotency_replays_and_rejects_conflicts(tmp_path: Path) -> None:
+    client = TestClient(_app(tmp_path / "data", with_technical_parameter_provider=True))
+    project_id = _create_project(client, name="Analysis idempotency")
+    document_id = _upload(client, project_id=project_id)
+    _parse(client, document_id=document_id)
+
+    first = client.post(
+        f"/v1/projects/{project_id}/analysis-runs",
+        json={"document_id": document_id, "max_retries": 0},
+        headers={"Idempotency-Key": "analysis-idempotent"},
+    )
+    second = client.post(
+        f"/v1/projects/{project_id}/analysis-runs",
+        json={"document_id": document_id, "max_retries": 0},
+        headers={"Idempotency-Key": "analysis-idempotent", "x-request-id": "different-request"},
+    )
+    conflict = client.post(
+        f"/v1/projects/{project_id}/analysis-runs",
+        json={"document_id": document_id, "max_retries": 1},
+        headers={"Idempotency-Key": "analysis-idempotent"},
+    )
+
+    assert first.status_code == 200, _json(first)
+    assert second.status_code == 200, _json(second)
+    assert _json(second)["analysis_run"]["run_id"] == _json(first)["analysis_run"]["run_id"]
+    assert conflict.status_code == 409, _json(conflict)
+    assert _json(conflict)["code"] == "IDEMPOTENCY_KEY_CONFLICT"
+
+
+def test_analysis_run_get_is_project_scoped(tmp_path: Path) -> None:
+    client = TestClient(_app(tmp_path / "data", with_technical_parameter_provider=True))
+    owner_project_id = _create_project(client, name="Analysis owner")
+    other_project_id = _create_project(client, name="Analysis other")
+    document_id = _upload(client, project_id=owner_project_id)
+    _parse(client, document_id=document_id)
+    created = client.post(
+        f"/v1/projects/{owner_project_id}/analysis-runs",
+        json={"document_id": document_id, "max_retries": 0},
+    )
+    assert created.status_code == 200, _json(created)
+    run_id = _json(created)["analysis_run"]["run_id"]
+
+    blocked = client.get(f"/v1/analysis-runs/{run_id}?project_id={other_project_id}")
+
+    assert blocked.status_code == 404, _json(blocked)
+    assert _json(blocked)["code"] == "ANALYSIS_RUN_NOT_FOUND"
+
+
+def test_analysis_run_persists_structured_missing_provider_failure(tmp_path: Path) -> None:
+    client = TestClient(_app(tmp_path / "data", with_technical_parameter_provider=False))
+    project_id = _create_project(client, name="Analysis missing provider")
+    document_id = _upload(client, project_id=project_id)
+    _parse(client, document_id=document_id)
+
+    response = client.post(
+        f"/v1/projects/{project_id}/analysis-runs",
+        json={"document_id": document_id},
+    )
+
+    assert response.status_code == 200, _json(response)
+    run = _json(response)["analysis_run"]
+    assert run["status"] == "failed"
+    assert run["error_code"] == "technical_parameter_service_unavailable"
+    stages = {stage["stage"]: stage for stage in run["stages"]}
+    assert stages["REQUIREMENT_EXTRACTION"]["status"] == "SUCCEEDED"
+    assert stages["TECHNICAL_PARAMETER_EXTRACTION"]["status"] == "FAILED"
+    assert stages["TECHNICAL_PARAMETER_EXTRACTION"]["error_code"] == (
+        "technical_parameter_service_unavailable"
+    )
+    assert stages["RESPONSE_MATRIX_INITIALIZATION"]["status"] == "SKIPPED"
+    assert stages["VALIDATION"]["status"] == "SKIPPED"
+    persisted = json.dumps(run, ensure_ascii=False)
+    assert "traceback" not in persisted.lower()
+    assert "prompt" not in persisted.lower()
+    assert TENDER_PARAGRAPH not in persisted
+
+
+def test_analysis_run_rejects_unparsed_documents_as_stage_failure(tmp_path: Path) -> None:
+    client = TestClient(_app(tmp_path / "data", with_technical_parameter_provider=True))
+    project_id = _create_project(client, name="Analysis unparsed")
+    document_id = _upload(client, project_id=project_id)
+
+    response = client.post(
+        f"/v1/projects/{project_id}/analysis-runs",
+        json={"document_id": document_id},
+    )
+
+    assert response.status_code == 200, _json(response)
+    run = _json(response)["analysis_run"]
+    assert run["status"] == "failed"
+    assert run["error_code"] == "document_parse_required"
+    stages = {stage["stage"]: stage for stage in run["stages"]}
+    assert stages["REQUIREMENT_EXTRACTION"]["status"] == "FAILED"
+    assert stages["REQUIREMENT_EXTRACTION"]["error_code"] == "document_parse_required"
+    assert stages["TECHNICAL_PARAMETER_EXTRACTION"]["status"] == "SKIPPED"
+    assert stages["RESPONSE_MATRIX_INITIALIZATION"]["status"] == "SKIPPED"
+    assert stages["VALIDATION"]["status"] == "SKIPPED"
+
+
+def test_analysis_run_marks_exhausted_recovery_without_running_stages(
+    tmp_path: Path,
+) -> None:
+    repository = DocumentRepository(tmp_path / "db.sqlite3")
+    project_id = "project-recovery"
+    document_id = "document-recovery"
+    repository.insert_document_if_absent(
+        DocumentRecord(
+            document_id=document_id,
+            project_id=project_id,
+            filename="recovery.docx",
+            mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            file_type=DocumentFileType.DOCX,
+            storage_path="documents/recovery.docx",
+            checksum="analysis-recovery-checksum",
+            size_bytes=10,
+            status=DocumentStatus.PARSED,
+            page_count=1,
+            parser_name="test-parser",
+            parser_version="v1",
+        )
+    )
+    decision = PolicyEngine().build_execution_context(
+        project_id=project_id,
+        request_id="request-recovery",
+        data_level=DataLevel.PUBLIC,
+        requested_mode=DeploymentMode.PUBLIC_DEMO,
+    )
+    assert decision.value is not None
+    context = decision.value
+    request_fingerprint = _build_request_fingerprint(
+        project_id=project_id,
+        document_id=document_id,
+        execution_context=context,
+        timeout_seconds=1.0,
+        max_retries=0,
+    )
+    stages = [
+        AnalysisRunStageRecord(stage=stage, status=AnalysisRunStageStatus.PENDING)
+        for stage in (
+            AnalysisRunStage.REQUIREMENT_EXTRACTION,
+            AnalysisRunStage.TECHNICAL_PARAMETER_EXTRACTION,
+            AnalysisRunStage.RESPONSE_MATRIX_INITIALIZATION,
+            AnalysisRunStage.VALIDATION,
+        )
+    ]
+    repository.insert_analysis_run_if_absent(
+        AnalysisRunRecord(
+            run_id="analysisrun_recovery",
+            project_id=project_id,
+            document_id=document_id,
+            operation_name=ANALYSIS_RUN_OPERATION,
+            idempotency_key="analysis-recovery",
+            request_fingerprint=request_fingerprint,
+            status=AnalysisRunStatus.PENDING,
+            stages=stages,
+        )
+    )
+    assert repository.claim_analysis_run(
+        project_id=project_id,
+        operation_name=ANALYSIS_RUN_OPERATION,
+        idempotency_key="analysis-recovery",
+        request_fingerprint=request_fingerprint,
+        lease_owner="stale-worker",
+        lease_seconds=0,
+    )
+    service = AnalysisRunService(
+        document_repository=repository,
+        requirement_service=None,
+        technical_parameter_service=None,
+        response_matrix_service=None,
+        max_attempts=1,
+    )
+
+    recovered = service.run_analysis(
+        document_api=_UnusedAnalysisDocumentApi(),
+        project_id=project_id,
+        document_id=document_id,
+        execution_context=context,
+        idempotency_key="analysis-recovery",
+        timeout_seconds=1.0,
+        max_retries=0,
+    )
+
+    assert recovered.status is AnalysisRunStatus.FAILED
+    assert recovered.error_code == ANALYSIS_RECOVERY_EXHAUSTED_ERROR_CODE
+    assert recovered.error_message == ANALYSIS_RECOVERY_EXHAUSTED_MESSAGE
+    assert recovered.result_json == {
+        "requirement_run_id": None,
+        "technical_parameter_run_id": None,
+        "matrix_item_count": None,
+        "validation_item_count": None,
+    }
+    assert recovered.stages[0].status is AnalysisRunStageStatus.FAILED
+    assert recovered.stages[0].error_code == ANALYSIS_RECOVERY_EXHAUSTED_ERROR_CODE
+    assert [stage.status for stage in recovered.stages[1:]] == [
+        AnalysisRunStageStatus.SKIPPED,
+        AnalysisRunStageStatus.SKIPPED,
+        AnalysisRunStageStatus.SKIPPED,
+    ]
+
+
+class _UnusedAnalysisDocumentApi:
+    def extract_requirements(self, **_kwargs: object) -> dict[str, object]:
+        raise AssertionError("recovery exhaustion must not run requirement extraction")
+
+    def extract_technical_parameters(self, **_kwargs: object) -> dict[str, object]:
+        raise AssertionError("recovery exhaustion must not run technical parameter extraction")
 
 
 def test_full_http_chain_from_upload_to_approved_review(tmp_path: Path) -> None:
@@ -553,6 +993,71 @@ def test_repeated_validation_is_idempotent(tmp_path: Path) -> None:
     assert first == second
 
 
+def test_technical_parameters_link_to_matrix_and_validate_without_version_drift(
+    tmp_path: Path,
+) -> None:
+    client = TestClient(_app(tmp_path / "data", with_technical_parameter_provider=True))
+    project_id, document_id = _seed_project(client, name="Technical matrix")
+    run = client.post(
+        f"/v1/projects/{project_id}/technical-parameter-runs",
+        json={"document_id": document_id, "max_retries": 0},
+    )
+    assert run.status_code == 200, _json(run)
+    assert _json(run)["result"]["parameters"]
+
+    item, requirement = _technical_requirement_item(client, project_id=project_id)
+    assert item["technical_parameter_id"]
+    evidence = requirement["evidence"][0]
+    updated = client.patch(
+        f"/v1/response-matrix/{item['matrix_item_id']}?project_id={project_id}",
+        json={
+            "expected_version": item["version"],
+            "response_text": "系统响应时间不高于2秒。",
+            "evidence": [
+                {
+                    "document_id": evidence["document_id"],
+                    "page_number": evidence["page_number"],
+                    "block_id": evidence["block_id"],
+                }
+            ],
+        },
+    )
+    assert updated.status_code == 200, _json(updated)
+
+    first = _json(client.post(f"/v1/projects/{project_id}/response-matrix:validate"))["items"]
+    first_item = next(entry for entry in first if entry["matrix_item_id"] == item["matrix_item_id"])
+    assert first_item["technical_parameter_id"] == item["technical_parameter_id"]
+    assert first_item["validation_status"] == "NEEDS_REVIEW"
+    assert {
+        result["status"]
+        for result in first_item["rule_results"]
+        if result["rule_code"] == RuleCode.TECHNICAL_PARAMETER_COMPLETE.value
+    } == {"NEEDS_REVIEW"}
+    first_version = first_item["version"]
+
+    second = _json(client.post(f"/v1/projects/{project_id}/response-matrix:validate"))["items"]
+    second_item = next(
+        entry for entry in second if entry["matrix_item_id"] == item["matrix_item_id"]
+    )
+    assert second_item == first_item
+    assert second_item["version"] == first_version
+
+    submitted = client.post(
+        f"/v1/response-matrix/{item['matrix_item_id']}:review?project_id={project_id}",
+        json={"review_status": "NEEDS_REVIEW", "expected_version": first_version},
+    )
+    assert submitted.status_code == 200, _json(submitted)
+    approved = client.post(
+        f"/v1/response-matrix/{item['matrix_item_id']}:review?project_id={project_id}",
+        json={
+            "review_status": "APPROVED",
+            "expected_version": _json(submitted)["item"]["version"],
+        },
+    )
+    assert approved.status_code == 409, _json(approved)
+    assert _json(approved)["code"] == "REVIEW_NOT_ALLOWED"
+
+
 def test_review_rejects_an_illegal_transition_and_an_unvalidated_approval(tmp_path: Path) -> None:
     client = TestClient(_app(tmp_path / "data"))
     project_id, _ = _seed_project(client, name="Transitions")
@@ -568,6 +1073,48 @@ def test_review_rejects_an_illegal_transition_and_an_unvalidated_approval(tmp_pa
     blocked = client.post(url, json={"review_status": "APPROVED", "expected_version": 2})
     assert blocked.status_code == 409, _json(blocked)
     assert _json(blocked)["code"] == "REVIEW_NOT_ALLOWED"
+
+
+def test_review_rejects_approval_when_validation_needs_review(tmp_path: Path) -> None:
+    client = TestClient(_app(tmp_path / "data"))
+    project_id, _ = _seed_project(client, name="Needs review approval")
+    item, requirement = _mandatory_item(client, project_id=project_id)
+    evidence = requirement["evidence"][0]
+    updated = client.patch(
+        f"/v1/response-matrix/{item['matrix_item_id']}?project_id={project_id}",
+        json={
+            "expected_version": item["version"],
+            "response_text": "我们完全满足全部招标要求。",
+            "evidence": [
+                {
+                    "document_id": evidence["document_id"],
+                    "page_number": evidence["page_number"],
+                    "block_id": evidence["block_id"],
+                }
+            ],
+        },
+    )
+    assert updated.status_code == 200, _json(updated)
+    validated = _json(client.post(f"/v1/projects/{project_id}/response-matrix:validate"))
+    validated_item = next(
+        entry for entry in validated["items"] if entry["matrix_item_id"] == item["matrix_item_id"]
+    )
+    assert validated_item["validation_status"] == "NEEDS_REVIEW"
+
+    submitted = client.post(
+        f"/v1/response-matrix/{item['matrix_item_id']}:review?project_id={project_id}",
+        json={"review_status": "NEEDS_REVIEW", "expected_version": validated_item["version"]},
+    )
+    assert submitted.status_code == 200, _json(submitted)
+    approved = client.post(
+        f"/v1/response-matrix/{item['matrix_item_id']}:review?project_id={project_id}",
+        json={
+            "review_status": "APPROVED",
+            "expected_version": _json(submitted)["item"]["version"],
+        },
+    )
+    assert approved.status_code == 409, _json(approved)
+    assert _json(approved)["code"] == "REVIEW_NOT_ALLOWED"
 
 
 def test_a_stale_version_loses_the_review_race(tmp_path: Path) -> None:
@@ -630,6 +1177,63 @@ def test_response_edits_cannot_retarget_a_requirement_or_another_project(tmp_pat
     assert other_item["project_id"] == other_project_id
 
 
+def test_deleted_response_evidence_document_invalidates_matrix_item(tmp_path: Path) -> None:
+    client = TestClient(_app(tmp_path / "data"))
+    project_id, _ = _seed_project(client, name="Deleted evidence")
+    support_response = client.post(
+        f"/v1/projects/{project_id}/documents",
+        files={
+            "file": (
+                "support.docx",
+                _simple_docx("企业已提供有效的营业执照副本。", []),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert support_response.status_code == 200, _json(support_response)
+    support = _json(support_response)["document"]["document_id"]
+    _parse(client, document_id=support)
+    support_blocks = _json(client.get(f"/v1/documents/{support}/blocks"))["blocks"]
+    assert support_blocks
+    item, _ = _mandatory_item(client, project_id=project_id)
+
+    updated = client.patch(
+        f"/v1/response-matrix/{item['matrix_item_id']}?project_id={project_id}",
+        json={
+            "expected_version": item["version"],
+            "response_text": "已提供有效的营业执照副本，见企业资质附件。",
+            "evidence": [
+                {
+                    "document_id": support,
+                    "page_number": support_blocks[0]["page_number"],
+                    "block_id": support_blocks[0]["block_id"],
+                }
+            ],
+        },
+    )
+    assert updated.status_code == 200, _json(updated)
+    deleted = client.delete(f"/v1/documents/{support}")
+    assert deleted.status_code == 200, _json(deleted)
+
+    validated = _json(client.post(f"/v1/projects/{project_id}/response-matrix:validate"))
+    validated_item = next(
+        entry for entry in validated["items"] if entry["matrix_item_id"] == item["matrix_item_id"]
+    )
+    assert validated_item["validation_status"] == "FAIL"
+    deleted_source = [
+        result
+        for result in validated_item["rule_results"]
+        if result["rule_code"] == RuleCode.DELETED_SOURCE_INVALID.value
+    ]
+    assert deleted_source == [
+        {
+            "rule_code": RuleCode.DELETED_SOURCE_INVALID.value,
+            "status": "FAIL",
+            "message": "a referenced source document was deleted",
+        }
+    ]
+
+
 def test_cross_project_access_is_a_plain_404(tmp_path: Path) -> None:
     client = TestClient(_app(tmp_path / "data"))
     project_id, _ = _seed_project(client, name="Mine")
@@ -651,6 +1255,214 @@ def test_cross_project_access_is_a_plain_404(tmp_path: Path) -> None:
     )
     assert review.status_code == 404, _json(review)
     assert _json(review)["code"] == "MATRIX_ITEM_NOT_FOUND"
+
+
+def test_review_agent_generates_suggestions_and_keeps_review_state_read_only(
+    tmp_path: Path,
+) -> None:
+    client = TestClient(_app(tmp_path / "data"))
+    project_id, _ = _seed_project(client, name="Review agent checklist")
+    item, _ = _mandatory_item(client, project_id=project_id)
+
+    response = client.post(
+        f"/v1/projects/{project_id}/review-agent-runs",
+        json={},
+        headers={"Idempotency-Key": "review-agent-checklist"},
+    )
+    assert response.status_code == 200, _json(response)
+    payload = _json(response)
+    suggestions = payload["review_suggestions"]
+    reason_codes = {suggestion["reason_code"] for suggestion in suggestions}
+
+    assert payload["review_agent_run"]["status"] == "COMPLETED"
+    assert payload["total"] == len(suggestions)
+    assert ReviewSuggestionReasonCode.MISSING_MANDATORY_RESPONSE_TEXT.value in reason_codes
+    assert ReviewSuggestionReasonCode.RESPONSE_MISSING_EVIDENCE.value in reason_codes
+    assert {suggestion["suggested_action"] for suggestion in suggestions} <= {
+        "NEEDS_REVIEW",
+        "REJECTED",
+        "HUMAN_REVIEW",
+    }
+
+    matrix = _json(client.get(f"/v1/projects/{project_id}/response-matrix"))
+    reviewed = next(
+        entry for entry in matrix["items"] if entry["matrix_item_id"] == item["matrix_item_id"]
+    )
+    assert reviewed["review_status"] == "DRAFT"
+    assert reviewed["validation_status"] == "DRAFT"
+
+    repeated = client.post(
+        f"/v1/projects/{project_id}/review-agent-runs",
+        json={},
+        headers={"Idempotency-Key": "review-agent-checklist"},
+    )
+    assert repeated.status_code == 200, _json(repeated)
+    assert _json(repeated) == payload
+
+    latest = client.get(f"/v1/projects/{project_id}/review-suggestions")
+    assert latest.status_code == 200, _json(latest)
+    assert _json(latest)["review_agent_run_id"] == payload["review_agent_run"]["run_id"]
+    assert _json(latest)["total"] == payload["total"]
+
+
+def test_review_agent_detects_deleted_evidence_and_unsupported_commitments(
+    tmp_path: Path,
+) -> None:
+    client = TestClient(_app(tmp_path / "data"))
+    project_id, _ = _seed_project(client, name="Review agent evidence")
+    support_response = client.post(
+        f"/v1/projects/{project_id}/documents",
+        files={
+            "file": (
+                "support.docx",
+                _simple_docx("企业已提供有效的营业执照副本。", []),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert support_response.status_code == 200, _json(support_response)
+    support_document_id = _json(support_response)["document"]["document_id"]
+    _parse(client, document_id=support_document_id)
+    support_blocks = _json(client.get(f"/v1/documents/{support_document_id}/blocks"))["blocks"]
+    assert support_blocks
+
+    item, requirement = _mandatory_item(client, project_id=project_id)
+    evidence = requirement["evidence"][0]
+    updated = client.patch(
+        f"/v1/response-matrix/{item['matrix_item_id']}?project_id={project_id}",
+        json={
+            "expected_version": item["version"],
+            "response_text": "我们完全满足全部招标要求，见企业资质附件。",
+            "evidence": [
+                {
+                    "document_id": support_document_id,
+                    "page_number": support_blocks[0]["page_number"],
+                    "block_id": support_blocks[0]["block_id"],
+                }
+            ],
+        },
+    )
+    assert updated.status_code == 200, _json(updated)
+    deleted = client.delete(f"/v1/documents/{support_document_id}")
+    assert deleted.status_code == 200, _json(deleted)
+
+    response = client.post(
+        f"/v1/projects/{project_id}/review-agent-runs",
+        json={},
+        headers={"Idempotency-Key": "review-agent-evidence"},
+    )
+    assert response.status_code == 200, _json(response)
+    suggestions = _json(response)["review_suggestions"]
+    reason_codes = {suggestion["reason_code"] for suggestion in suggestions}
+
+    assert ReviewSuggestionReasonCode.DELETED_OR_UNAVAILABLE_EVIDENCE_SOURCE.value in reason_codes
+    assert ReviewSuggestionReasonCode.UNSUPPORTED_COMMITMENT_WITHOUT_EVIDENCE.value in reason_codes
+    assert {suggestion["suggested_action"] for suggestion in suggestions} >= {
+        "REJECTED",
+        "HUMAN_REVIEW",
+    }
+
+    assert evidence["document_id"] == requirement["evidence"][0]["document_id"]
+
+
+def test_review_agent_flags_incomplete_technical_parameters_and_cross_project_access(
+    tmp_path: Path,
+) -> None:
+    client = TestClient(_app(tmp_path / "data", with_technical_parameter_provider=True))
+    project_id, document_id = _seed_project(client, name="Review agent technical")
+    technical_run = client.post(
+        f"/v1/projects/{project_id}/technical-parameter-runs",
+        json={"document_id": document_id, "max_retries": 0},
+    )
+    assert technical_run.status_code == 200, _json(technical_run)
+    technical_run_payload = _json(technical_run)["technical_parameter_run"]
+    assert technical_run_payload is not None
+
+    item, requirement = _technical_requirement_item(client, project_id=project_id)
+    evidence = requirement["evidence"][0]
+    updated = client.patch(
+        f"/v1/response-matrix/{item['matrix_item_id']}?project_id={project_id}",
+        json={
+            "expected_version": item["version"],
+            "response_text": "系统响应时间不高于2秒。",
+            "evidence": [
+                {
+                    "document_id": evidence["document_id"],
+                    "page_number": evidence["page_number"],
+                    "block_id": evidence["block_id"],
+                }
+            ],
+        },
+    )
+    assert updated.status_code == 200, _json(updated)
+
+    repo = DocumentRepository(tmp_path / "data" / "app.sqlite3")
+    technical_items = repo.list_technical_parameter_items(project_id=project_id)
+    assert technical_items
+    matching = [
+        entry for entry in technical_items if entry.parameter_id == item["technical_parameter_id"]
+    ]
+    assert len(matching) == 1
+    incomplete = matching[0].model_copy(update={"expected_value": None, "needs_review": True})
+    repo.replace_technical_parameter_items(
+        project_id=project_id,
+        technical_parameter_run_id=technical_run_payload["run_id"],
+        document_id=document_id,
+        items=[
+            incomplete if entry.parameter_id == incomplete.parameter_id else entry
+            for entry in technical_items
+        ],
+    )
+
+    response = client.post(
+        f"/v1/projects/{project_id}/review-agent-runs",
+        json={},
+        headers={"Idempotency-Key": "review-agent-technical"},
+    )
+    assert response.status_code == 200, _json(response)
+    suggestions = _json(response)["review_suggestions"]
+    reason_codes = {suggestion["reason_code"] for suggestion in suggestions}
+
+    assert ReviewSuggestionReasonCode.INCOMPLETE_TECHNICAL_PARAMETER.value in reason_codes
+
+    other_project_id = _create_project(client, name="Other review agent")
+    blocked = client.get(
+        f"/v1/review-agent-runs/{_json(response)['review_agent_run']['run_id']}?project_id={other_project_id}"
+    )
+    assert blocked.status_code == 404, _json(blocked)
+    assert _json(blocked)["code"] == "REVIEW_AGENT_RUN_NOT_FOUND"
+
+
+def test_review_agent_routes_return_structured_errors_and_reject_forbidden_body(
+    tmp_path: Path,
+) -> None:
+    client = TestClient(_app(tmp_path / "data"))
+    app = cast(Any, client.app)
+    object.__setattr__(app.state.bundle, "review_agent_service", None)
+    project_id = _create_project(client, name="Review agent errors")
+
+    response = client.post(f"/v1/projects/{project_id}/review-agent-runs", json={})
+    assert response.status_code == 503, _json(response)
+    payload = _json(response)
+    assert payload["code"] == "REVIEW_AGENT_SERVICE_UNAVAILABLE"
+    assert payload["request_id"]
+    assert "Traceback" not in payload["message"]
+
+    rejected = client.post(
+        f"/v1/projects/{project_id}/review-agent-runs",
+        json={"model_name": "not-allowed"},
+    )
+    assert rejected.status_code == 422, _json(rejected)
+
+    validation_client = TestClient(_app(tmp_path / "validation-data"))
+    validation_project_id = _create_project(validation_client, name="Review agent validation")
+    blank_idempotency = validation_client.post(
+        f"/v1/projects/{validation_project_id}/review-agent-runs",
+        json={},
+        headers={"Idempotency-Key": "   "},
+    )
+    assert blank_idempotency.status_code == 400, _json(blank_idempotency)
+    assert _json(blank_idempotency)["code"] == "REVIEW_AGENT_REQUEST_INVALID"
 
 
 def test_requirement_runs_reuse_and_reject_an_idempotency_key(tmp_path: Path) -> None:

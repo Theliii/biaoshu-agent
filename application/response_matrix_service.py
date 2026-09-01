@@ -16,6 +16,8 @@ from domain import (
     ResponseMatrixReviewRecord,
     RuleEvaluationContext,
     RuleResult,
+    TechnicalParameterItemRecord,
+    TechnicalParameterRuleFact,
     aggregate_rule_status,
     derive_requirement_attributes,
     evaluate_response_rules,
@@ -31,6 +33,18 @@ EVIDENCE_QUOTE_MAX_LENGTH = 400
 # an invented user, and README.md records that a production deployment must add real
 # authentication and authorization before the review trail means anything.
 REVIEWER_ID_UNAUTHENTICATED = AUDIT_ACTOR_UNAUTHENTICATED
+_PARAMETER_NAME_TRIM_CHARS = " \t|/、:：，,。;；-—()（）"
+_PARAMETER_NAME_TRIM_SUFFIXES: tuple[str, ...] = (
+    "必须",
+    "应当",
+    "应",
+    "须",
+    "需",
+    "为",
+    "是",
+    "达到",
+    "要求",
+)
 
 
 class ResponseMatrixItemNotFoundError(LookupError):
@@ -90,6 +104,7 @@ class ResponseMatrixService:
             item.requirement_id: item
             for item in self.repository.list_response_matrix_items(project_id=project_id)
         }
+        technical_parameters = self.repository.list_technical_parameter_items(project_id=project_id)
         result: list[ResponseMatrixItem] = []
         for requirement in self.repository.list_requirement_items(project_id=project_id):
             current = existing.get(requirement.requirement_id)
@@ -98,10 +113,14 @@ class ResponseMatrixService:
                 continue
             result.append(
                 self.repository.insert_response_matrix_item_if_absent(
-                    ResponseMatrixItem(
-                        matrix_item_id=f"matrix_{uuid4().hex}",
-                        project_id=project_id,
-                        requirement_id=requirement.requirement_id,
+                    _associate_technical_parameter(
+                        item=ResponseMatrixItem(
+                            matrix_item_id=f"matrix_{uuid4().hex}",
+                            project_id=project_id,
+                            requirement_id=requirement.requirement_id,
+                        ),
+                        requirement=requirement,
+                        technical_parameters=technical_parameters,
                     )
                 )
             )
@@ -155,27 +174,46 @@ class ResponseMatrixService:
             requirement.requirement_id: requirement
             for requirement in self.repository.list_requirement_items(project_id=project_id)
         }
+        technical_parameters = self.repository.list_technical_parameter_items(project_id=project_id)
+        technical_parameter_facts = _technical_parameter_facts(technical_parameters)
         active, deleted = self.repository.list_document_ids_by_status(project_id=project_id)
         context = RuleEvaluationContext(
             active_document_ids=active,
             deleted_document_ids=deleted,
+            technical_parameters=technical_parameter_facts,
         )
         results: list[ResponseMatrixItem] = []
         for item in self.repository.list_response_matrix_items(project_id=project_id):
             requirement = requirements.get(item.requirement_id)
             if requirement is None:
                 continue
+            associated_item = _associate_technical_parameter(
+                item=item,
+                requirement=requirement,
+                technical_parameters=technical_parameters,
+            )
             rule_results = list(
-                evaluate_response_rules(requirement=requirement, item=item, context=context)
+                evaluate_response_rules(
+                    requirement=requirement,
+                    item=associated_item,
+                    context=context,
+                )
             )
             status = aggregate_rule_status(rule_results)
-            if item.rule_results == rule_results and item.validation_status is status:
+            if (
+                item.technical_parameter_id == associated_item.technical_parameter_id
+                and item.rule_results == rule_results
+                and item.validation_status is status
+            ):
                 results.append(item)
                 continue
             results.append(
                 self.repository.update_response_matrix_item(
-                    item.model_copy(
-                        update={"rule_results": rule_results, "validation_status": status}
+                    associated_item.model_copy(
+                        update={
+                            "rule_results": rule_results,
+                            "validation_status": status,
+                        }
                     ),
                     expected_version=item.version,
                 )
@@ -238,10 +276,8 @@ class ResponseMatrixService:
     def _guard_approval(self, item: ResponseMatrixItem) -> None:
         if not item.response_text.strip():
             raise ReviewNotAllowedError("an empty response cannot be approved")
-        if item.validation_status is MatrixResponseStatus.DRAFT:
-            raise ReviewNotAllowedError("rule validation must run before approval")
-        if item.validation_status is MatrixResponseStatus.FAIL:
-            raise ReviewNotAllowedError("an item that fails rule validation cannot be approved")
+        if item.validation_status is not MatrixResponseStatus.PASS:
+            raise ReviewNotAllowedError("an item must pass rule validation before approval")
 
     def _requirement_record(
         self,
@@ -312,6 +348,96 @@ def _normalize_comment(value: str | None) -> str | None:
         return None
     comment = value.strip()
     return comment or None
+
+
+def _technical_parameter_facts(
+    technical_parameters: Sequence[TechnicalParameterItemRecord],
+) -> dict[str, TechnicalParameterRuleFact]:
+    return {
+        parameter.parameter_id: TechnicalParameterRuleFact(
+            parameter_id=parameter.parameter_id,
+            document_id=parameter.document_id,
+            name=parameter.name,
+            expected_value=parameter.expected_value,
+            operator=parameter.operator,
+            unit=parameter.unit,
+            evidence=tuple(parameter.evidence),
+            needs_review=parameter.needs_review,
+        )
+        for parameter in technical_parameters
+    }
+
+
+def _associate_technical_parameter(
+    *,
+    item: ResponseMatrixItem,
+    requirement: RequirementItemRecord,
+    technical_parameters: Sequence[TechnicalParameterItemRecord],
+) -> ResponseMatrixItem:
+    if item.technical_parameter_id is not None:
+        if any(
+            parameter.parameter_id == item.technical_parameter_id
+            for parameter in technical_parameters
+        ):
+            return item
+    matches = [
+        parameter
+        for parameter in technical_parameters
+        if _technical_parameter_matches_requirement(parameter=parameter, requirement=requirement)
+    ]
+    if len(matches) != 1:
+        return item
+    return item.model_copy(update={"technical_parameter_id": matches[0].parameter_id})
+
+
+def _technical_parameter_matches_requirement(
+    *,
+    parameter: TechnicalParameterItemRecord,
+    requirement: RequirementItemRecord,
+) -> bool:
+    if (
+        parameter.project_id != requirement.project_id
+        or parameter.document_id != requirement.document_id
+    ):
+        return False
+    if requirement.parameter_name is not None and (
+        _normalized_parameter_name(parameter.name)
+        != _normalized_parameter_name(requirement.parameter_name)
+    ):
+        return False
+    if requirement.expected_value is not None and _normalized_value(
+        parameter.expected_value
+    ) != _normalized_value(requirement.expected_value):
+        return False
+    if requirement.operator is not None and parameter.operator != requirement.operator:
+        return False
+    if requirement.unit is not None and parameter.unit != requirement.unit:
+        return False
+    return (
+        requirement.parameter_name is not None
+        or requirement.expected_value is not None
+        or requirement.operator is not None
+        or requirement.unit is not None
+    )
+
+
+def _normalized_value(value: str | float | int | None) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
+
+
+def _normalized_parameter_name(value: str) -> str:
+    name = value.strip(_PARAMETER_NAME_TRIM_CHARS)
+    for suffix in _PARAMETER_NAME_TRIM_SUFFIXES:
+        if name.endswith(suffix) and len(name) > len(suffix):
+            name = name[: -len(suffix)]
+            break
+    return name.strip(_PARAMETER_NAME_TRIM_CHARS).casefold()
 
 
 __all__ = [
