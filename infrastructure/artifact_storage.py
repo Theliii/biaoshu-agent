@@ -217,8 +217,8 @@ class S3ArtifactStorageProvider(ArtifactStorageProvider):
         if self._client is not None:
             return self._client
         try:
-            import boto3  # type: ignore[import-not-found]
-            from botocore.config import Config  # type: ignore[import-not-found]
+            import boto3  # type: ignore[import-untyped]
+            from botocore.config import Config  # type: ignore[import-untyped]
         except ImportError as exc:
             raise StorageError("S3 storage dependency is unavailable") from exc
         self._client = boto3.client(
