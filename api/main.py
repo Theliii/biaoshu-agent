@@ -196,15 +196,20 @@ class ProjectSearchRequest(BaseModel):
 
 
 class ScoringRunCreateRequest(BaseModel):
+    """Body of a scoring extraction request.
+
+    Provider, backend endpoint, model, prompt, token and tenant settings are resolved from
+    startup assembly. The request only selects the completed requirement run and execution
+    budget.
+    """
+
     model_config = ConfigDict(extra="forbid")
 
     requirement_run_id: str = Field(min_length=1)
-    model_name: str = Field(min_length=1, max_length=200)
-    prompt_version: str = Field(min_length=1, max_length=200)
     timeout_seconds: float = Field(default=30.0, gt=0, le=120.0)
     max_retries: int = Field(default=2, ge=0, le=5)
 
-    @field_validator("requirement_run_id", "model_name", "prompt_version")
+    @field_validator("requirement_run_id")
     @classmethod
     def _clean_text(cls, value: str) -> str:
         normalized = value.strip()
@@ -1334,8 +1339,6 @@ def create_app(
                 project_id=project.project_id,
                 requirement_run_id=payload.requirement_run_id,
                 execution_context=context,
-                model_name=payload.model_name,
-                prompt_version=payload.prompt_version,
                 idempotency_key=idempotency_key,
                 timeout_seconds=payload.timeout_seconds,
                 max_retries=payload.max_retries,

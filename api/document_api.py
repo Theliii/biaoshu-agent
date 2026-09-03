@@ -46,6 +46,12 @@ from domain.technical_parameters import TechnicalParameterItemRecord
 
 
 class RequirementExtractionServiceLike(Protocol):
+    @property
+    def model_name(self) -> str: ...
+
+    @property
+    def prompt_version(self) -> str: ...
+
     def extract_requirements(
         self,
         *,
@@ -53,8 +59,8 @@ class RequirementExtractionServiceLike(Protocol):
         document_id: str,
         execution_context: ExecutionContext,
         source_blocks: Sequence[ParsedDocumentBlock],
-        model_name: str,
-        prompt_version: str,
+        model_name: str | None = None,
+        prompt_version: str | None = None,
         source_table_references: Sequence[TableReference] | None = None,
         section_ids: list[str] | tuple[str, ...] | None = None,
         idempotency_key: str | None = None,
@@ -65,14 +71,20 @@ class RequirementExtractionServiceLike(Protocol):
 
 
 class ScoringExtractionServiceLike(Protocol):
+    @property
+    def model_name(self) -> str: ...
+
+    @property
+    def prompt_version(self) -> str: ...
+
     def extract_scoring(
         self,
         *,
         project_id: str,
         requirement_run_id: str,
         execution_context: ExecutionContext,
-        model_name: str,
-        prompt_version: str,
+        model_name: str | None = None,
+        prompt_version: str | None = None,
         idempotency_key: str | None = None,
         timeout_seconds: float = 30.0,
         max_retries: int = 2,
@@ -345,8 +357,8 @@ class DocumentApi:
         project_id: str,
         document_id: str,
         execution_context: ExecutionContext,
-        model_name: str,
-        prompt_version: str,
+        model_name: str | None = None,
+        prompt_version: str | None = None,
         section_ids: list[str] | tuple[str, ...] | None = None,
         idempotency_key: str | None = None,
         timeout_seconds: float = 30.0,
@@ -371,14 +383,16 @@ class DocumentApi:
             )
             for table in parsed_document.tables
         )
+        effective_model_name = model_name or self.requirement_service.model_name
+        effective_prompt_version = prompt_version or self.requirement_service.prompt_version
         return self.requirement_service.extract_requirements(
             project_id=project_id,
             document_id=document_id,
             execution_context=execution_context,
             source_blocks=parsed_document.blocks,
             source_table_references=table_references,
-            model_name=model_name,
-            prompt_version=prompt_version,
+            model_name=effective_model_name,
+            prompt_version=effective_prompt_version,
             section_ids=section_ids,
             idempotency_key=idempotency_key,
             timeout_seconds=timeout_seconds,
@@ -392,8 +406,8 @@ class DocumentApi:
         project_id: str,
         requirement_run_id: str,
         execution_context: ExecutionContext,
-        model_name: str,
-        prompt_version: str,
+        model_name: str | None = None,
+        prompt_version: str | None = None,
         idempotency_key: str | None = None,
         timeout_seconds: float = 30.0,
         max_retries: int = 2,
@@ -407,12 +421,14 @@ class DocumentApi:
         )
         if self.scoring_service is None:
             raise RuntimeError("scoring service is not configured")
+        effective_model_name = model_name or self.scoring_service.model_name
+        effective_prompt_version = prompt_version or self.scoring_service.prompt_version
         return self.scoring_service.extract_scoring(
             project_id=project_id,
             requirement_run_id=requirement_run_id,
             execution_context=execution_context,
-            model_name=model_name,
-            prompt_version=prompt_version,
+            model_name=effective_model_name,
+            prompt_version=effective_prompt_version,
             idempotency_key=idempotency_key,
             timeout_seconds=timeout_seconds,
             max_retries=max_retries,

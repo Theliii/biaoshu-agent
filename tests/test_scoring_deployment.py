@@ -162,18 +162,21 @@ def _create_scoring_run(
         headers={"Idempotency-Key": idempotency_key},
         json={
             "requirement_run_id": requirement_run_id,
-            "model_name": "deterministic-scoring",
-            "prompt_version": "2026-08-27",
             "max_retries": 0,
         },
     )
 
 
-def test_deployment_app_injects_deterministic_scoring_service(tmp_path: Path) -> None:
+@pytest.mark.parametrize("provider_kind", ["fake", "local", "heuristic", "local-heuristic"])
+def test_deployment_app_injects_deterministic_scoring_service(
+    tmp_path: Path,
+    provider_kind: str,
+) -> None:
     env = {
         "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_ENVIRONMENT": "development",
         "BID_AGENT_OCR_PROVIDER_KIND": "fake",
-        "BID_AGENT_SCORING_PROVIDER_KIND": "fake",
+        "BID_AGENT_SCORING_PROVIDER_KIND": provider_kind,
         "BID_AGENT_DATA_DIR": str(tmp_path / "deployment-data"),
     }
 
@@ -195,6 +198,7 @@ def test_deployment_app_injects_deterministic_scoring_service(tmp_path: Path) ->
 def test_deployment_app_without_scoring_configuration_keeps_service_unset(tmp_path: Path) -> None:
     env = {
         "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_ENVIRONMENT": "development",
         "BID_AGENT_OCR_PROVIDER_KIND": "fake",
         "BID_AGENT_DATA_DIR": str(tmp_path / "deployment-data"),
     }
@@ -219,16 +223,146 @@ def test_private_deployment_refuses_to_start_with_fake_scoring_provider(tmp_path
         create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
 
 
-def test_deployment_app_fails_loudly_on_unsupported_scoring_kind(tmp_path: Path) -> None:
+@pytest.mark.parametrize("provider_kind", [None, "none", "disabled", "local", "heuristic"])
+def test_private_deployment_refuses_unconfigured_or_local_scoring_provider(
+    tmp_path: Path,
+    provider_kind: str | None,
+) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PRIVATE",
+        "BID_AGENT_OCR_PROVIDER_KIND": "http",
+        "BID_AGENT_OCR_ENDPOINT": "https://127.0.0.1:8443",
+        "BID_AGENT_OCR_PROVIDER_NAME": "internal-ocr",
+        "BID_AGENT_OCR_PROVIDER_VERSION": "2026.08",
+        "BID_AGENT_OCR_MODEL_NAME": "ocr-model",
+        "BID_AGENT_OCR_TIMEOUT_SECONDS": "5",
+        "BID_AGENT_PRIVATE_ALLOWED_CIDRS": "127.0.0.1/32",
+        "BID_AGENT_ARTIFACT_SCANNER": "clamav",
+        "BID_AGENT_DATA_DIR": str(tmp_path / "deployment-data"),
+    }
+    if provider_kind is not None:
+        env["BID_AGENT_SCORING_PROVIDER_KIND"] = provider_kind
+
+    if provider_kind is None:
+        app = create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+        assert cast(Any, app.state.bundle).scoring_service is None
+    else:
+        with pytest.raises(RuntimeError, match="BID_AGENT_SCORING_PROVIDER_KIND"):
+            create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+
+@pytest.mark.parametrize("provider_kind", ["none", "disabled", "fake", "local", "heuristic"])
+def test_private_or_production_deployment_refuses_stand_in_scoring_provider(
+    tmp_path: Path,
+    provider_kind: str,
+) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_ENVIRONMENT": "production",
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_DATA_DIR": str(tmp_path / "deployment-data"),
+    }
+    env["BID_AGENT_SCORING_PROVIDER_KIND"] = provider_kind
+
+    with pytest.raises(RuntimeError, match="BID_AGENT_SCORING_PROVIDER_KIND"):
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+
+@pytest.mark.parametrize("provider_kind", ["http", "vendor"])
+def test_remote_scoring_provider_requires_endpoint_before_unsupported_adapter(
+    tmp_path: Path,
+    provider_kind: str,
+) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_SCORING_PROVIDER_KIND": provider_kind,
+        "BID_AGENT_DATA_DIR": str(tmp_path / "deployment-data"),
+    }
+
+    with pytest.raises(RuntimeError, match="BID_AGENT_SCORING_ENDPOINT is required"):
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+
+def test_remote_scoring_provider_requires_secret_config(tmp_path: Path) -> None:
     env = {
         "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
         "BID_AGENT_OCR_PROVIDER_KIND": "fake",
         "BID_AGENT_SCORING_PROVIDER_KIND": "http",
+        "BID_AGENT_SCORING_ENDPOINT": "https://127.0.0.1:8443",
+        "BID_AGENT_SCORING_MODEL_NAME": "scoring-model",
+        "BID_AGENT_SCORING_TENANT_ID": "tenant-a",
+        "BID_AGENT_SCORING_TIMEOUT_SECONDS": "5",
         "BID_AGENT_DATA_DIR": str(tmp_path / "deployment-data"),
     }
 
-    with pytest.raises(RuntimeError, match="HTTP LLM adapter"):
+    with pytest.raises(RuntimeError, match="BID_AGENT_SCORING_AUTH_TOKEN is required"):
         create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+
+def test_fully_configured_remote_scoring_provider_fails_as_unsupported_build(
+    tmp_path: Path,
+) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_SCORING_PROVIDER_KIND": "http",
+        "BID_AGENT_SCORING_ENDPOINT": "https://127.0.0.1:8443",
+        "BID_AGENT_SCORING_MODEL_NAME": "scoring-model",
+        "BID_AGENT_SCORING_TENANT_ID": "tenant-a",
+        "BID_AGENT_SCORING_AUTH_TOKEN": "scoring-auth-token",
+        "BID_AGENT_SCORING_VENDOR_KEY": "scoring-vendor-key",
+        "BID_AGENT_SCORING_TIMEOUT_SECONDS": "5",
+        "BID_AGENT_DATA_DIR": str(tmp_path / "deployment-data"),
+    }
+
+    with pytest.raises(RuntimeError, match="BID_AGENT_SCORING_PROVIDER_KIND=http"):
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+
+def test_deployment_app_fails_loudly_on_invalid_scoring_kind(tmp_path: Path) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_SCORING_PROVIDER_KIND": "openai",
+        "BID_AGENT_DATA_DIR": str(tmp_path / "deployment-data"),
+    }
+
+    with pytest.raises(RuntimeError, match="BID_AGENT_SCORING_PROVIDER_KIND must be"):
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+
+def test_scoring_request_body_cannot_override_provider_configuration(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    client = TestClient(_app(data_dir, DeterministicScoringLLMProvider()))
+    project_id, _ = _seed_scored_document(client, data_dir, run_id="reqrun-body-boundary")
+
+    response = client.post(
+        f"/v1/projects/{project_id}/scoring-runs",
+        headers={"Idempotency-Key": "score-body-boundary"},
+        json={
+            "requirement_run_id": "reqrun-body-boundary",
+            "model_name": "attacker-selected-model",
+            "prompt_version": "attacker-prompt",
+            "provider_kind": "http",
+            "backend": "remote",
+            "endpoint": "https://evil.example.com",
+            "token": "do-not-accept",
+            "tenant": "tenant-b",
+            "max_retries": 0,
+        },
+    )
+
+    assert response.status_code == 422
+    errors = response.json()["details"]["errors"]
+    forbidden_fields = {
+        tuple(error["loc"]) for error in errors if error["type"] == "extra_forbidden"
+    }
+    assert ("body", "provider_kind") in forbidden_fields
+    assert ("body", "endpoint") in forbidden_fields
+    assert ("body", "token") in forbidden_fields
+    assert ("body", "tenant") in forbidden_fields
+    assert ("body", "model_name") in forbidden_fields
 
 
 def test_scoring_run_completes_and_persists_with_deterministic_provider(tmp_path: Path) -> None:

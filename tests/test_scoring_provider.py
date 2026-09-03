@@ -139,6 +139,11 @@ def test_environment_builder_selects_provider_or_disables_scoring() -> None:
     )
     assert isinstance(provider, DeterministicScoringLLMProvider)
     assert provider.endpoint == DETERMINISTIC_SCORING_PROVIDER_ENDPOINT
+    for provider_kind in ("local", "heuristic", "local-heuristic"):
+        provider = build_scoring_llm_provider_from_environment(
+            environment={"BID_AGENT_SCORING_PROVIDER_KIND": provider_kind}
+        )
+        assert isinstance(provider, DeterministicScoringLLMProvider)
 
 
 def test_environment_builder_rejects_unsupported_kinds() -> None:
@@ -146,7 +151,7 @@ def test_environment_builder_rejects_unsupported_kinds() -> None:
         build_scoring_llm_provider_from_environment(
             environment={"BID_AGENT_SCORING_PROVIDER_KIND": "http"}
         )
-    with pytest.raises(RuntimeError, match="must be fake, none, or unset"):
+    with pytest.raises(RuntimeError, match="must be fake, local, heuristic"):
         build_scoring_llm_provider_from_environment(
             environment={"BID_AGENT_SCORING_PROVIDER_KIND": "openai"}
         )

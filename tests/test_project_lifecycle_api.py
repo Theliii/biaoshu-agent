@@ -257,8 +257,6 @@ def _seed_project_with_data(client: TestClient, *, data_dir: Path, name: str) ->
         headers={"Idempotency-Key": f"{name}:score"},
         json={
             "requirement_run_id": run_id,
-            "model_name": "deterministic-scoring",
-            "prompt_version": "2026-08-27",
             "max_retries": 0,
         },
     )

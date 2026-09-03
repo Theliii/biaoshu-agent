@@ -62,6 +62,8 @@ SCORING_RECOVERY_EXHAUSTED_ERROR_CODE = "scoring_recovery_exhausted"
 SCORING_RECOVERY_EXHAUSTED_MESSAGE = (
     "scoring extraction did not finish after repeated recovery attempts"
 )
+SCORING_MODEL_NAME_DEFAULT = "scoring-extraction"
+SCORING_PROMPT_VERSION_DEFAULT = "scoring-v1"
 
 
 class ScoringExtractionError(RuntimeError):
@@ -95,6 +97,8 @@ class ScoringExtractionService:
     runtime_security_config: RuntimeSecurityConfig
     dns_resolver: Callable[[str, int | None], Sequence[str]] | None = None
     scoring_agent: ScoringAgent | None = None
+    model_name: str = SCORING_MODEL_NAME_DEFAULT
+    prompt_version: str = SCORING_PROMPT_VERSION_DEFAULT
     lease_seconds: int = RUN_LEASE_SECONDS_DEFAULT
     max_attempts: int = RUN_MAX_ATTEMPTS_DEFAULT
 
@@ -104,8 +108,8 @@ class ScoringExtractionService:
         project_id: str,
         requirement_run_id: str,
         execution_context: ExecutionContext,
-        model_name: str,
-        prompt_version: str,
+        model_name: str | None = None,
+        prompt_version: str | None = None,
         idempotency_key: str | None = None,
         timeout_seconds: float = 30.0,
         max_retries: int = 2,
@@ -135,6 +139,8 @@ class ScoringExtractionService:
             [block.block_id for block in source_blocks]
             + [table_reference.block_id for table_reference in source_table_references]
         )
+        effective_model_name = model_name or self.model_name
+        effective_prompt_version = prompt_version or self.prompt_version
         agent_input = ScoringAgentInput.model_validate(
             {
                 "execution_context": execution_context,
@@ -143,8 +149,8 @@ class ScoringExtractionService:
                 "section_ids": section_ids,
                 "blocks": source_blocks,
                 "table_references": source_table_references,
-                "model_name": model_name,
-                "prompt_version": prompt_version,
+                "model_name": effective_model_name,
+                "prompt_version": effective_prompt_version,
                 "timeout_seconds": timeout_seconds,
                 "max_retries": max_retries,
             }

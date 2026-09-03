@@ -165,15 +165,16 @@ export BID_AGENT_PRIVATE_ALLOWED_CIDRS="10.0.0.0/8,192.168.0.0/16"
 
 评分服务的注入边界是 `create_app(scoring_service=...)`；`api/launch.py` 按模式装配它，路由层只拿到接口实例。
 
-- `BID_AGENT_SCORING_PROVIDER_KIND` 未设置、`none` 或 `disabled`：不构造 `ScoringExtractionService`，`POST /v1/projects/{id}/scoring-runs` 与 `GET /v1/scoring-runs/{id}` 继续返回结构化 503 `SCORING_SERVICE_ERROR`（`message` 为 `scoring service is not configured`）。这是默认值，未配置不会被静默替换。
-- `BID_AGENT_SCORING_PROVIDER_KIND=fake`：使用进程内的 `DeterministicScoringLLMProvider`（`providers/scoring_llm.py`），端点为 `local://deterministic-scoring-llm`，无外部 LLM 依赖。它只解析 `ScoringAgent` 已经放进 prompt 的 `TEXT_BLOCKS` / `TABLE_REFERENCES`，对形如 `20 分` 的行产出评分项，`source_refs.quote` 是原文行本身，因此仍然通过 `ScoringAgent` 的引用与分值校验；输出不依赖时钟或随机数，可复现。所有条目都带 `needs_review`，因为正则只能定位分值，不能判断评分规则。
-- `BID_AGENT_SCORING_PROVIDER_KIND=fake` 在 `PRIVATE` 模式下会在启动时抛 `RuntimeError` 而不是静默降级；`http` / `vendor` 目前也在启动时明确失败，因为仓库还没有真实 LLM adapter。其他取值同样在启动时失败。
-- `BID_AGENT_REQUIREMENT_PROVIDER_KIND` 和 `BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND` 走同样的启动期规则：`fake` 在 PUBLIC_DEMO 下启用对应的 deterministic provider，`PRIVATE` 下拒绝，`http` / `vendor` 目前在启动时明确失败，`none` / 未设置则保持服务未装配，相关路由继续返回结构化 503。
+- `BID_AGENT_SCORING_PROVIDER_KIND` 未设置：不构造 `ScoringExtractionService`，`POST /v1/projects/{id}/scoring-runs` 与 `GET /v1/scoring-runs/{id}` 继续返回结构化 503 `SCORING_SERVICE_ERROR`（`message` 为 `scoring service is not configured`）。显式设置 `none` 或 `disabled` 只允许 `PUBLIC_DEMO` development/test；`PRIVATE` 或 production 会在启动期失败，不能把禁用配置当成生产评分实现。
+- `BID_AGENT_SCORING_PROVIDER_KIND=fake`、`local` 或 `heuristic`：使用进程内的 `DeterministicScoringLLMProvider`（`providers/scoring_llm.py`），端点为 `local://deterministic-scoring-llm`，无外部 LLM 依赖。它只解析 `ScoringAgent` 已经放进 prompt 的 `TEXT_BLOCKS` / `TABLE_REFERENCES`，对形如 `20 分` 的行产出评分项，`source_refs.quote` 是原文行本身，因此仍然通过 `ScoringAgent` 的引用与分值校验；输出不依赖时钟或随机数，可复现。所有条目都带 `needs_review`，因为正则只能定位分值，不能判断评分规则。这些本地 provider 只允许 `PUBLIC_DEMO` development/test，`PRIVATE` 或 production 启动失败。
+- `BID_AGENT_SCORING_PROVIDER_KIND=http` 或 `vendor`：部署入口先校验 `BID_AGENT_SCORING_ENDPOINT`、`BID_AGENT_SCORING_MODEL_NAME`、`BID_AGENT_SCORING_TENANT_ID`、`BID_AGENT_SCORING_AUTH_TOKEN`、`BID_AGENT_SCORING_VENDOR_KEY` 和 `BID_AGENT_SCORING_TIMEOUT_SECONDS`。缺项或非法 timeout/token/vendor key 会稳定失败且不回显 secret；配置完整后仍失败为当前 build 不支持，因为仓库还没有真实 scoring LLM adapter。其他取值同样在启动时失败。
+- `BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND` 继续走既有轻量启动规则：`fake` 在 PUBLIC_DEMO 下启用 deterministic provider，`PRIVATE` 下拒绝，`http` / `vendor` 目前在启动时明确失败，`none` / 未设置则保持服务未装配。
 
 装配细节：
 
 - Provider 以 `ProviderKind.LLM`、`DeploymentScope.PRIVATE`、`DataRetention.NONE`、`telemetry_enabled=False` 写入 `RuntimeSecurityConfig`，与本地文档解析器一致，因此启动期与任务期安全校验都覆盖它。
 - `ScoringExtractionService` 复用 API 同一个 SQLite 数据库（`resolve_database_path(BID_AGENT_DATA_DIR)`），运行结果按 `project_id + extract_scoring + idempotency_key` 落库。
+- HTTP 请求体只接受 `requirement_run_id`、`timeout_seconds` 和 `max_retries`；provider kind、backend、endpoint、model、prompt version、token、tenant 和 vendor key 都只能来自服务端启动配置。
 - 超时与重试来自请求体的 `timeout_seconds` / `max_retries`；provider 超时与不可用会落成 `failed` 运行并持久化 `TIMEOUT` / `PROVIDER_UNAVAILABLE` 错误码，HTTP 仍是 200（运行本身创建成功）。
 - 重复提交同一幂等键返回同一 `scoring_run_id` 与同一结果，不会重复调用 provider。
 - 响应与错误体只包含 ID、状态、错误码和引用原文，不包含密钥、绝对路径、prompt 或堆栈。
@@ -188,7 +189,27 @@ export BID_AGENT_DATA_DIR=.bid-agent-data
 uvicorn api.launch:create_deployment_app --factory --host 127.0.0.1 --port 8000
 ```
 
-## 2.2 导出审批口令
+## 2.2 需求抽取 Provider 与服务装配
+
+需求抽取服务的注入边界是 `create_app(requirement_service=...)`；`api/launch.py` 按模式装配它，路由层只拿到接口实例。
+
+- `BID_AGENT_REQUIREMENT_PROVIDER_KIND` 未设置：不构造 `RequirementExtractionService`，`POST /v1/projects/{id}/requirement-runs` 继续返回结构化 503 `REQUIREMENT_SERVICE_UNAVAILABLE`。显式设置 `none` 或 `disabled` 只允许 `PUBLIC_DEMO` development/test；`PRIVATE` 或 production 会在启动期失败，不能把禁用配置当成生产需求抽取实现。
+- `BID_AGENT_REQUIREMENT_PROVIDER_KIND=fake`、`local` 或 `heuristic`：使用进程内的 `DeterministicRequirementLLMProvider`（`providers/requirement_llm.py`），端点为 `local://deterministic-requirement-llm`，无外部 LLM 依赖。它只解析 `RequirementAgent` 已经放进 prompt 的文档块和表格引用，输出仍经过结构化 schema、source ref 和 quote 校验；所有条目都带 `needs_review`，因为本地规则只能定位义务，不能替代业务判断。这些本地 provider 只允许 `PUBLIC_DEMO` development/test，`PRIVATE` 或 production 启动失败。
+- `BID_AGENT_REQUIREMENT_PROVIDER_KIND=http` 或 `vendor`：部署入口先校验 `BID_AGENT_REQUIREMENT_ENDPOINT`、`BID_AGENT_REQUIREMENT_MODEL_NAME`、`BID_AGENT_REQUIREMENT_TENANT_ID`、`BID_AGENT_REQUIREMENT_AUTH_TOKEN`、`BID_AGENT_REQUIREMENT_VENDOR_KEY` 和 `BID_AGENT_REQUIREMENT_TIMEOUT_SECONDS`。缺项或非法 timeout/token/vendor key 会稳定失败且不回显 secret；配置完整后仍失败为当前 build 不支持，因为仓库还没有真实 requirement LLM adapter。其他取值同样在启动时失败。
+- Provider 以 `ProviderKind.LLM`、`DataRetention.NONE`、`telemetry_enabled=False` 写入 `RuntimeSecurityConfig`，因此启动期与任务期安全校验都覆盖它。
+- HTTP 请求体只接受 `document_id`、`timeout_seconds` 和 `max_retries`；provider kind、backend、endpoint、model、prompt version、token、tenant 和 vendor key 都只能来自服务端启动配置。
+
+演练启动：
+
+```bash
+export BID_AGENT_DEPLOYMENT_MODE=PUBLIC_DEMO
+export BID_AGENT_OCR_PROVIDER_KIND=fake
+export BID_AGENT_REQUIREMENT_PROVIDER_KIND=fake
+export BID_AGENT_DATA_DIR=.bid-agent-data
+uvicorn api.launch:create_deployment_app --factory --host 127.0.0.1 --port 8000
+```
+
+## 2.3 导出审批口令
 
 `GET /v1/projects/{id}/export` 经过 `PolicyEngine.authorize_export`。审批口令由 `BID_AGENT_EXPORT_APPROVAL_TOKEN` 提供，注入边界是 `create_app(export_approval=...)`，`api/launch.py` 在启动期从环境构造并校验它。
 
@@ -198,11 +219,11 @@ uvicorn api.launch:create_deployment_app --factory --host 127.0.0.1 --port 8000
 - 口令请从密钥管理注入，不要写进镜像、`docker-compose.yml` 或共享的 `.env`。
 - 项目删除与导出审批都会写 `audit_events`；审计不可写时删除返回结构化 503 `AUDIT_UNAVAILABLE` 且不清理任何数据，导出只记 warning 并继续。审计读取入口是 `GET /v1/projects/{id}/audit-events`。
 
-## 2.3 审计保留与归档
+## 2.4 审计保留与归档
 
 审计保留窗口由 `BID_AGENT_AUDIT_RETENTION_DAYS` 提供（单位：天，1 到 3650）。默认未设置，未设置就什么都不做，不套用默认窗口。
 
-## 2.4 可审计导出制品
+## 2.5 可审计导出制品
 
 导出运行使用 SQLite 保存不可变快照和制品元数据，本地制品位于数据目录下的项目隔离 `exports/` 子目录。文件先写临时文件，再通过原子替换发布；下载前重新校验项目归属和 SHA-256。
 
@@ -221,7 +242,7 @@ curl -X POST \
 
 过期事件不被删除，只被搬进同库冷表 `audit_events_archive`，读取入口对两张表取并集，所以删除审计在归档后仍然可读，只是响应里 `archived` 为 `true`。
 
-## 2.5 生产对象存储
+## 2.6 生产对象存储
 
 制品通过 `ArtifactStorageProvider` 访问。默认 `local` 继续把文件放在数据目录的项目隔离 `exports/` 下；生产环境可切换为 S3 兼容对象存储：
 

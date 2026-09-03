@@ -162,6 +162,9 @@ class RequirementExtractionRequest(TypedDict):
 
 
 class RecordingRequirementService:
+    model_name = "model-a"
+    prompt_version = "v1"
+
     def __init__(self) -> None:
         self.requests: list[RequirementExtractionRequest] = []
 
@@ -172,8 +175,8 @@ class RecordingRequirementService:
         document_id: str,
         execution_context: ExecutionContext,
         source_blocks: Sequence[ParsedDocumentBlock],
-        model_name: str,
-        prompt_version: str,
+        model_name: str | None = None,
+        prompt_version: str | None = None,
         section_ids: Sequence[str] | None = None,
         source_table_references: Sequence[TableReference] | None = None,
         idempotency_key: str | None = None,
@@ -186,8 +189,8 @@ class RecordingRequirementService:
             "document_id": document_id,
             "execution_context": execution_context,
             "source_blocks": tuple(source_blocks),
-            "model_name": model_name,
-            "prompt_version": prompt_version,
+            "model_name": model_name or self.model_name,
+            "prompt_version": prompt_version or self.prompt_version,
             "section_ids": tuple(section_ids) if section_ids is not None else None,
             "source_table_references": tuple(source_table_references or ()),
             "idempotency_key": idempotency_key,

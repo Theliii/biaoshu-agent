@@ -862,8 +862,6 @@ def test_full_chain_http_acceptance_and_deleted_content_is_hidden(
         headers={"Idempotency-Key": "score-full-chain-a"},
         json={
             "requirement_run_id": requirement_run_id,
-            "model_name": "score-model",
-            "prompt_version": "score-v1",
             "max_retries": 0,
         },
     )
@@ -1104,8 +1102,6 @@ def test_scoring_run_http_create_get_and_project_isolation(
         headers={"Idempotency-Key": "score-http-key"},
         json={
             "requirement_run_id": requirement_run_id,
-            "model_name": "score-model",
-            "prompt_version": "score-v1",
             "max_retries": 0,
         },
     )
@@ -1123,8 +1119,6 @@ def test_scoring_run_http_create_get_and_project_isolation(
         headers={"Idempotency-Key": "score-http-key"},
         json={
             "requirement_run_id": requirement_run_id,
-            "model_name": "score-model",
-            "prompt_version": "score-v1",
             "max_retries": 0,
         },
     )
@@ -1454,8 +1448,6 @@ def test_http_security_boundaries_and_stable_errors(
         headers={"Idempotency-Key": "score-unparsed"},
         json={
             "requirement_run_id": "req-run-unparsed",
-            "model_name": "score-model",
-            "prompt_version": "score-v1",
             "max_retries": 0,
         },
     )
@@ -1499,8 +1491,6 @@ def test_http_security_boundaries_and_stable_errors(
         headers={"Idempotency-Key": "score-failure"},
         json={
             "requirement_run_id": "req-run-failure",
-            "model_name": "score-model",
-            "prompt_version": "score-v1",
             "max_retries": 0,
         },
     )

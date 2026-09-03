@@ -79,17 +79,19 @@ def build_scoring_llm_provider_from_environment(
     """
 
     env = os.environ if environment is None else environment
-    kind = env.get(f"{prefix}PROVIDER_KIND", "").strip().lower()
+    kind = env.get(f"{prefix}PROVIDER_KIND", "").strip().lower().replace("-", "_")
     if kind in {"", "none", "disabled"}:
         return None
-    if kind == "fake":
+    if kind in {"fake", "local", "heuristic", "local_heuristic"}:
         return DeterministicScoringLLMProvider()
     if kind in {"http", "vendor"}:
         raise RuntimeError(
             "scoring provider kind requires an HTTP LLM adapter that this deployment "
             "does not implement"
         )
-    raise RuntimeError("scoring provider kind must be fake, none, or unset")
+    raise RuntimeError(
+        "scoring provider kind must be fake, local, heuristic, none, disabled, http, or vendor"
+    )
 
 
 def _parse_source_blocks(prompt: str) -> list[_SourceBlock]:

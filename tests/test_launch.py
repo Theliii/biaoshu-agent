@@ -855,6 +855,7 @@ def test_api_main_local_dev_app_ignores_deployment_factory_guard(
 ) -> None:
     monkeypatch.setenv("BID_AGENT_DEPLOYMENT_MODE", "PRIVATE")
     monkeypatch.setenv("BID_AGENT_OCR_PROVIDER_KIND", "fake")
+    monkeypatch.setenv("BID_AGENT_SCORING_PROVIDER_KIND", "fake")
     monkeypatch.setenv("BID_AGENT_REQUIREMENT_PROVIDER_KIND", "none")
     monkeypatch.setenv("BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND", "none")
 
@@ -865,6 +866,7 @@ def test_api_main_local_dev_app_ignores_deployment_factory_guard(
     reloaded = importlib.reload(api_main)
     bundle = cast(Any, reloaded.app.state.bundle)
     assert isinstance(bundle.ocr_provider, FakeOCRProvider)
+    assert bundle.scoring_service is None
     assert bundle.retrieval_mode == "keyword"
     assert bundle.vector_retrieval_service is None
     assert bundle.hybrid_retrieval_service is None

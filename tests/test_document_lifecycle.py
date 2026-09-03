@@ -213,8 +213,6 @@ def test_document_delete_purges_associated_data_and_keeps_other_documents(tmp_pa
         headers={"Idempotency-Key": "score-delete"},
         json={
             "requirement_run_id": "reqrun-delete",
-            "model_name": "deterministic-scoring",
-            "prompt_version": "2026-08-27",
             "max_retries": 0,
         },
     )
