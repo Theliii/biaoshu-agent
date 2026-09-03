@@ -3014,6 +3014,7 @@ def build_requirement_extraction_service(
     runtime_security_config: RuntimeSecurityConfig,
     requirement_llm_provider: LLMProvider | None,
     model_name: str,
+    private_requirement_llm_provider: LLMProvider | None = None,
 ) -> RequirementExtractionService | None:
     """Assemble the requirement extraction service, or None when no provider is configured.
 
@@ -3026,7 +3027,10 @@ def build_requirement_extraction_service(
     repository = DocumentRepository(resolve_database_path(data_dir))
     return RequirementExtractionService(
         document_repository=repository,
-        provider_registry=ProviderRegistry(public_llm=requirement_llm_provider),
+        provider_registry=ProviderRegistry(
+            public_llm=requirement_llm_provider,
+            private_llm=private_requirement_llm_provider,
+        ),
         runtime_security_config=runtime_security_config,
         response_matrix_service=ResponseMatrixService(repository=repository),
         model_name=model_name,

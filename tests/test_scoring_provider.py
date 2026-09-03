@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 import json
+import urllib.error
+import urllib.request
+from email.message import Message
+from io import BytesIO
+from typing import Any, cast
 
 import pytest
 
@@ -19,8 +24,13 @@ from domain import (
 from providers import (
     DETERMINISTIC_SCORING_PROVIDER_ENDPOINT,
     DeterministicScoringLLMProvider,
+    HttpScoringLLMProvider,
+    HttpScoringLLMProviderConfig,
     LLMRequest,
+    LLMResponse,
+    ProviderError,
     ProviderRegistry,
+    ProviderTimeoutError,
     build_scoring_llm_provider_from_environment,
 )
 
@@ -157,8 +167,189 @@ def test_environment_builder_rejects_unsupported_kinds() -> None:
         )
 
 
+def test_http_scoring_provider_posts_stable_contract_and_validates_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+    content = {
+        "items": [
+            {
+                "item_name": "开放接口能力",
+                "category": "技术",
+                "max_score": 20,
+                "scoring_rule": "开放接口能力 20 分。",
+                "required_evidence": ["接口清单"],
+                "source_refs": [
+                    {
+                        "document_id": "doc_scoring_provider",
+                        "page_number": 1,
+                        "block_id": "block-1",
+                        "quote": "开放接口能力 20 分",
+                    }
+                ],
+                "confidence": 0.9,
+                "needs_review": False,
+                "validation_errors": [],
+            }
+        ]
+    }
+
+    def _urlopen(request: urllib.request.Request, timeout: float) -> _FakeHttpResponse:
+        captured["url"] = request.full_url
+        captured["timeout"] = timeout
+        captured["headers"] = dict(request.header_items())
+        captured["body"] = json.loads(cast(bytes, request.data).decode("utf-8"))
+        return _FakeHttpResponse(
+            {
+                "content": content,
+                "model_name": "remote-scoring-v1",
+                "prompt_tokens": 11,
+                "completion_tokens": 22,
+                "total_tokens": 33,
+                "latency_ms": 44,
+            }
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+    provider = _http_provider()
+
+    response = provider.generate(
+        LLMRequest(
+            execution_context=_execution_context(),
+            system_prompt="system prompt",
+            user_prompt=(
+                "TEXT_BLOCKS:\n"
+                "[doc_scoring_provider|page=1|block=block-1|type=text]\n"
+                "开放接口能力 20 分"
+            ),
+            model_name="request-side-model",
+            response_schema={"type": "object"},
+            prompt_version="scoring-v1",
+            response_schema_name="ScoreItemList",
+            temperature=0.0,
+            timeout_seconds=2.5,
+            max_output_tokens=1024,
+        )
+    )
+
+    assert captured["url"] == "https://scoring.internal.example.com/v1/scoring"
+    assert captured["timeout"] == 2.5
+    assert captured["headers"]["Authorization"] == "Bearer scoring-auth-token"
+    assert captured["headers"]["X-bid-agent-tenant-id"] == "tenant-a"
+    assert captured["headers"]["X-bid-agent-vendor-key"] == "scoring-vendor-key"
+    body = captured["body"]
+    assert body["operation"] == "extract_scoring"
+    assert body["model_name"] == "scoring-model"
+    assert body["tenant_id"] == "tenant-a"
+    assert body["prompt_version"] == "scoring-v1"
+    assert body["system_prompt"] == "system prompt"
+    assert "开放接口能力 20 分" in body["user_prompt"]
+    assert body["response_schema_name"] == "ScoreItemList"
+    assert body["response_schema_json"] == {"type": "object"}
+    assert body["execution_context"] == {
+        "project_id": "proj_scoring_provider",
+        "request_id": "req_scoring_provider",
+        "mode": "PUBLIC_DEMO",
+        "data_level": "PUBLIC",
+    }
+    assert response == LLMResponse(
+        content=json.dumps(content, ensure_ascii=False, sort_keys=True),
+        model_name="remote-scoring-v1",
+        prompt_tokens=11,
+        completion_tokens=22,
+        total_tokens=33,
+        latency_ms=44,
+    )
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        (b"not-json", "invalid json"),
+        (
+            json.dumps({"content": {"items": [{"item_name": "missing-fields"}]}}).encode("utf-8"),
+            "invalid scoring schema",
+        ),
+        (json.dumps({"content": []}).encode("utf-8"), "invalid response"),
+    ],
+)
+def test_http_scoring_provider_rejects_invalid_remote_responses(
+    monkeypatch: pytest.MonkeyPatch,
+    payload: bytes,
+    message: str,
+) -> None:
+    def _urlopen(request: urllib.request.Request, timeout: float) -> _RawHttpResponse:
+        return _RawHttpResponse(payload)
+
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+
+    with pytest.raises(ProviderError, match=message) as exc_info:
+        _http_provider().generate(_llm_request("user prompt with sensitive tender body"))
+
+    error_text = str(exc_info.value)
+    assert "scoring-auth-token" not in error_text
+    assert "scoring-vendor-key" not in error_text
+    assert "sensitive tender body" not in error_text
+
+
+def test_http_scoring_provider_sanitizes_non_success_responses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _urlopen(request: urllib.request.Request, timeout: float) -> _RawHttpResponse:
+        raise urllib.error.HTTPError(
+            "https://scoring.internal.example.com/v1/scoring?token=scoring-auth-token",
+            500,
+            "server failed",
+            Message(),
+            BytesIO(b"raw provider response with scoring-vendor-key and prompt"),
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+
+    with pytest.raises(ProviderError, match="scoring provider request failed") as exc_info:
+        _http_provider().generate(_llm_request("prompt must not leak"))
+
+    error_text = str(exc_info.value)
+    assert "scoring-auth-token" not in error_text
+    assert "scoring-vendor-key" not in error_text
+    assert "prompt must not leak" not in error_text
+    assert "/v1/scoring" not in error_text
+
+
+def test_http_scoring_provider_maps_timeout_and_network_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _timeout(request: urllib.request.Request, timeout: float) -> _RawHttpResponse:
+        raise urllib.error.URLError(TimeoutError("socket timed out"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", _timeout)
+    with pytest.raises(ProviderTimeoutError, match="scoring provider request timed out"):
+        _http_provider().generate(_llm_request("timeout body"))
+
+    def _network(request: urllib.request.Request, timeout: float) -> _RawHttpResponse:
+        raise urllib.error.URLError("network failed with scoring-auth-token")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _network)
+    with pytest.raises(ProviderError, match="network request failed") as exc_info:
+        _http_provider().generate(_llm_request("network body"))
+    assert "scoring-auth-token" not in str(exc_info.value)
+
+
 def _provider() -> DeterministicScoringLLMProvider:
     return DeterministicScoringLLMProvider()
+
+
+def _http_provider() -> HttpScoringLLMProvider:
+    return HttpScoringLLMProvider(
+        HttpScoringLLMProviderConfig(
+            endpoint="https://scoring.internal.example.com/v1/scoring",
+            model_name="scoring-model",
+            tenant_id="tenant-a",
+            auth_token="scoring-auth-token",
+            vendor_key="scoring-vendor-key",
+            timeout_seconds=5.0,
+        )
+    )
 
 
 def _llm_request(user_prompt: str) -> LLMRequest:
@@ -168,3 +359,26 @@ def _llm_request(user_prompt: str) -> LLMRequest:
         user_prompt=user_prompt,
         model_name="deterministic-scoring",
     )
+
+
+class _RawHttpResponse:
+    def __init__(self, body: bytes, status: int = 200) -> None:
+        self._body = body
+        self.status = status
+
+    def __enter__(self) -> _RawHttpResponse:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return self._body
+
+    def close(self) -> None:
+        return None
+
+
+class _FakeHttpResponse(_RawHttpResponse):
+    def __init__(self, payload: dict[str, Any], status: int = 200) -> None:
+        super().__init__(json.dumps(payload).encode("utf-8"), status=status)

@@ -27,6 +27,7 @@ from providers import (
     DETERMINISTIC_REQUIREMENT_PROVIDER_NAME,
     DeterministicRequirementLLMProvider,
     FakeOCRProvider,
+    HttpRequirementLLMProvider,
 )
 
 REQUIREMENT_PARAGRAPH = "投标人必须提供不少于三年的类似项目业绩证明。"
@@ -240,7 +241,7 @@ def test_remote_requirement_provider_requires_secret_config(tmp_path: Path) -> N
         create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
 
 
-def test_fully_configured_remote_requirement_provider_fails_as_unsupported_build(
+def test_fully_configured_remote_requirement_provider_starts_service(
     tmp_path: Path,
 ) -> None:
     env = {
@@ -256,8 +257,56 @@ def test_fully_configured_remote_requirement_provider_fails_as_unsupported_build
         "BID_AGENT_DATA_DIR": str(tmp_path / "deployment-data"),
     }
 
-    with pytest.raises(RuntimeError, match="BID_AGENT_REQUIREMENT_PROVIDER_KIND=http"):
-        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+    app = create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+    bundle = cast(Any, app.state.bundle)
+    assert isinstance(bundle.requirement_service, RequirementExtractionService)
+    provider = bundle.requirement_service.provider_registry.public_llm
+    assert isinstance(provider, HttpRequirementLLMProvider)
+    assert provider.endpoint == "https://127.0.0.1:8443"
+    assert bundle.requirement_service.model_name == "requirement-model"
+    config = cast(Any, app.state.runtime_security_config)
+    llm_providers = [provider for provider in config.providers if provider.kind is ProviderKind.LLM]
+    assert [provider.name for provider in llm_providers] == ["requirement-model"]
+    assert llm_providers[0].deployment_scope is DeploymentScope.PUBLIC
+
+
+def test_private_remote_requirement_provider_registers_private_llm(tmp_path: Path) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PRIVATE",
+        "BID_AGENT_OCR_PROVIDER_KIND": "http",
+        "BID_AGENT_OCR_ENDPOINT": "https://127.0.0.1:8443",
+        "BID_AGENT_OCR_PROVIDER_NAME": "internal-ocr",
+        "BID_AGENT_OCR_PROVIDER_VERSION": "2026.08",
+        "BID_AGENT_OCR_MODEL_NAME": "ocr-model",
+        "BID_AGENT_OCR_TIMEOUT_SECONDS": "5",
+        "BID_AGENT_PRIVATE_ALLOWED_CIDRS": "127.0.0.1/32",
+        "BID_AGENT_ARTIFACT_SCANNER": "clamav",
+        "BID_AGENT_REQUIREMENT_PROVIDER_KIND": "http",
+        "BID_AGENT_REQUIREMENT_ENDPOINT": "https://127.0.0.1:9443",
+        "BID_AGENT_REQUIREMENT_MODEL_NAME": "requirement-model",
+        "BID_AGENT_REQUIREMENT_TENANT_ID": "tenant-a",
+        "BID_AGENT_REQUIREMENT_AUTH_TOKEN": "requirement-auth-token",
+        "BID_AGENT_REQUIREMENT_VENDOR_KEY": "requirement-vendor-key",
+        "BID_AGENT_REQUIREMENT_TIMEOUT_SECONDS": "5",
+        "BID_AGENT_AUTH_MODE": "required",
+        "BID_AGENT_DATA_DIR": str(tmp_path / "deployment-data"),
+    }
+
+    app = create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+    bundle = cast(Any, app.state.bundle)
+    service = bundle.requirement_service
+    assert isinstance(service, RequirementExtractionService)
+    assert isinstance(service.provider_registry.private_llm, HttpRequirementLLMProvider)
+    assert service.provider_registry.private_llm is service.provider_registry.public_llm
+    config = cast(Any, app.state.runtime_security_config)
+    llm_providers = [provider for provider in config.providers if provider.kind is ProviderKind.LLM]
+    assert any(
+        provider.name == "requirement-model"
+        and provider.deployment_scope is DeploymentScope.PRIVATE
+        for provider in llm_providers
+    )
 
 
 def test_deployment_app_fails_loudly_on_invalid_requirement_kind(tmp_path: Path) -> None:
@@ -291,6 +340,7 @@ def test_requirement_request_body_cannot_override_provider_configuration(tmp_pat
             "token": "do-not-accept",
             "tenant": "tenant-b",
             "vendor_key": "vendor-b",
+            "prompt": "attacker prompt",
             "max_retries": 0,
         },
     )
@@ -308,6 +358,7 @@ def test_requirement_request_body_cannot_override_provider_configuration(tmp_pat
     assert ("body", "vendor_key") in forbidden_fields
     assert ("body", "model_name") in forbidden_fields
     assert ("body", "prompt_version") in forbidden_fields
+    assert ("body", "prompt") in forbidden_fields
 
 
 def test_requirement_run_uses_service_side_model_and_prompt_defaults(tmp_path: Path) -> None:

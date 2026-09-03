@@ -40,12 +40,16 @@ from .requirement_llm import (
     DETERMINISTIC_REQUIREMENT_PROVIDER_ENDPOINT,
     DETERMINISTIC_REQUIREMENT_PROVIDER_NAME,
     DeterministicRequirementLLMProvider,
+    HttpRequirementLLMProvider,
+    HttpRequirementLLMProviderConfig,
     build_requirement_llm_provider_from_environment,
 )
 from .scoring_llm import (
     DETERMINISTIC_SCORING_PROVIDER_ENDPOINT,
     DETERMINISTIC_SCORING_PROVIDER_NAME,
     DeterministicScoringLLMProvider,
+    HttpScoringLLMProvider,
+    HttpScoringLLMProviderConfig,
     build_scoring_llm_provider_from_environment,
 )
 from .technical_parameter_llm import (
@@ -81,6 +85,10 @@ __all__ = [
     "FakeProviderBehavior",
     "FakeProviderRegistry",
     "HttpOCRProviderAdapter",
+    "HttpRequirementLLMProvider",
+    "HttpRequirementLLMProviderConfig",
+    "HttpScoringLLMProvider",
+    "HttpScoringLLMProviderConfig",
     "InMemoryTraceProvider",
     "InMemoryVectorStoreProvider",
     "KeywordSearchProvider",

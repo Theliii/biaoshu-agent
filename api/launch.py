@@ -47,13 +47,17 @@ from infrastructure import (
     S3ArtifactStorageProvider,
 )
 from providers import (
-    DeterministicRequirementLLMProvider,
     DeterministicScoringLLMProvider,
     DeterministicTechnicalParameterLLMProvider,
     EmbeddingProvider,
     FakeOCRProvider,
+    HttpRequirementLLMProvider,
+    HttpRequirementLLMProviderConfig,
+    HttpScoringLLMProvider,
+    HttpScoringLLMProviderConfig,
     InMemoryTraceProvider,
     InMemoryVectorStoreProvider,
+    LLMProvider,
     LocalHashEmbeddingProvider,
     LoggingTraceProvider,
     NoopTraceProvider,
@@ -84,6 +88,10 @@ _LOCAL_SCORING_PROVIDER_KINDS = frozenset({"fake", "local", "heuristic", "local_
 _REMOTE_SCORING_PROVIDER_KINDS = frozenset({"http", "vendor"})
 _LOCAL_REQUIREMENT_PROVIDER_KINDS = frozenset({"fake", "local", "heuristic", "local_heuristic"})
 _REMOTE_REQUIREMENT_PROVIDER_KINDS = frozenset({"http", "vendor"})
+_LOCAL_TECHNICAL_PARAMETER_PROVIDER_KINDS = frozenset(
+    {"fake", "local", "heuristic", "local_heuristic"}
+)
+_REMOTE_TECHNICAL_PARAMETER_PROVIDER_KINDS = frozenset({"http", "vendor"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,7 +129,7 @@ class TraceDeploymentConfig:
 @dataclass(frozen=True, slots=True)
 class ScoringDeploymentConfig:
     kind: str
-    provider: DeterministicScoringLLMProvider | None = None
+    provider: LLMProvider | None = None
     provider_name: str | None = None
     endpoint: str | None = None
     remote_kind: str | None = None
@@ -134,7 +142,20 @@ class ScoringDeploymentConfig:
 @dataclass(frozen=True, slots=True)
 class RequirementDeploymentConfig:
     kind: str
-    provider: DeterministicRequirementLLMProvider | None = None
+    provider: LLMProvider | None = None
+    provider_name: str | None = None
+    endpoint: str | None = None
+    remote_kind: str | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return self.provider is not None or self.endpoint is not None
+
+
+@dataclass(frozen=True, slots=True)
+class TechnicalParameterDeploymentConfig:
+    kind: str
+    provider: DeterministicTechnicalParameterLLMProvider | None = None
     provider_name: str | None = None
     endpoint: str | None = None
     remote_kind: str | None = None
@@ -252,6 +273,15 @@ def _local_requirement_provider_allowed(
     return mode is DeploymentMode.PUBLIC_DEMO and deployment_environment in {"development", "test"}
 
 
+def _local_technical_parameter_provider_allowed(
+    *,
+    mode: DeploymentMode,
+    environment: Mapping[str, str],
+) -> bool:
+    deployment_environment = environment.get("BID_AGENT_ENVIRONMENT", "development").strip().lower()
+    return mode is DeploymentMode.PUBLIC_DEMO and deployment_environment in {"development", "test"}
+
+
 def _validate_scoring_secret(environment: Mapping[str, str], key: str, *, when: str) -> None:
     raw = environment.get(key)
     if raw is None or not raw.strip():
@@ -270,18 +300,29 @@ def _validate_remote_scoring_provider_config(
     when = f"BID_AGENT_SCORING_PROVIDER_KIND={kind}"
     endpoint = _required_environment_value(environment, "BID_AGENT_SCORING_ENDPOINT", when=when)
     model_name = _required_environment_value(environment, "BID_AGENT_SCORING_MODEL_NAME", when=when)
-    _required_environment_value(environment, "BID_AGENT_SCORING_TENANT_ID", when=when)
+    tenant_id = _required_environment_value(environment, "BID_AGENT_SCORING_TENANT_ID", when=when)
     _validate_scoring_secret(environment, "BID_AGENT_SCORING_AUTH_TOKEN", when=when)
     _validate_scoring_secret(environment, "BID_AGENT_SCORING_VENDOR_KEY", when=when)
-    _parse_required_float_environment_value(
+    timeout_seconds = _parse_required_float_environment_value(
         environment,
         "BID_AGENT_SCORING_TIMEOUT_SECONDS",
         when=when,
         minimum=0.001,
     )
+    provider = HttpScoringLLMProvider(
+        HttpScoringLLMProviderConfig(
+            endpoint=endpoint,
+            model_name=model_name,
+            tenant_id=tenant_id,
+            auth_token=environment["BID_AGENT_SCORING_AUTH_TOKEN"],
+            vendor_key=environment["BID_AGENT_SCORING_VENDOR_KEY"],
+            timeout_seconds=timeout_seconds,
+        )
+    )
     return ScoringDeploymentConfig(
         kind=kind,
-        provider_name=model_name,
+        provider=provider,
+        provider_name=provider.provider_name,
         endpoint=endpoint,
         remote_kind=kind,
     )
@@ -309,16 +350,91 @@ def _validate_remote_requirement_provider_config(
         "BID_AGENT_REQUIREMENT_MODEL_NAME",
         when=when,
     )
-    _required_environment_value(environment, "BID_AGENT_REQUIREMENT_TENANT_ID", when=when)
+    tenant_id = _required_environment_value(
+        environment,
+        "BID_AGENT_REQUIREMENT_TENANT_ID",
+        when=when,
+    )
     _validate_requirement_secret(environment, "BID_AGENT_REQUIREMENT_AUTH_TOKEN", when=when)
     _validate_requirement_secret(environment, "BID_AGENT_REQUIREMENT_VENDOR_KEY", when=when)
-    _parse_required_float_environment_value(
+    timeout_seconds = _parse_required_float_environment_value(
         environment,
         "BID_AGENT_REQUIREMENT_TIMEOUT_SECONDS",
         when=when,
         minimum=0.001,
     )
+    provider = HttpRequirementLLMProvider(
+        HttpRequirementLLMProviderConfig(
+            endpoint=endpoint,
+            model_name=model_name,
+            tenant_id=tenant_id,
+            auth_token=environment["BID_AGENT_REQUIREMENT_AUTH_TOKEN"],
+            vendor_key=environment["BID_AGENT_REQUIREMENT_VENDOR_KEY"],
+            timeout_seconds=timeout_seconds,
+        )
+    )
     return RequirementDeploymentConfig(
+        kind=kind,
+        provider=provider,
+        provider_name=provider.provider_name,
+        endpoint=endpoint,
+        remote_kind=kind,
+    )
+
+
+def _validate_technical_parameter_secret(
+    environment: Mapping[str, str],
+    key: str,
+    *,
+    when: str,
+) -> None:
+    raw = environment.get(key)
+    if raw is None or not raw.strip():
+        raise RuntimeError(f"{key} is required when {when}")
+    if raw != raw.strip() or len(raw) < 16 or not raw.isprintable():
+        raise RuntimeError(
+            f"{key} must be at least 16 printable characters with no surrounding whitespace"
+        )
+
+
+def _validate_remote_technical_parameter_provider_config(
+    *,
+    environment: Mapping[str, str],
+    kind: str,
+) -> TechnicalParameterDeploymentConfig:
+    when = f"BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND={kind}"
+    endpoint = _required_environment_value(
+        environment,
+        "BID_AGENT_TECHNICAL_PARAMETER_ENDPOINT",
+        when=when,
+    )
+    model_name = _required_environment_value(
+        environment,
+        "BID_AGENT_TECHNICAL_PARAMETER_MODEL_NAME",
+        when=when,
+    )
+    _required_environment_value(
+        environment,
+        "BID_AGENT_TECHNICAL_PARAMETER_TENANT_ID",
+        when=when,
+    )
+    _validate_technical_parameter_secret(
+        environment,
+        "BID_AGENT_TECHNICAL_PARAMETER_AUTH_TOKEN",
+        when=when,
+    )
+    _validate_technical_parameter_secret(
+        environment,
+        "BID_AGENT_TECHNICAL_PARAMETER_VENDOR_KEY",
+        when=when,
+    )
+    _parse_required_float_environment_value(
+        environment,
+        "BID_AGENT_TECHNICAL_PARAMETER_TIMEOUT_SECONDS",
+        when=when,
+        minimum=0.001,
+    )
+    return TechnicalParameterDeploymentConfig(
         kind=kind,
         provider_name=model_name,
         endpoint=endpoint,
@@ -750,7 +866,7 @@ def _build_runtime_security_config(
     ocr_provider: OCRProvider,
     scoring_config: ScoringDeploymentConfig | None = None,
     requirement_config: RequirementDeploymentConfig | None = None,
-    technical_parameter_llm_provider: DeterministicTechnicalParameterLLMProvider | None = None,
+    technical_parameter_config: TechnicalParameterDeploymentConfig | None = None,
     authentication_service: AuthenticationService | None = None,
     artifact_storage: ArtifactStorageProvider | None = None,
     retrieval_config: RetrievalDeploymentConfig | None = None,
@@ -793,7 +909,7 @@ def _build_runtime_security_config(
                 endpoint=scoring_endpoint,
                 deployment_scope=(
                     DeploymentScope.PRIVATE
-                    if mode is DeploymentMode.PRIVATE or scoring_config.provider is not None
+                    if mode is DeploymentMode.PRIVATE or scoring_config.remote_kind is None
                     else DeploymentScope.PUBLIC
                 ),
                 data_retention=DataRetention.NONE,
@@ -813,20 +929,30 @@ def _build_runtime_security_config(
                 endpoint=requirement_endpoint,
                 deployment_scope=(
                     DeploymentScope.PRIVATE
-                    if mode is DeploymentMode.PRIVATE or requirement_config.provider is not None
+                    if mode is DeploymentMode.PRIVATE or requirement_config.remote_kind is None
                     else DeploymentScope.PUBLIC
                 ),
                 data_retention=DataRetention.NONE,
                 telemetry_enabled=False,
             )
         )
-    if technical_parameter_llm_provider is not None:
+    if technical_parameter_config is not None and technical_parameter_config.enabled:
+        technical_parameter_endpoint = technical_parameter_config.endpoint
+        if technical_parameter_endpoint is None:
+            raise RuntimeError(
+                "BID_AGENT_TECHNICAL_PARAMETER_ENDPOINT is required for technical providers"
+            )
         providers.append(
             ProviderEndpointConfig(
                 kind=ProviderKind.LLM,
-                name=technical_parameter_llm_provider.provider_name,
-                endpoint=technical_parameter_llm_provider.endpoint,
-                deployment_scope=DeploymentScope.PRIVATE,
+                name=technical_parameter_config.provider_name or technical_parameter_config.kind,
+                endpoint=technical_parameter_endpoint,
+                deployment_scope=(
+                    DeploymentScope.PRIVATE
+                    if mode is DeploymentMode.PRIVATE
+                    or technical_parameter_config.provider is not None
+                    else DeploymentScope.PUBLIC
+                ),
                 data_retention=DataRetention.NONE,
                 telemetry_enabled=False,
             )
@@ -976,13 +1102,6 @@ def _build_scoring_llm_provider(
     )
 
 
-def _raise_if_remote_scoring_provider_unsupported(config: ScoringDeploymentConfig) -> None:
-    if config.remote_kind is not None:
-        raise RuntimeError(
-            f"BID_AGENT_SCORING_PROVIDER_KIND={config.remote_kind} is not supported by this build"
-        )
-
-
 def _build_requirement_llm_provider(
     *,
     mode: DeploymentMode,
@@ -1041,15 +1160,58 @@ def _build_technical_parameter_llm_provider(
     *,
     mode: DeploymentMode,
     environment: Mapping[str, str],
-) -> DeterministicTechnicalParameterLLMProvider | None:
-    provider = build_technical_parameter_llm_provider_from_environment(environment=environment)
-    if provider is None:
-        return None
-    if mode is DeploymentMode.PRIVATE:
+) -> TechnicalParameterDeploymentConfig:
+    raw_kind = environment.get("BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND")
+    if raw_kind is None or not raw_kind.strip():
+        return TechnicalParameterDeploymentConfig(kind="disabled")
+
+    kind = _normalized_provider_kind(raw_kind)
+    if kind in _DISABLED_PROVIDER_KINDS:
+        if _local_technical_parameter_provider_allowed(mode=mode, environment=environment):
+            return TechnicalParameterDeploymentConfig(kind=kind)
         raise RuntimeError(
-            "BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND=fake is not allowed in PRIVATE mode"
+            f"BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND={kind} is not allowed in PRIVATE "
+            "or production deployments"
         )
-    return provider
+    if kind in _LOCAL_TECHNICAL_PARAMETER_PROVIDER_KINDS:
+        if not _local_technical_parameter_provider_allowed(mode=mode, environment=environment):
+            if mode is DeploymentMode.PRIVATE:
+                raise RuntimeError(
+                    f"BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND={kind} is not allowed "
+                    "in PRIVATE mode"
+                )
+            raise RuntimeError(
+                f"BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND={kind} is not allowed "
+                "in production deployments"
+            )
+        provider = build_technical_parameter_llm_provider_from_environment(environment=environment)
+        if provider is None:
+            raise RuntimeError("technical parameter provider is not configured")
+        return TechnicalParameterDeploymentConfig(
+            kind=kind,
+            provider=provider,
+            provider_name=provider.provider_name,
+            endpoint=provider.endpoint,
+        )
+    if kind in _REMOTE_TECHNICAL_PARAMETER_PROVIDER_KINDS:
+        return _validate_remote_technical_parameter_provider_config(
+            environment=environment,
+            kind=kind,
+        )
+    raise RuntimeError(
+        "BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND must be none, disabled, fake, local, "
+        "heuristic, http, or vendor"
+    )
+
+
+def _raise_if_remote_technical_parameter_provider_unsupported(
+    config: TechnicalParameterDeploymentConfig,
+) -> None:
+    if config.remote_kind is not None:
+        raise RuntimeError(
+            "BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND="
+            f"{config.remote_kind} is not supported by this build"
+        )
 
 
 def create_deployment_app(
@@ -1063,7 +1225,7 @@ def create_deployment_app(
     ocr_provider = _build_ocr_provider(mode=mode, environment=env)
     scoring_config = _build_scoring_llm_provider(mode=mode, environment=env)
     requirement_config = _build_requirement_llm_provider(mode=mode, environment=env)
-    technical_parameter_llm_provider = _build_technical_parameter_llm_provider(
+    technical_parameter_config = _build_technical_parameter_llm_provider(
         mode=mode,
         environment=env,
     )
@@ -1083,7 +1245,7 @@ def create_deployment_app(
         ocr_provider=ocr_provider,
         scoring_config=scoring_config,
         requirement_config=requirement_config,
-        technical_parameter_llm_provider=technical_parameter_llm_provider,
+        technical_parameter_config=technical_parameter_config,
         authentication_service=authentication_service,
         artifact_storage=artifact_storage,
         retrieval_config=retrieval_config,
@@ -1092,8 +1254,7 @@ def create_deployment_app(
     )
     validation = validate_startup_security(runtime_security_config)
     validation.raise_if_denied()
-    _raise_if_remote_scoring_provider_unsupported(scoring_config)
-    _raise_if_remote_requirement_provider_unsupported(requirement_config)
+    _raise_if_remote_technical_parameter_provider_unsupported(technical_parameter_config)
     _raise_if_remote_trace_provider_unsupported(trace_config)
     resolve_data_root(resolved_data_dir).mkdir(parents=True, exist_ok=True)
     retrieval_services = _build_retrieval_deployment_services(
@@ -1119,7 +1280,10 @@ def create_deployment_app(
         resolve_data_root(resolved_data_dir).mkdir(parents=True, exist_ok=True)
         scoring_service = ScoringExtractionService(
             document_repository=DocumentRepository(resolve_database_path(resolved_data_dir)),
-            provider_registry=ProviderRegistry(public_llm=scoring_config.provider),
+            provider_registry=ProviderRegistry(
+                public_llm=scoring_config.provider,
+                private_llm=scoring_config.provider if mode is DeploymentMode.PRIVATE else None,
+            ),
             runtime_security_config=runtime_security_config,
             model_name=scoring_config.provider.provider_name,
         )
@@ -1130,17 +1294,20 @@ def create_deployment_app(
             data_dir=resolved_data_dir,
             runtime_security_config=runtime_security_config,
             requirement_llm_provider=requirement_config.provider,
+            private_requirement_llm_provider=(
+                requirement_config.provider if mode is DeploymentMode.PRIVATE else None
+            ),
             model_name=requirement_config.provider.provider_name,
         )
     )
     technical_parameter_service: TechnicalParameterExtractionService | None = (
         None
-        if technical_parameter_llm_provider is None
+        if technical_parameter_config.provider is None
         else build_technical_parameter_extraction_service(
             data_dir=resolved_data_dir,
             runtime_security_config=runtime_security_config,
-            technical_parameter_llm_provider=technical_parameter_llm_provider,
-            model_name=technical_parameter_llm_provider.provider_name,
+            technical_parameter_llm_provider=technical_parameter_config.provider,
+            model_name=technical_parameter_config.provider.provider_name,
         )
     )
     app = create_app(
@@ -1173,6 +1340,7 @@ def create_deployment_app(
     app.state.startup_security_validation = validation
     app.state.trace_provider = trace_config.trace_provider
     app.state.trace_deployment_config = trace_config
+    app.state.technical_parameter_deployment_config = technical_parameter_config
     return app
 
 

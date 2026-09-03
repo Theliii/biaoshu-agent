@@ -77,17 +77,20 @@ def build_technical_parameter_llm_provider_from_environment(
     environment: Mapping[str, str] | None = None,
 ) -> DeterministicTechnicalParameterLLMProvider | None:
     env = os.environ if environment is None else environment
-    kind = env.get(f"{prefix}PROVIDER_KIND", "").strip().lower()
+    kind = env.get(f"{prefix}PROVIDER_KIND", "").strip().lower().replace("-", "_")
     if kind in {"", "none", "disabled"}:
         return None
-    if kind == "fake":
+    if kind in {"fake", "local", "heuristic", "local_heuristic"}:
         return DeterministicTechnicalParameterLLMProvider()
     if kind in {"http", "vendor"}:
         raise RuntimeError(
             "technical parameter provider kind requires an HTTP LLM adapter that this deployment "
             "does not implement"
         )
-    raise RuntimeError("technical parameter provider kind must be fake, none, or unset")
+    raise RuntimeError(
+        "technical parameter provider kind must be fake, local, heuristic, none, disabled, "
+        "http, or vendor"
+    )
 
 
 def _parse_source_segments(prompt: str) -> list[_SourceSegment]:

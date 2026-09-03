@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import urllib.request
 from io import BytesIO
 from pathlib import Path
 from typing import Any, cast
@@ -29,6 +31,7 @@ from providers import (
     DETERMINISTIC_SCORING_PROVIDER_NAME,
     DeterministicScoringLLMProvider,
     FakeOCRProvider,
+    HttpScoringLLMProvider,
     LLMProvider,
     ProviderRegistry,
     ProviderTimeoutError,
@@ -269,7 +272,7 @@ def test_private_or_production_deployment_refuses_stand_in_scoring_provider(
 
 
 @pytest.mark.parametrize("provider_kind", ["http", "vendor"])
-def test_remote_scoring_provider_requires_endpoint_before_unsupported_adapter(
+def test_remote_scoring_provider_requires_endpoint_before_adapter_startup(
     tmp_path: Path,
     provider_kind: str,
 ) -> None:
@@ -300,7 +303,7 @@ def test_remote_scoring_provider_requires_secret_config(tmp_path: Path) -> None:
         create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
 
 
-def test_fully_configured_remote_scoring_provider_fails_as_unsupported_build(
+def test_fully_configured_remote_scoring_provider_starts_with_http_adapter(
     tmp_path: Path,
 ) -> None:
     env = {
@@ -316,8 +319,132 @@ def test_fully_configured_remote_scoring_provider_fails_as_unsupported_build(
         "BID_AGENT_DATA_DIR": str(tmp_path / "deployment-data"),
     }
 
-    with pytest.raises(RuntimeError, match="BID_AGENT_SCORING_PROVIDER_KIND=http"):
-        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+    app = create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+    bundle = cast(Any, app.state.bundle)
+    assert isinstance(bundle.scoring_service, ScoringExtractionService)
+    provider = bundle.scoring_service.provider_registry.public_llm
+    assert isinstance(provider, HttpScoringLLMProvider)
+    assert provider.provider_name == "scoring-model"
+    assert provider.config.endpoint == "https://127.0.0.1:8443"
+    config = cast(Any, app.state.runtime_security_config)
+    llm_providers = [item for item in config.providers if item.kind is ProviderKind.LLM]
+    assert llm_providers[0].name == "scoring-model"
+    assert llm_providers[0].endpoint == "https://127.0.0.1:8443"
+    assert llm_providers[0].deployment_scope is DeploymentScope.PUBLIC
+    assert cast(Any, app.state.startup_security_validation).allowed
+
+
+def test_private_remote_scoring_provider_starts_when_internal_endpoint_is_allowed(
+    tmp_path: Path,
+) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PRIVATE",
+        "BID_AGENT_AUTH_MODE": "required",
+        "BID_AGENT_OCR_PROVIDER_KIND": "http",
+        "BID_AGENT_OCR_ENDPOINT": "https://127.0.0.1:8443",
+        "BID_AGENT_OCR_PROVIDER_NAME": "internal-ocr",
+        "BID_AGENT_OCR_PROVIDER_VERSION": "2026.08",
+        "BID_AGENT_OCR_MODEL_NAME": "ocr-model",
+        "BID_AGENT_OCR_TIMEOUT_SECONDS": "5",
+        "BID_AGENT_SCORING_PROVIDER_KIND": "vendor",
+        "BID_AGENT_SCORING_ENDPOINT": "https://127.0.0.1:9443",
+        "BID_AGENT_SCORING_MODEL_NAME": "internal-scoring-model",
+        "BID_AGENT_SCORING_TENANT_ID": "tenant-a",
+        "BID_AGENT_SCORING_AUTH_TOKEN": "private-scoring-auth-token",
+        "BID_AGENT_SCORING_VENDOR_KEY": "private-scoring-vendor-key",
+        "BID_AGENT_SCORING_TIMEOUT_SECONDS": "5",
+        "BID_AGENT_PRIVATE_ALLOWED_CIDRS": "127.0.0.1/32",
+        "BID_AGENT_ARTIFACT_SCANNER": "clamav",
+        "BID_AGENT_DATA_DIR": str(tmp_path / "deployment-data"),
+    }
+
+    app = create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+    bundle = cast(Any, app.state.bundle)
+    provider = bundle.scoring_service.provider_registry.private_llm
+    assert isinstance(provider, HttpScoringLLMProvider)
+    config = cast(Any, app.state.runtime_security_config)
+    llm_providers = [item for item in config.providers if item.kind is ProviderKind.LLM]
+    assert llm_providers[0].endpoint == "https://127.0.0.1:9443"
+    assert llm_providers[0].deployment_scope is DeploymentScope.PRIVATE
+    assert cast(Any, app.state.startup_security_validation).allowed
+
+
+def test_deployment_remote_scoring_provider_completes_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def _urlopen(request: urllib.request.Request, timeout: float) -> _RemoteScoringResponse:
+        body = json.loads(cast(bytes, request.data).decode("utf-8"))
+        captured["body"] = body
+        document_id, page_number, block_id = _first_prompt_source(body["user_prompt"])
+        return _RemoteScoringResponse(
+            {
+                "content": {
+                    "items": [
+                        {
+                            "item_name": "开放接口能力",
+                            "category": "技术",
+                            "max_score": 20,
+                            "scoring_rule": "开放接口能力 20 分，需提供接口清单。",
+                            "required_evidence": ["接口清单"],
+                            "source_refs": [
+                                {
+                                    "document_id": document_id,
+                                    "page_number": page_number,
+                                    "block_id": block_id,
+                                    "quote": SCORED_PARAGRAPH,
+                                }
+                            ],
+                            "confidence": 0.91,
+                            "needs_review": False,
+                            "validation_errors": [],
+                        }
+                    ]
+                },
+                "model_name": "remote-scoring-model",
+            }
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+    data_dir = tmp_path / "deployment-data"
+    app = create_deployment_app(
+        data_dir=data_dir,
+        environment={
+            "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+            "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+            "BID_AGENT_SCORING_PROVIDER_KIND": "http",
+            "BID_AGENT_SCORING_ENDPOINT": "https://127.0.0.1:8443",
+            "BID_AGENT_SCORING_MODEL_NAME": "scoring-model",
+            "BID_AGENT_SCORING_TENANT_ID": "tenant-a",
+            "BID_AGENT_SCORING_AUTH_TOKEN": "scoring-auth-token",
+            "BID_AGENT_SCORING_VENDOR_KEY": "scoring-vendor-key",
+            "BID_AGENT_SCORING_TIMEOUT_SECONDS": "5",
+            "BID_AGENT_DATA_DIR": str(data_dir),
+        },
+    )
+    client = TestClient(app)
+    project_id, _ = _seed_scored_document(client, data_dir, run_id="reqrun-remote")
+
+    response = _create_scoring_run(
+        client,
+        project_id=project_id,
+        requirement_run_id="reqrun-remote",
+        idempotency_key="score-remote",
+    )
+
+    assert response.status_code == 200, response.json()
+    payload = response.json()
+    assert payload["status"] == "completed"
+    assert payload["result_json"]["summary"] == {"item_count": 1, "total_score": 20}
+    assert payload["result_json"]["items"][0]["item_name"] == "开放接口能力"
+    assert captured["body"]["operation"] == "extract_scoring"
+    assert captured["body"]["model_name"] == "scoring-model"
+    assert captured["body"]["tenant_id"] == "tenant-a"
+    assert captured["body"]["prompt_version"] == "scoring-v1"
 
 
 def test_deployment_app_fails_loudly_on_invalid_scoring_kind(tmp_path: Path) -> None:
@@ -347,8 +474,10 @@ def test_scoring_request_body_cannot_override_provider_configuration(tmp_path: P
             "provider_kind": "http",
             "backend": "remote",
             "endpoint": "https://evil.example.com",
+            "prompt": "attacker prompt",
             "token": "do-not-accept",
             "tenant": "tenant-b",
+            "vendor_key": "do-not-accept",
             "max_retries": 0,
         },
     )
@@ -363,6 +492,10 @@ def test_scoring_request_body_cannot_override_provider_configuration(tmp_path: P
     assert ("body", "token") in forbidden_fields
     assert ("body", "tenant") in forbidden_fields
     assert ("body", "model_name") in forbidden_fields
+    assert ("body", "prompt_version") in forbidden_fields
+    assert ("body", "prompt") in forbidden_fields
+    assert ("body", "backend") in forbidden_fields
+    assert ("body", "vendor_key") in forbidden_fields
 
 
 def test_scoring_run_completes_and_persists_with_deterministic_provider(tmp_path: Path) -> None:
@@ -522,3 +655,28 @@ def test_provider_failures_are_persisted_as_failed_runs(
     )
     assert reloaded.status_code == 200
     assert reloaded.json()["error_code"] == expected_error_code
+
+
+def _first_prompt_source(prompt: str) -> tuple[str, int, str]:
+    for line in prompt.splitlines():
+        if line.startswith("[") and "|page=" in line and "|block=" in line:
+            document_id, rest = line[1:].split("|page=", 1)
+            page_raw, rest = rest.split("|block=", 1)
+            block_id = rest.split("|", 1)[0].rstrip("]")
+            return document_id, int(page_raw), block_id
+    raise AssertionError("prompt did not include a source block header")
+
+
+class _RemoteScoringResponse:
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self._body = json.dumps(payload).encode("utf-8")
+        self.status = 200
+
+    def __enter__(self) -> _RemoteScoringResponse:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return self._body
