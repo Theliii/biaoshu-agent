@@ -9,6 +9,7 @@ from .analysis_run_service import (
 )
 from .artifact_maintenance import ArtifactMaintenanceWorker
 from .artifact_security import (
+    CLAMAV_MAX_SCAN_BYTES_DEFAULT,
     ArtifactScanResult,
     ArtifactScanStatus,
     ArtifactSecurityScanner,
@@ -146,6 +147,7 @@ __all__ = [
     "ArtifactScanResult",
     "ArtifactScanStatus",
     "ArtifactSecurityScanner",
+    "CLAMAV_MAX_SCAN_BYTES_DEFAULT",
     "ContractProvider",
     "ProviderCallContext",
     "ProviderContractError",

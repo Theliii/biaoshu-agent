@@ -17,6 +17,7 @@ from api.main import (
     resolve_database_path,
 )
 from application import (
+    CLAMAV_MAX_SCAN_BYTES_DEFAULT,
     ArtifactSecurityScanner,
     AuthenticationService,
     AuthMode,
@@ -58,6 +59,48 @@ _LOCAL_DOCUMENT_PARSER_NAME = "local-document-parser"
 _LOCAL_DOCUMENT_PARSER_VERSION = "builtin"
 
 
+def _required_environment_value(environment: Mapping[str, str], key: str, *, when: str) -> str:
+    value = environment.get(key, "").strip()
+    if not value:
+        raise RuntimeError(f"{key} is required when {when}")
+    return value
+
+
+def _parse_int_environment_value(
+    environment: Mapping[str, str],
+    key: str,
+    *,
+    default: str,
+    minimum: int,
+    maximum: int,
+) -> int:
+    raw = environment.get(key, default).strip()
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{key} must be an integer") from exc
+    if value < minimum or value > maximum:
+        raise RuntimeError(f"{key} must be between {minimum} and {maximum}")
+    return value
+
+
+def _parse_float_environment_value(
+    environment: Mapping[str, str],
+    key: str,
+    *,
+    default: str,
+    minimum: float,
+) -> float:
+    raw = environment.get(key, default).strip()
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{key} must be a number") from exc
+    if value < minimum:
+        raise RuntimeError(f"{key} must be at least {minimum:g}")
+    return value
+
+
 def _build_artifact_storage(
     *, data_dir: Path, environment: Mapping[str, str]
 ) -> ArtifactStorageProvider:
@@ -67,16 +110,46 @@ def _build_artifact_storage(
     if kind != "s3":
         raise RuntimeError("BID_AGENT_ARTIFACT_STORAGE must be local or s3")
     return S3ArtifactStorageProvider(
-        bucket=environment.get("BID_AGENT_S3_BUCKET", "").strip(),
-        region=environment.get("BID_AGENT_S3_REGION", "us-east-1").strip(),
+        bucket=_required_environment_value(
+            environment,
+            "BID_AGENT_S3_BUCKET",
+            when="BID_AGENT_ARTIFACT_STORAGE=s3",
+        ),
+        region=_required_environment_value(
+            environment,
+            "BID_AGENT_S3_REGION",
+            when="BID_AGENT_ARTIFACT_STORAGE=s3",
+        ),
         endpoint_url=environment.get("BID_AGENT_S3_ENDPOINT_URL", "").strip() or None,
         access_key_id=environment.get("BID_AGENT_S3_ACCESS_KEY_ID", "").strip() or None,
         secret_access_key=environment.get("BID_AGENT_S3_SECRET_ACCESS_KEY", "").strip() or None,
         prefix=environment.get("BID_AGENT_S3_PREFIX", "").strip(),
-        presign_seconds=int(environment.get("BID_AGENT_S3_PRESIGN_SECONDS", "300")),
-        connect_timeout_seconds=float(environment.get("BID_AGENT_S3_CONNECT_TIMEOUT_SECONDS", "5")),
-        read_timeout_seconds=float(environment.get("BID_AGENT_S3_READ_TIMEOUT_SECONDS", "30")),
-        max_attempts=int(environment.get("BID_AGENT_S3_MAX_ATTEMPTS", "3")),
+        presign_seconds=_parse_int_environment_value(
+            environment,
+            "BID_AGENT_S3_PRESIGN_SECONDS",
+            default="300",
+            minimum=1,
+            maximum=86400,
+        ),
+        connect_timeout_seconds=_parse_float_environment_value(
+            environment,
+            "BID_AGENT_S3_CONNECT_TIMEOUT_SECONDS",
+            default="5",
+            minimum=0.001,
+        ),
+        read_timeout_seconds=_parse_float_environment_value(
+            environment,
+            "BID_AGENT_S3_READ_TIMEOUT_SECONDS",
+            default="30",
+            minimum=0.001,
+        ),
+        max_attempts=_parse_int_environment_value(
+            environment,
+            "BID_AGENT_S3_MAX_ATTEMPTS",
+            default="3",
+            minimum=1,
+            maximum=10,
+        ),
     )
 
 
@@ -84,11 +157,36 @@ def _build_artifact_scanner(
     *, mode: DeploymentMode, environment: Mapping[str, str]
 ) -> ArtifactSecurityScanner:
     kind = environment.get("BID_AGENT_ARTIFACT_SCANNER", "none").strip().lower()
+    if kind not in {"none", "noop", "clamav", "clamd"}:
+        raise RuntimeError("BID_AGENT_ARTIFACT_SCANNER must be none, noop, clamav, or clamd")
     if kind in {"clamav", "clamd"}:
+        host = environment.get("BID_AGENT_CLAMAV_HOST", "127.0.0.1").strip()
+        if not host:
+            raise RuntimeError(
+                "BID_AGENT_CLAMAV_HOST is required when BID_AGENT_ARTIFACT_SCANNER=clamav"
+            )
         return ClamAVArtifactSecurityScanner(
-            host=environment.get("BID_AGENT_CLAMAV_HOST", "127.0.0.1").strip(),
-            port=int(environment.get("BID_AGENT_CLAMAV_PORT", "3310")),
-            timeout_seconds=float(environment.get("BID_AGENT_CLAMAV_TIMEOUT_SECONDS", "5")),
+            host=host,
+            port=_parse_int_environment_value(
+                environment,
+                "BID_AGENT_CLAMAV_PORT",
+                default="3310",
+                minimum=1,
+                maximum=65535,
+            ),
+            timeout_seconds=_parse_float_environment_value(
+                environment,
+                "BID_AGENT_CLAMAV_TIMEOUT_SECONDS",
+                default="5",
+                minimum=0.001,
+            ),
+            max_scan_bytes=_parse_int_environment_value(
+                environment,
+                "BID_AGENT_CLAMAV_MAX_SCAN_BYTES",
+                default=str(CLAMAV_MAX_SCAN_BYTES_DEFAULT),
+                minimum=1,
+                maximum=1024 * 1024 * 1024,
+            ),
         )
     storage_kind = environment.get("BID_AGENT_ARTIFACT_STORAGE", "local").strip().lower()
     deployment_environment = environment.get("BID_AGENT_ENVIRONMENT", "development").strip().lower()

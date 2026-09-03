@@ -1088,10 +1088,13 @@ def create_app(
             )
             if stored.size_bytes != len(generated.content) or stored.sha256 != generated.sha256:
                 raise StorageError("stored artifact metadata mismatch")
-            scan = bundle.artifact_scanner.scan(
-                artifact_id=generated.artifact_id,
-                content=generated.content,
-            )
+            try:
+                scan = bundle.artifact_scanner.scan(
+                    artifact_id=generated.artifact_id,
+                    content=generated.content,
+                )
+            except Exception as exc:
+                raise StorageError("artifact security scan failed") from exc
             bundle.export_service.export_repository.update_scan(
                 artifact_id=generated.artifact_id,
                 scan_status=scan.status.value,

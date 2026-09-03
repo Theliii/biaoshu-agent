@@ -6,7 +6,9 @@ from typing import Any, cast
 import pytest
 
 from api.launch import create_deployment_app
+from application import ClamAVArtifactSecurityScanner, NoopArtifactSecurityScanner
 from application.security_validation import SecurityValidationError
+from infrastructure import LocalArtifactStorageProvider, S3ArtifactStorageProvider
 from providers import (
     DeterministicRequirementLLMProvider,
     DeterministicScoringLLMProvider,
@@ -48,7 +50,10 @@ def test_public_demo_deployment_accepts_fake_analysis_providers(tmp_path: Path) 
 
     bundle = cast(Any, app.state.bundle)
     assert isinstance(bundle.ocr_provider, FakeOCRProvider)
-    assert isinstance(bundle.scoring_service.provider_registry.public_llm, DeterministicScoringLLMProvider)
+    assert isinstance(
+        bundle.scoring_service.provider_registry.public_llm,
+        DeterministicScoringLLMProvider,
+    )
     assert isinstance(
         bundle.requirement_service.provider_registry.public_llm,
         DeterministicRequirementLLMProvider,
@@ -86,8 +91,14 @@ def test_private_deployment_refuses_fake_analysis_providers(
         "BID_AGENT_DATA_DIR": str(tmp_path / f"{provider_label}-deployment-data"),
     }
 
-    with pytest.raises(RuntimeError, match=f"{provider_env_key}=fake is not allowed in PRIVATE mode"):
-        create_deployment_app(data_dir=tmp_path / f"{provider_label}-deployment-data", environment=env)
+    with pytest.raises(
+        RuntimeError,
+        match=f"{provider_env_key}=fake is not allowed in PRIVATE mode",
+    ):
+        create_deployment_app(
+            data_dir=tmp_path / f"{provider_label}-deployment-data",
+            environment=env,
+        )
 
 
 @pytest.mark.parametrize(
@@ -150,24 +161,247 @@ def test_private_deployment_refuses_fake_ocr_provider(tmp_path: Path) -> None:
         create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
 
 
-def test_production_local_storage_requires_real_artifact_scanner(tmp_path: Path) -> None:
+@pytest.mark.parametrize("deployment_environment", ["development", "test"])
+def test_public_demo_local_development_allows_noop_artifact_scanner(
+    tmp_path: Path, deployment_environment: str
+) -> None:
     env = {
         "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
-        "BID_AGENT_ENVIRONMENT": "production",
+        "BID_AGENT_ENVIRONMENT": deployment_environment,
         "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_ARTIFACT_STORAGE": "local",
+        "BID_AGENT_ARTIFACT_SCANNER": "noop",
     }
 
-    with pytest.raises(RuntimeError, match="ARTIFACT_SCANNER=clamav"):
+    app = create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+    bundle = cast(Any, app.state.bundle)
+    assert isinstance(bundle.artifact_storage, LocalArtifactStorageProvider)
+    assert isinstance(bundle.artifact_scanner, NoopArtifactSecurityScanner)
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {
+            "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+            "BID_AGENT_ENVIRONMENT": "development",
+            "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+            "BID_AGENT_ARTIFACT_STORAGE": "local",
+            "BID_AGENT_ARTIFACT_SCANNER": "clamav",
+        },
+        {
+            "BID_AGENT_DEPLOYMENT_MODE": "PRIVATE",
+            "BID_AGENT_OCR_PROVIDER_KIND": "http",
+            "BID_AGENT_OCR_ENDPOINT": "https://127.0.0.1:8443",
+            "BID_AGENT_OCR_PROVIDER_NAME": "internal-ocr",
+            "BID_AGENT_OCR_PROVIDER_VERSION": "2026.08",
+            "BID_AGENT_OCR_MODEL_NAME": "ocr-model",
+            "BID_AGENT_OCR_TIMEOUT_SECONDS": "5",
+            "BID_AGENT_PRIVATE_ALLOWED_CIDRS": "127.0.0.1/32",
+            "BID_AGENT_ARTIFACT_STORAGE": "local",
+            "BID_AGENT_ARTIFACT_SCANNER": "clamav",
+        },
+        {
+            "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+            "BID_AGENT_ENVIRONMENT": "development",
+            "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+            "BID_AGENT_ARTIFACT_STORAGE": "s3",
+            "BID_AGENT_S3_BUCKET": "artifacts",
+            "BID_AGENT_S3_REGION": "cn-north-1",
+            "BID_AGENT_ARTIFACT_SCANNER": "clamav",
+        },
+        {
+            "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+            "BID_AGENT_ENVIRONMENT": "production",
+            "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+            "BID_AGENT_ARTIFACT_STORAGE": "local",
+            "BID_AGENT_ARTIFACT_SCANNER": "clamav",
+        },
+    ],
+)
+def test_clamav_artifact_scanner_is_accepted_for_deployment_modes(
+    tmp_path: Path,
+    env: dict[str, str],
+) -> None:
+    app = create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+    bundle = cast(Any, app.state.bundle)
+    assert isinstance(bundle.artifact_scanner, ClamAVArtifactSecurityScanner)
+    if env["BID_AGENT_ARTIFACT_STORAGE"] == "s3":
+        assert isinstance(bundle.artifact_storage, S3ArtifactStorageProvider)
+    else:
+        assert isinstance(bundle.artifact_storage, LocalArtifactStorageProvider)
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "expected_message"),
+    [
+        ("BID_AGENT_CLAMAV_HOST", "   ", "BID_AGENT_CLAMAV_HOST is required"),
+        ("BID_AGENT_CLAMAV_PORT", "not-a-port", "BID_AGENT_CLAMAV_PORT must be an integer"),
+        ("BID_AGENT_CLAMAV_PORT", "0", "BID_AGENT_CLAMAV_PORT must be between 1 and 65535"),
+        (
+            "BID_AGENT_CLAMAV_TIMEOUT_SECONDS",
+            "not-a-number",
+            "BID_AGENT_CLAMAV_TIMEOUT_SECONDS must be a number",
+        ),
+        (
+            "BID_AGENT_CLAMAV_TIMEOUT_SECONDS",
+            "0",
+            "BID_AGENT_CLAMAV_TIMEOUT_SECONDS must be at least",
+        ),
+        (
+            "BID_AGENT_CLAMAV_MAX_SCAN_BYTES",
+            "not-a-size",
+            "BID_AGENT_CLAMAV_MAX_SCAN_BYTES must be an integer",
+        ),
+        (
+            "BID_AGENT_CLAMAV_MAX_SCAN_BYTES",
+            "0",
+            "BID_AGENT_CLAMAV_MAX_SCAN_BYTES must be between",
+        ),
+    ],
+)
+def test_clamav_artifact_scanner_rejects_invalid_startup_parameters(
+    tmp_path: Path,
+    key: str,
+    value: str,
+    expected_message: str,
+) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_ARTIFACT_SCANNER": "clamav",
+        key: value,
+    }
+
+    with pytest.raises(RuntimeError, match=expected_message):
         create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
 
 
-def test_s3_storage_requires_real_artifact_scanner(tmp_path: Path) -> None:
+def test_invalid_artifact_scanner_kind_fails_at_startup(tmp_path: Path) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_ARTIFACT_SCANNER": "filesystem",
+    }
+
+    with pytest.raises(
+        RuntimeError,
+        match="BID_AGENT_ARTIFACT_SCANNER must be none, noop, clamav, or clamd",
+    ):
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+
+@pytest.mark.parametrize(
+    ("missing_key", "expected_message"),
+    [
+        ("BID_AGENT_S3_BUCKET", "BID_AGENT_S3_BUCKET is required"),
+        ("BID_AGENT_S3_REGION", "BID_AGENT_S3_REGION is required"),
+    ],
+)
+def test_s3_artifact_storage_requires_startup_configuration(
+    tmp_path: Path,
+    missing_key: str,
+    expected_message: str,
+) -> None:
     env = {
         "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
         "BID_AGENT_OCR_PROVIDER_KIND": "fake",
         "BID_AGENT_ARTIFACT_STORAGE": "s3",
         "BID_AGENT_S3_BUCKET": "artifacts",
         "BID_AGENT_S3_REGION": "cn-north-1",
+    }
+    env.pop(missing_key)
+
+    with pytest.raises(RuntimeError, match=expected_message):
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "expected_message"),
+    [
+        ("BID_AGENT_S3_PRESIGN_SECONDS", "0", "BID_AGENT_S3_PRESIGN_SECONDS must be between"),
+        (
+            "BID_AGENT_S3_CONNECT_TIMEOUT_SECONDS",
+            "not-a-number",
+            "BID_AGENT_S3_CONNECT_TIMEOUT_SECONDS must be a number",
+        ),
+        (
+            "BID_AGENT_S3_READ_TIMEOUT_SECONDS",
+            "0",
+            "BID_AGENT_S3_READ_TIMEOUT_SECONDS must be at least",
+        ),
+        ("BID_AGENT_S3_MAX_ATTEMPTS", "11", "BID_AGENT_S3_MAX_ATTEMPTS must be between"),
+    ],
+)
+def test_s3_artifact_storage_rejects_invalid_startup_parameters(
+    tmp_path: Path,
+    key: str,
+    value: str,
+    expected_message: str,
+) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_ARTIFACT_STORAGE": "s3",
+        "BID_AGENT_S3_BUCKET": "artifacts",
+        "BID_AGENT_S3_REGION": "cn-north-1",
+        key: value,
+    }
+
+    with pytest.raises(RuntimeError, match=expected_message):
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+
+def test_invalid_artifact_storage_kind_fails_at_startup(tmp_path: Path) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_ARTIFACT_STORAGE": "filesystem",
+    }
+
+    with pytest.raises(RuntimeError, match="BID_AGENT_ARTIFACT_STORAGE must be local or s3"):
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+
+def test_private_deployment_requires_real_artifact_scanner(tmp_path: Path) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PRIVATE",
+        "BID_AGENT_OCR_PROVIDER_KIND": "http",
+        "BID_AGENT_OCR_ENDPOINT": "https://127.0.0.1:8443",
+        "BID_AGENT_OCR_PROVIDER_NAME": "internal-ocr",
+        "BID_AGENT_OCR_PROVIDER_VERSION": "2026.08",
+        "BID_AGENT_OCR_MODEL_NAME": "ocr-model",
+        "BID_AGENT_OCR_TIMEOUT_SECONDS": "5",
+        "BID_AGENT_PRIVATE_ALLOWED_CIDRS": "127.0.0.1/32",
+        "BID_AGENT_ARTIFACT_SCANNER": "noop",
+    }
+
+    with pytest.raises(RuntimeError, match="ARTIFACT_SCANNER=clamav"):
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+
+def test_production_local_storage_requires_real_artifact_scanner(tmp_path: Path) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_ENVIRONMENT": "production",
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_ARTIFACT_SCANNER": "noop",
+    }
+
+    with pytest.raises(RuntimeError, match="ARTIFACT_SCANNER=clamav"):
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+
+def test_public_demo_s3_storage_requires_real_artifact_scanner(tmp_path: Path) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_ARTIFACT_STORAGE": "s3",
+        "BID_AGENT_S3_BUCKET": "artifacts",
+        "BID_AGENT_S3_REGION": "cn-north-1",
+        "BID_AGENT_ARTIFACT_SCANNER": "noop",
     }
 
     with pytest.raises(RuntimeError, match="ARTIFACT_SCANNER=clamav"):

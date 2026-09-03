@@ -35,13 +35,17 @@ export BID_AGENT_ARTIFACT_SCANNER=clamav
 export BID_AGENT_CLAMAV_HOST=127.0.0.1
 export BID_AGENT_CLAMAV_PORT=3310
 export BID_AGENT_CLAMAV_TIMEOUT_SECONDS=5
+export BID_AGENT_CLAMAV_MAX_SCAN_BYTES=104857600
 export BID_AGENT_ARTIFACT_RETENTION_DAYS=7
 export BID_AGENT_ENABLE_ARTIFACT_MAINTENANCE=true
 export BID_AGENT_ARTIFACT_MAINTENANCE_POLL_INTERVAL_SECONDS=300
 ```
 
-`noop` 扫描器仅在显式 development/test 的 PUBLIC_DEMO local 配置时可用。
-生产 local、PRIVATE 和所有 S3 配置都必须接入真实扫描器；未扫描或扫描异常的
+`noop` / `none` 扫描器仅在显式 development/test 的 PUBLIC_DEMO local 配置时可用。
+生产 local、PRIVATE 和所有 S3 配置都必须接入真实扫描器；否则部署入口启动失败。
+`BID_AGENT_ARTIFACT_SCANNER=clamav` 只在启动期校验配置，不主动连接 clamd；host 不能为空，
+port 必须是 `1..65535`，timeout 必须为正数，`BID_AGENT_CLAMAV_MAX_SCAN_BYTES`
+必须为正整数。未扫描、超过扫描大小限制、扫描器不可达、感染或扫描异常的
 制品保持不可下载。维护任务会按项目执行过期清理和对象 reconciliation，也可由
 受保护的 `/v1/operations/artifacts:reconcile` 手工触发。
 `/v1/operations/artifacts/metrics` 只返回数量和状态，不返回文件内容、密钥或扫描报告。
@@ -182,11 +186,13 @@ export BID_AGENT_S3_READ_TIMEOUT_SECONDS=30
 export BID_AGENT_S3_MAX_ATTEMPTS=3
 ```
 
-访问密钥通过部署平台 Secret 注入 `BID_AGENT_S3_ACCESS_KEY_ID` 和 `BID_AGENT_S3_SECRET_ACCESS_KEY`，不得写入镜像、仓库或普通日志。S3 endpoint 会进入启动期 Provider 安全校验；PRIVATE 环境必须将其配置为允许的内网地址。
+`BID_AGENT_S3_BUCKET` 和 `BID_AGENT_S3_REGION` 是 S3 模式启动必填项；`BID_AGENT_S3_PRESIGN_SECONDS`、连接/读取 timeout 和 `BID_AGENT_S3_MAX_ATTEMPTS` 如果配置非法，也会在 `api.launch:create_deployment_app` 启动期失败，不等到 export/download 请求路径。
+
+访问密钥通过部署平台 Secret 注入 `BID_AGENT_S3_ACCESS_KEY_ID` 和 `BID_AGENT_S3_SECRET_ACCESS_KEY`，不得写入镜像、仓库或普通日志。S3 endpoint 会进入启动期 Provider 安全校验；PRIVATE 环境必须将其配置为允许的内网地址。启动期错误只指向配置变量，不回显 credential、bucket 内部路径、本地绝对路径或 storage key。
 
 下载请求仍先由服务端执行项目归属、`project.export`、运行状态、过期、对象大小和 SHA-256 校验。S3 模式校验成功后只返回短时 `307` 预签名地址，不向客户端暴露 bucket、内部路径或长期公开 URL；本地模式保持原始文件响应。
 
-对象写入失败会删除已上传对象并将运行标记为 `FAILED`。过期清理、孤立对象 reconciliation 和项目删除均通过 Provider 执行，数据库中的 `storage_key` 仍是项目隔离的相对 key，不保存绝对路径。
+对象写入失败或扫描未通过会删除已上传对象并将运行标记为 `FAILED`。导出请求返回结构化 503 `EXPORT_SERVICE_UNAVAILABLE`，不回显 traceback、本地路径、bucket、object key、凭据或扫描器原始响应。过期清理、孤立对象 reconciliation 和项目删除均通过 Provider 执行，数据库中的 `storage_key` 仍是项目隔离的相对 key，不保存绝对路径。
 
 仓库没有调度器，归档是显式维护命令：
 

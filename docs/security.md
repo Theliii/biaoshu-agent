@@ -190,6 +190,7 @@
 - 空项目导出 200，返回结构完整、列表为空、计数为 0 的制品，而不是 404 或空响应体。
 - 未知项目或已删除项目导出返回结构化 404 `PROJECT_NOT_FOUND`。
 - 旧接口继续提供 JSON 制品；新的 ExportRun 流程提供快照 JSON、四工作表响应矩阵 XLSX 和基于同一快照的 REVIEW_REPORT_DOCX 审核报告。DOCX 只用于辅助分析，不是最终投标文件。
+- 生产、PRIVATE 和 S3 导出制品必须接入真实扫描器。ClamAV host、port、timeout 和扫描大小上限在部署入口启动期校验；扫描器不可达、超时、感染、超过大小限制或抛出异常时按 fail-closed 处理，删除已写对象并只返回安全错误码。
 
 ### 10.3.1 技术参数抽取的证据边界
 
@@ -315,6 +316,7 @@
 - storage key 只允许项目隔离的相对路径，禁止绝对路径、`..` 组件和符号链接逃逸。
 - 本地 Provider 使用临时文件、`fsync` 和原子替换；写入失败会清理临时对象。
 - S3 Provider 不生成永久公开 URL。下载必须先完成服务端项目归属、`project.export`、状态、过期、大小和 SHA-256 校验，再返回短时预签名地址。
+- `BID_AGENT_ARTIFACT_STORAGE=s3` 必须在启动期校验 bucket、region、预签名有效期、timeout 和 retry 配置；错误只暴露配置变量名，不回显凭据、bucket 内部路径、本地绝对路径或 storage key。
 - S3 endpoint 纳入 `RuntimeSecurityConfig`，PRIVATE 只允许经过网络 allowlist 的内网 endpoint。
 - 对象存储凭据只从 Secret 注入，不进入数据库、审计、错误响应或日志。
 - reconciliation 和项目删除按项目列举并清理对象，异常对象或 hash 不一致对象不可下载。

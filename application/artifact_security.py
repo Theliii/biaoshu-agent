@@ -6,6 +6,8 @@ import socket
 from dataclasses import dataclass
 from enum import StrEnum
 
+CLAMAV_MAX_SCAN_BYTES_DEFAULT = 100 * 1024 * 1024
+
 
 class ArtifactScanStatus(StrEnum):
     NOT_SCANNED = "NOT_SCANNED"
@@ -43,11 +45,31 @@ class ClamAVArtifactSecurityScanner(ArtifactSecurityScanner):
     host: str = "127.0.0.1"
     port: int = 3310
     timeout_seconds: float = 5.0
+    max_scan_bytes: int = CLAMAV_MAX_SCAN_BYTES_DEFAULT
     scanner_name: str = "clamav"
     scanner_version: str = "clamd"
 
+    def __post_init__(self) -> None:
+        host = self.host.strip()
+        if not host:
+            raise ValueError("ClamAV host must not be blank")
+        if self.port < 1 or self.port > 65535:
+            raise ValueError("ClamAV port must be between 1 and 65535")
+        if self.timeout_seconds <= 0:
+            raise ValueError("ClamAV timeout_seconds must be positive")
+        if self.max_scan_bytes <= 0:
+            raise ValueError("ClamAV max_scan_bytes must be positive")
+        object.__setattr__(self, "host", host)
+
     def scan(self, *, artifact_id: str, content: bytes) -> ArtifactScanResult:
         del artifact_id
+        if len(content) > self.max_scan_bytes:
+            return ArtifactScanResult(
+                ArtifactScanStatus.SCAN_FAILED,
+                self.scanner_name,
+                self.scanner_version,
+                "SCANNER_SIZE_LIMIT_EXCEEDED",
+            )
         try:
             with socket.create_connection((self.host, self.port), self.timeout_seconds) as client:
                 client.sendall(b"zINSTREAM\0")

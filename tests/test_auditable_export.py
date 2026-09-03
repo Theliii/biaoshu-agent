@@ -13,9 +13,30 @@ from docx import Document
 from fastapi.testclient import TestClient
 
 from api.main import create_app
+from application import ArtifactScanResult, ArtifactScanStatus, ArtifactSecurityScanner
 from application.docx_export_renderer import ReviewReportDocxRenderer
 from application.export_service import _xlsx
 from providers import FakeOCRProvider
+
+
+class _ReturningArtifactScanner(ArtifactSecurityScanner):
+    result: ArtifactScanResult
+
+    def __init__(self, result: ArtifactScanResult) -> None:
+        self.result = result
+
+    def scan(self, *, artifact_id: str, content: bytes) -> ArtifactScanResult:
+        del artifact_id, content
+        return self.result
+
+
+class _RaisingArtifactScanner(ArtifactSecurityScanner):
+    def scan(self, *, artifact_id: str, content: bytes) -> ArtifactScanResult:
+        del artifact_id, content
+        raise RuntimeError(
+            "scanner leaked /private/tmp/export.json "
+            "bucket=bid-agent-artifacts key=exports/project/object raw=FOUND secret"
+        )
 
 
 def _create_project(client: TestClient) -> str:
@@ -63,6 +84,105 @@ def test_draft_export_is_idempotent_and_downloadable(tmp_path: Path) -> None:
     assert download.status_code == 200
     assert hashlib.sha256(download.content).hexdigest() == first_run["sha256"]
     assert b'"export_mode": "DRAFT"' in download.content
+
+
+def test_infected_artifact_fails_export_and_removes_stored_file(tmp_path: Path) -> None:
+    scanner = _ReturningArtifactScanner(
+        ArtifactScanResult(
+            ArtifactScanStatus.INFECTED,
+            "clamav",
+            "clamd",
+            "MALWARE_DETECTED",
+        )
+    )
+    client = TestClient(
+        create_app(
+            data_dir=tmp_path,
+            ocr_provider=FakeOCRProvider(responses=[]),
+            artifact_scanner=scanner,
+        )
+    )
+    project_id = _create_project(client)
+
+    created = client.post(
+        f"/v1/projects/{project_id}/export-runs",
+        json={"export_type": "PROJECT_JSON", "export_mode": "DRAFT"},
+    )
+    runs = client.get(f"/v1/projects/{project_id}/export-runs")
+    project_export_root = tmp_path / "exports" / project_id
+
+    assert created.status_code == 503
+    assert created.json()["code"] == "EXPORT_SERVICE_UNAVAILABLE"
+    assert "MALWARE_DETECTED" not in created.text
+    assert runs.status_code == 200
+    failed_run = runs.json()["export_runs"][0]
+    assert failed_run["status"] == "FAILED"
+    assert failed_run["safe_error_code"] == "EXPORT_SERVICE_UNAVAILABLE"
+    assert failed_run["artifact_id"] is None
+    assert failed_run["scan_error_code"] is None
+    assert not project_export_root.exists() or not any(project_export_root.iterdir())
+
+
+def test_scanner_exception_fails_export_without_leaking_details(tmp_path: Path) -> None:
+    client = TestClient(
+        create_app(
+            data_dir=tmp_path,
+            ocr_provider=FakeOCRProvider(responses=[]),
+            artifact_scanner=_RaisingArtifactScanner(),
+        )
+    )
+    project_id = _create_project(client)
+
+    created = client.post(
+        f"/v1/projects/{project_id}/export-runs",
+        json={"export_type": "PROJECT_JSON", "export_mode": "DRAFT"},
+    )
+    runs = client.get(f"/v1/projects/{project_id}/export-runs")
+    combined_text = created.text + runs.text
+
+    assert created.status_code == 503
+    assert created.json()["code"] == "EXPORT_SERVICE_UNAVAILABLE"
+    assert runs.status_code == 200
+    assert runs.json()["export_runs"][0]["status"] == "FAILED"
+    for leaked in (
+        "Traceback",
+        "/private/tmp/export.json",
+        "bid-agent-artifacts",
+        "exports/project/object",
+        "raw=FOUND",
+        "secret",
+    ):
+        assert leaked not in combined_text
+
+
+def test_scanner_unavailable_fails_export_without_leaking_scanner_detail(
+    tmp_path: Path,
+) -> None:
+    scanner = _ReturningArtifactScanner(
+        ArtifactScanResult(
+            ArtifactScanStatus.SCAN_UNAVAILABLE,
+            "clamav",
+            "clamd",
+            "SCANNER_UNAVAILABLE",
+        )
+    )
+    client = TestClient(
+        create_app(
+            data_dir=tmp_path,
+            ocr_provider=FakeOCRProvider(responses=[]),
+            artifact_scanner=scanner,
+        )
+    )
+    project_id = _create_project(client)
+
+    created = client.post(
+        f"/v1/projects/{project_id}/export-runs",
+        json={"export_type": "PROJECT_JSON", "export_mode": "DRAFT"},
+    )
+
+    assert created.status_code == 503
+    assert created.json()["code"] == "EXPORT_SERVICE_UNAVAILABLE"
+    assert "SCANNER_UNAVAILABLE" not in created.text
 
 
 def test_export_idempotency_key_rejects_different_parameters(tmp_path: Path) -> None:
@@ -209,6 +329,31 @@ def test_review_report_docx_export_run_supports_draft_and_final(tmp_path: Path) 
     )
     assert "filename*=UTF-8''" in downloaded.headers["content-disposition"]
     assert hashlib.sha256(downloaded.content).hexdigest() == draft_run["sha256"]
+
+
+def test_download_requires_clean_artifact_scan_status(tmp_path: Path) -> None:
+    client = TestClient(create_app(data_dir=tmp_path, ocr_provider=FakeOCRProvider(responses=[])))
+    project_id = _create_project(client)
+    created = client.post(
+        f"/v1/projects/{project_id}/export-runs",
+        json={"export_type": "PROJECT_JSON", "export_mode": "DRAFT"},
+    )
+    artifact_id = created.json()["export_run"]["artifact_id"]
+    with sqlite3.connect(tmp_path / "app.sqlite3") as db:
+        db.execute(
+            "UPDATE export_artifacts SET scan_status='INFECTED', "
+            "scan_error_code='MALWARE_DETECTED' WHERE artifact_id=?",
+            (artifact_id,),
+        )
+
+    download = client.get(
+        f"/v1/export-artifacts/{artifact_id}/download",
+        params={"project_id": project_id},
+    )
+
+    assert download.status_code == 409
+    assert download.json()["code"] == "EXPORT_ARTIFACT_SCAN_REQUIRED"
+    assert "MALWARE_DETECTED" not in download.text
 
 
 def test_xlsx_contains_required_sheets_and_escapes_formula_text() -> None:
