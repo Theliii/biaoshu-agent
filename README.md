@@ -141,6 +141,13 @@
 ### 环境要求
 
 - Python 3.12+
+- Node.js 18+（仅前端工作台需要）
+
+除特别说明外，下面的命令都假设当前目录是仓库根目录：
+
+```bash
+cd biaoshu-agent
+```
 
 ### 安装依赖
 
@@ -153,6 +160,30 @@ python -m pip install -e ".[dev]"
 ```bash
 python3 -m pip install -e ".[dev]"
 ```
+
+### 配置文件与环境变量
+
+本地直接运行 `api.main:app` 时可以只用环境变量；Docker Compose 和部署入口建议先复制配置模板：
+
+```bash
+cp .env.example .env
+```
+
+`.env` 已被 git 忽略，不能提交真实密钥。生产环境里的 OCR、OIDC、S3、导出审批口令等凭据应由部署平台或密钥管理系统注入。
+
+常用环境变量按用途分为：
+
+- 启动模式：`BID_AGENT_DEPLOYMENT_MODE=PUBLIC_DEMO|PRIVATE`
+- 数据目录：`BID_AGENT_DATA_DIR=.bid-agent-data`
+- OCR：`BID_AGENT_OCR_PROVIDER_KIND=fake|http`，`http` 还需要 endpoint、provider name、version、model 和 timeout
+- 分析 Provider：`BID_AGENT_SCORING_PROVIDER_KIND`、`BID_AGENT_REQUIREMENT_PROVIDER_KIND`、`BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND`
+- 认证：`BID_AGENT_AUTH_MODE`、`BID_AGENT_AUTH_IDENTITIES`、`BID_AGENT_OIDC_*`
+- 导出审批：`BID_AGENT_EXPORT_APPROVAL_TOKEN`
+- 制品存储：`BID_AGENT_ARTIFACT_STORAGE=local|s3` 和 `BID_AGENT_S3_*`
+- 制品扫描与清理：`BID_AGENT_ARTIFACT_SCANNER`、`BID_AGENT_ENABLE_ARTIFACT_MAINTENANCE`、`BID_AGENT_ARTIFACT_RETENTION_DAYS`
+- PRIVATE 网络边界：`BID_AGENT_PRIVATE_ALLOWED_DOMAINS`、`BID_AGENT_PRIVATE_ALLOWED_CIDRS`
+
+`fake` Provider 只用于 PUBLIC_DEMO、本地演练和测试；PRIVATE 模式下会在启动期拒绝使用这些替身 Provider。更完整的部署变量解释见 `docs/deployment.md`，OCR 适配说明见 `docs/ocr.md`。
 
 ### 启动本地 HTTP 服务
 
@@ -178,8 +209,11 @@ export BID_AGENT_OCR_PROVIDER_KIND=fake
 export BID_AGENT_REQUIREMENT_PROVIDER_KIND=fake
 export BID_AGENT_SCORING_PROVIDER_KIND=fake
 export BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND=fake
+export BID_AGENT_DATA_DIR=.bid-agent-data
 uvicorn api.launch:create_deployment_app --factory --host 127.0.0.1 --port 8000
 ```
+
+`api.launch:create_deployment_app` 会执行启动期安全校验，并按环境变量装配 OCR、评分、需求、技术参数、认证、导出审批、制品存储和制品扫描。`BID_AGENT_ENVIRONMENT=production`、PRIVATE 模式或 S3 存储下不能使用未扫描制品的 noop 配置，通常需要配置 `BID_AGENT_ARTIFACT_SCANNER=clamav`。
 
 ### 启动前端工作台
 
@@ -203,7 +237,7 @@ docker compose build
 docker compose up -d --scale worker=2
 ```
 
-`.env` 是硬前置条件：三个服务都声明了 `env_file: - .env`，缺失时 `docker compose` 会直接失败。
+`.env` 是硬前置条件：三个服务都声明了 `env_file: - .env`，缺失时 `docker compose` 会直接失败。Compose 会先运行一次性 `migrate` 服务，再启动不承载 worker 的 `api` 服务和可横向扩容的 `worker` 服务；只有 `api` 映射到宿主机 `127.0.0.1:8000`。
 
 该流程已于 2026-08-25 在 Docker Desktop 4.87.0（Engine 29.7.2，Compose v5.4.0，darwin/arm64）上真实跑通：迁移门控、探针、双 worker 副本、容器级 claim 互斥 / lease takeover / fencing、`run --rm migrate` 幂等、`stop` / `start` 数据保留均通过。仍未验证的项目（`restart: unless-stopped` 的异常退出重启、Kubernetes、真实 PRIVATE 出口阻断、真实 OCR 厂商 Provider）见 `docs/deployment.md` 第 7.3 节，已验证清单见第 7.6 节。
 

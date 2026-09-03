@@ -113,6 +113,7 @@ export BID_AGENT_PRIVATE_ALLOWED_CIDRS="10.0.0.0/8,192.168.0.0/16"
 - `BID_AGENT_SCORING_PROVIDER_KIND` 未设置、`none` 或 `disabled`：不构造 `ScoringExtractionService`，`POST /v1/projects/{id}/scoring-runs` 与 `GET /v1/scoring-runs/{id}` 继续返回结构化 503 `SCORING_SERVICE_ERROR`（`message` 为 `scoring service is not configured`）。这是默认值，未配置不会被静默替换。
 - `BID_AGENT_SCORING_PROVIDER_KIND=fake`：使用进程内的 `DeterministicScoringLLMProvider`（`providers/scoring_llm.py`），端点为 `local://deterministic-scoring-llm`，无外部 LLM 依赖。它只解析 `ScoringAgent` 已经放进 prompt 的 `TEXT_BLOCKS` / `TABLE_REFERENCES`，对形如 `20 分` 的行产出评分项，`source_refs.quote` 是原文行本身，因此仍然通过 `ScoringAgent` 的引用与分值校验；输出不依赖时钟或随机数，可复现。所有条目都带 `needs_review`，因为正则只能定位分值，不能判断评分规则。
 - `BID_AGENT_SCORING_PROVIDER_KIND=fake` 在 `PRIVATE` 模式下会在启动时抛 `RuntimeError` 而不是静默降级；`http` / `vendor` 目前也在启动时明确失败，因为仓库还没有真实 LLM adapter。其他取值同样在启动时失败。
+- `BID_AGENT_REQUIREMENT_PROVIDER_KIND` 和 `BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND` 走同样的启动期规则：`fake` 在 PUBLIC_DEMO 下启用对应的 deterministic provider，`PRIVATE` 下拒绝，`http` / `vendor` 目前在启动时明确失败，`none` / 未设置则保持服务未装配，相关路由继续返回结构化 503。
 
 装配细节：
 

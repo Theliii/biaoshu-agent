@@ -44,6 +44,7 @@ from providers import (
     DeterministicRequirementLLMProvider,
     DeterministicScoringLLMProvider,
     DeterministicTechnicalParameterLLMProvider,
+    FakeOCRProvider,
     OCRProvider,
     ProviderRegistry,
     build_ocr_provider_from_environment,
@@ -248,6 +249,17 @@ def _build_runtime_security_config(
     )
 
 
+def _build_ocr_provider(
+    *,
+    mode: DeploymentMode,
+    environment: Mapping[str, str],
+) -> OCRProvider:
+    provider = build_ocr_provider_from_environment(environment=environment)
+    if mode is DeploymentMode.PRIVATE and isinstance(provider, FakeOCRProvider):
+        raise RuntimeError("BID_AGENT_OCR_PROVIDER_KIND=fake is not allowed in PRIVATE mode")
+    return provider
+
+
 def _build_scoring_llm_provider(
     *,
     mode: DeploymentMode,
@@ -303,7 +315,7 @@ def create_deployment_app(
     env = os.environ if environment is None else environment
     resolved_data_dir = data_dir or Path(env.get("BID_AGENT_DATA_DIR", ".bid-agent-data"))
     mode = _parse_mode(env.get("BID_AGENT_DEPLOYMENT_MODE"))
-    ocr_provider = build_ocr_provider_from_environment(environment=env)
+    ocr_provider = _build_ocr_provider(mode=mode, environment=env)
     scoring_llm_provider = _build_scoring_llm_provider(mode=mode, environment=env)
     requirement_llm_provider = _build_requirement_llm_provider(mode=mode, environment=env)
     technical_parameter_llm_provider = _build_technical_parameter_llm_provider(
