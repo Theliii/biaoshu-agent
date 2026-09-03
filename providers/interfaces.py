@@ -30,6 +30,13 @@ class EmbeddingResponse:
 
 
 @dataclass(frozen=True, slots=True)
+class TraceEvent:
+    execution_context: ExecutionContext
+    name: str
+    attributes: dict[str, str | int | bool] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
 class LLMRequest:
     execution_context: ExecutionContext
     system_prompt: str
@@ -104,6 +111,21 @@ class VectorStoreProvider(Protocol):
         """Return vector-scored candidates for a project query."""
 
 
+class TraceProvider(Protocol):
+    """Protocol for metadata-only trace providers."""
+
+    @property
+    def provider_name(self) -> str:
+        """Stable trace provider name for audit metadata."""
+
+    @property
+    def endpoint(self) -> str:
+        """Trace endpoint used for startup security validation."""
+
+    def emit(self, event: TraceEvent) -> None:
+        """Record a metadata-only trace event without affecting the business path."""
+
+
 class DocumentParserProvider(Protocol):
     """Protocol for local or private document parsing providers."""
 
@@ -174,12 +196,15 @@ class ProviderRegistry:
     private_embedding: EmbeddingProvider | None = None
     public_vector_store: VectorStoreProvider | None = None
     private_vector_store: VectorStoreProvider | None = None
+    public_trace: TraceProvider | None = None
+    private_trace: TraceProvider | None = None
     public_document_parser: DocumentParserProvider | None = None
     private_document_parser: DocumentParserProvider | None = None
     public_ocr: OCRProvider | None = None
     private_ocr: OCRProvider | None = None
     embedding: EmbeddingProvider | None = None
     vector_store: VectorStoreProvider | None = None
+    trace: TraceProvider | None = None
     document_parser: DocumentParserProvider | None = None
     ocr: OCRProvider | None = None
 
@@ -211,6 +236,17 @@ class ProviderRegistry:
         if self.vector_store is not None:
             return self.vector_store
         raise ProviderError("vector store provider is required for retrieval")
+
+    def trace_for(self, context: ExecutionContext) -> TraceProvider:
+        if context.mode == DeploymentMode.PRIVATE:
+            if self.private_trace is not None:
+                return self.private_trace
+        else:
+            if self.public_trace is not None:
+                return self.public_trace
+        if self.trace is not None:
+            return self.trace
+        raise ProviderError("trace provider is not configured")
 
     def document_parser_for(self, context: ExecutionContext) -> DocumentParserProvider:
         if context.mode == DeploymentMode.PRIVATE:

@@ -23,6 +23,8 @@ from .interfaces import (
     ProviderError,
     ProviderRegistry,
     ProviderTimeoutError,
+    TraceEvent,
+    TraceProvider,
     VectorIndexNotConfiguredError,
     VectorStoreProvider,
 )
@@ -52,6 +54,8 @@ from .technical_parameter_llm import (
     DeterministicTechnicalParameterLLMProvider,
     build_technical_parameter_llm_provider_from_environment,
 )
+from .trace import InMemoryTraceProvider, LoggingTraceProvider, NoopTraceProvider, TraceEventSummary
+from .vector_store import InMemoryVectorStoreProvider
 
 __all__ = [
     "DETERMINISTIC_REQUIREMENT_PROVIDER_ENDPOINT",
@@ -77,6 +81,8 @@ __all__ = [
     "FakeProviderBehavior",
     "FakeProviderRegistry",
     "HttpOCRProviderAdapter",
+    "InMemoryTraceProvider",
+    "InMemoryVectorStoreProvider",
     "KeywordSearchProvider",
     "LLMProvider",
     "LLMRequest",
@@ -88,9 +94,14 @@ __all__ = [
     "OCRRecognitionRequest",
     "LocalDocumentParserProvider",
     "LocalHashEmbeddingProvider",
+    "LoggingTraceProvider",
+    "NoopTraceProvider",
     "ProviderError",
     "ProviderRegistry",
     "ProviderTimeoutError",
+    "TraceEvent",
+    "TraceEventSummary",
+    "TraceProvider",
     "build_ocr_provider_from_environment",
     "build_requirement_llm_provider_from_environment",
     "build_scoring_llm_provider_from_environment",

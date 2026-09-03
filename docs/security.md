@@ -212,7 +212,25 @@
 - 失败只落稳定错误码和安全文案。活动阶段标记为 `FAILED`，后续阶段标记为 `SKIPPED`；未配置 Provider、未解析文档、超时、租约丢失和恢复耗尽都不会把正文、prompt、Provider payload 或堆栈写入数据库或响应体。
 - 查询入口 `GET /v1/analysis-runs/{run_id}?project_id=...` 会反查真实项目归属；未知运行或跨项目访问返回同一个 404 `ANALYSIS_RUN_NOT_FOUND`。
 
-### 10.3.3 ReviewAgent 审核辅助的安全边界
+### 10.3.3 向量检索 Provider 装配边界
+
+`api.launch:create_deployment_app` 是部署入口唯一的 embedding/vector store 装配边界。`BID_AGENT_RETRIEVAL_MODE=keyword` 不装配向量依赖；显式启用 `vector` 或 `hybrid` 时，embedding provider、vector store provider 和 dimension 必须在启动期由环境变量配置并通过 `RuntimeSecurityConfig` 登记，HTTP 请求体不能提交 provider、endpoint、collection、api key 或 dimension。
+
+- `PUBLIC_DEMO` 的 development/test 可使用进程内 `local_hash` embedding 和 `memory` vector store 演练。
+- `PRIVATE` 与 production 不能使用 `memory`、`fake`、`none` 这类非持久或 stand-in vector store；误配置必须启动失败，不能在运行时静默降级。
+- 远端向量库缺 endpoint、collection、api key 或 dimension 时必须启动失败；当前 build 尚无真实 Qdrant/Milvus/pgvector adapter，配置完整也必须明确失败为未实现，避免把占位配置冒充生产能力。
+
+### 10.3.4 Trace Provider 装配边界
+
+`api.launch:create_deployment_app` 是部署入口唯一的 trace provider 装配边界。HTTP 请求体不能提交 trace provider、endpoint、headers、token 或 sampling 配置；这些只允许来自启动期环境变量。
+
+- `PUBLIC_DEMO` development/test 可使用本地 `noop`、`logging`、`memory` 轻量 trace provider 演练。它们只处理 trace 名称、`project_id`、`request_id` 和属性键名，不保存正文、prompt、完整响应、token、Authorization 头、trace payload 或 traceback。
+- `PRIVATE` 和 production 默认 tracing disabled，不装配 trace provider；显式配置 `none`、`disabled` 或 `off` 同样表示关闭。`noop`、`logging`、`memory` 在这些环境中会启动失败，避免把本地占位实现当成生产观测能力。
+- `http` / `otlp` 远端 trace 必须在启动期提供 endpoint、timeout、headers 和 auth token；错误文案只包含配置变量名，不回显 token、header value、连接串或 provider 响应。
+- 远端 trace 会登记为 `ProviderKind.TRACE` 并进入 `RuntimeSecurityConfig`。PRIVATE 当前按既有 `PRIVATE_TELEMETRY_ENABLED` 策略拒绝 trace provider；PUBLIC_DEMO 配置完整后仍明确失败为当前 build 未实现，避免没有真实 exporter 时静默丢失遥测。
+- trace provider 自身的 `emit` 契约是业务路径旁路；本地 logging provider 捕获自身记录异常，不能让普通业务请求因为 trace 记录失败而异常。
+
+### 10.3.5 ReviewAgent 审核辅助的安全边界
 
 `POST /v1/projects/{project_id}/review-agent-runs` 只接受空请求体，不允许客户端提交 provider、model、prompt、rule version 或任何会改变建议逻辑的参数。该接口在 LLM 未配置时也必须可用，因为它是基于已持久化响应矩阵、需求项、技术参数和证据的确定性审核辅助，而不是生成式审批器。
 

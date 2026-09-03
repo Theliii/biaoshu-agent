@@ -48,6 +48,7 @@ from application import (
     ExportArtifactLifecycleService,
     ExportArtifactValidationError,
     ExportEligibilityError,
+    HybridSearchService,
     NetworkAllowlist,
     OcrTaskWorker,
     OcrWorkerConfig,
@@ -63,6 +64,9 @@ from application import (
     RequirementExtractionService,
     ResponseMatrixItemNotFoundError,
     ResponseMatrixService,
+    RetrievalConfigurationError,
+    RetrievalProviderError,
+    RetrievalSecurityError,
     ReviewAgentError,
     ReviewAgentService,
     ReviewNotAllowedError,
@@ -72,6 +76,7 @@ from application import (
     TaskWorker,
     TechnicalParameterExtractionError,
     TechnicalParameterExtractionService,
+    VectorRetrievalService,
     build_export_approval_config_from_environment,
 )
 from domain import (
@@ -397,6 +402,7 @@ class AppBundle:
     document_repository: DocumentRepository
     audit_repository: AuditRepository
     retrieval_service: DocumentRetrievalService
+    retrieval_mode: str
     project_service: ProjectService
     project_lifecycle_service: ProjectLifecycleService
     document_service_config: DocumentServiceConfig
@@ -413,6 +419,8 @@ class AppBundle:
     artifact_maintenance: ArtifactMaintenanceWorker | None = None
     task_service: AsyncTaskService | None = None
     task_worker: TaskWorker | None = None
+    vector_retrieval_service: VectorRetrievalService | None = None
+    hybrid_retrieval_service: HybridSearchService | None = None
     scoring_service: ScoringExtractionService | None = None
     requirement_service: RequirementExtractionService | None = None
     technical_parameter_service: TechnicalParameterExtractionService | None = None
@@ -428,6 +436,9 @@ def create_app(
     scoring_service: ScoringExtractionService | None = None,
     requirement_service: RequirementExtractionService | None = None,
     technical_parameter_service: TechnicalParameterExtractionService | None = None,
+    retrieval_mode: str = "keyword",
+    vector_retrieval_service: VectorRetrievalService | None = None,
+    hybrid_retrieval_service: HybridSearchService | None = None,
     enable_ocr_worker: bool = False,
     ocr_worker_poll_interval_seconds: float = 1.0,
     export_approval: ExportApprovalConfig | None = None,
@@ -561,6 +572,7 @@ def create_app(
         document_repository=document_repository,
         audit_repository=audit_repository,
         retrieval_service=retrieval_service,
+        retrieval_mode=retrieval_mode,
         project_service=project_service,
         project_lifecycle_service=project_lifecycle_service,
         document_service_config=document_service_config,
@@ -583,6 +595,8 @@ def create_app(
         artifact_maintenance=artifact_maintenance,
         task_service=task_service,
         task_worker=task_worker,
+        vector_retrieval_service=vector_retrieval_service,
+        hybrid_retrieval_service=hybrid_retrieval_service,
     )
     app.state.ocr_worker = None
 
@@ -1276,7 +1290,7 @@ def create_app(
     ) -> dict[str, object]:
         bundle = request.app.state.bundle
         project = _get_project_or_404(bundle=bundle, project_id=project_id)
-        _build_execution_context(
+        context = _build_execution_context(
             policy_engine=bundle.policy_engine,
             project=project,
             request_id=request.state.request_id,
@@ -1288,9 +1302,16 @@ def create_app(
         )
         document_api = _document_api(bundle=bundle, project=project)
         try:
-            result = document_api.search_blocks(query=query)
+            if bundle.retrieval_mode == "vector":
+                result = document_api.search_vectors(query=query, execution_context=context)
+            elif bundle.retrieval_mode == "hybrid":
+                result = document_api.search_hybrid(query=query, execution_context=context)
+            else:
+                result = document_api.search_blocks(query=query)
         except sqlite3.Error as exc:
             raise ApiError(503, "RETRIEVAL_STORAGE_ERROR", "retrieval store unavailable") from exc
+        except RuntimeError as exc:
+            raise _retrieval_runtime_error(exc) from exc
         return _retrieval_result_payload(result)
 
     @app.post("/v1/projects/{project_id}/scoring-runs")
@@ -2452,6 +2473,8 @@ def _document_api(*, bundle: AppBundle, project: ProjectRecord) -> DocumentApi:
     return DocumentApi(
         service=_document_service(bundle=bundle, project=project),
         retrieval_service=bundle.retrieval_service,
+        vector_retrieval_service=bundle.vector_retrieval_service,
+        hybrid_retrieval_service=bundle.hybrid_retrieval_service,
         requirement_service=bundle.requirement_service,
         scoring_service=bundle.scoring_service,
         technical_parameter_service=bundle.technical_parameter_service,
@@ -2510,6 +2533,16 @@ def _build_execution_context(
             raise ApiError(500, "POLICY_ERROR", "policy decision was denied")
         raise ApiError(403, error.code.value, error.message)
     return decision.value
+
+
+def _retrieval_runtime_error(exc: RuntimeError) -> ApiError:
+    if isinstance(exc, RetrievalSecurityError):
+        return ApiError(403, "RETRIEVAL_SECURITY_DENIED", "retrieval request denied")
+    if isinstance(exc, RetrievalConfigurationError):
+        return ApiError(503, "RETRIEVAL_NOT_CONFIGURED", "retrieval service is not configured")
+    if isinstance(exc, RetrievalProviderError):
+        return ApiError(503, "RETRIEVAL_PROVIDER_UNAVAILABLE", "retrieval provider unavailable")
+    return ApiError(503, "RETRIEVAL_SERVICE_UNAVAILABLE", "retrieval service unavailable")
 
 
 def _get_document_scope_or_404(

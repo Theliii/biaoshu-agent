@@ -6,7 +6,12 @@ from typing import Any, cast
 import pytest
 
 from api.launch import create_deployment_app
-from application import ClamAVArtifactSecurityScanner, NoopArtifactSecurityScanner
+from application import (
+    ClamAVArtifactSecurityScanner,
+    HybridRetrievalService,
+    NoopArtifactSecurityScanner,
+    VectorRetrievalService,
+)
 from application.security_validation import SecurityValidationError
 from infrastructure import LocalArtifactStorageProvider, S3ArtifactStorageProvider
 from providers import (
@@ -14,6 +19,11 @@ from providers import (
     DeterministicScoringLLMProvider,
     DeterministicTechnicalParameterLLMProvider,
     FakeOCRProvider,
+    InMemoryTraceProvider,
+    InMemoryVectorStoreProvider,
+    LocalHashEmbeddingProvider,
+    LoggingTraceProvider,
+    NoopTraceProvider,
 )
 
 
@@ -132,6 +142,241 @@ def test_public_demo_deployment_keeps_unset_analysis_providers_disabled(
     assert cast(Any, app.state.startup_security_validation).allowed
 
 
+@pytest.mark.parametrize(
+    ("trace_kind", "expected_type"),
+    [
+        ("noop", NoopTraceProvider),
+        ("logging", LoggingTraceProvider),
+        ("memory", InMemoryTraceProvider),
+    ],
+)
+@pytest.mark.parametrize("deployment_environment", ["development", "test"])
+def test_public_demo_local_development_allows_lightweight_trace_providers(
+    tmp_path: Path,
+    trace_kind: str,
+    expected_type: type[object],
+    deployment_environment: str,
+) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_ENVIRONMENT": deployment_environment,
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_TRACE_PROVIDER_KIND": trace_kind,
+    }
+
+    app = create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+    assert isinstance(app.state.trace_provider, expected_type)
+    assert cast(Any, app.state.startup_security_validation).allowed
+
+
+def test_public_demo_local_development_defaults_to_noop_trace_provider(
+    tmp_path: Path,
+) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_ENVIRONMENT": "development",
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+    }
+
+    app = create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+    assert isinstance(app.state.trace_provider, NoopTraceProvider)
+
+
+def test_private_deployment_keeps_trace_disabled_by_default(tmp_path: Path) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PRIVATE",
+        "BID_AGENT_OCR_PROVIDER_KIND": "http",
+        "BID_AGENT_OCR_ENDPOINT": "https://127.0.0.1:8443",
+        "BID_AGENT_OCR_PROVIDER_NAME": "internal-ocr",
+        "BID_AGENT_OCR_PROVIDER_VERSION": "2026.08",
+        "BID_AGENT_OCR_MODEL_NAME": "ocr-model",
+        "BID_AGENT_OCR_TIMEOUT_SECONDS": "5",
+        "BID_AGENT_PRIVATE_ALLOWED_CIDRS": "127.0.0.1/32",
+        "BID_AGENT_ARTIFACT_SCANNER": "clamav",
+    }
+
+    app = create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+    assert app.state.trace_provider is None
+    provider_kinds = {
+        provider.kind for provider in cast(Any, app.state.runtime_security_config).providers
+    }
+    assert "TRACE" not in {kind.value for kind in provider_kinds}
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {
+            "BID_AGENT_DEPLOYMENT_MODE": "PRIVATE",
+            "BID_AGENT_OCR_PROVIDER_KIND": "http",
+            "BID_AGENT_OCR_ENDPOINT": "https://127.0.0.1:8443",
+            "BID_AGENT_OCR_PROVIDER_NAME": "internal-ocr",
+            "BID_AGENT_OCR_PROVIDER_VERSION": "2026.08",
+            "BID_AGENT_OCR_MODEL_NAME": "ocr-model",
+            "BID_AGENT_OCR_TIMEOUT_SECONDS": "5",
+            "BID_AGENT_PRIVATE_ALLOWED_CIDRS": "127.0.0.1/32",
+            "BID_AGENT_ARTIFACT_SCANNER": "clamav",
+        },
+        {
+            "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+            "BID_AGENT_ENVIRONMENT": "production",
+            "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+            "BID_AGENT_ARTIFACT_SCANNER": "clamav",
+        },
+    ],
+)
+@pytest.mark.parametrize("trace_kind", ["noop", "logging", "memory"])
+def test_deployment_refuses_lightweight_trace_providers_for_private_or_production(
+    tmp_path: Path,
+    env: dict[str, str],
+    trace_kind: str,
+) -> None:
+    env = {**env, "BID_AGENT_TRACE_PROVIDER_KIND": trace_kind}
+
+    with pytest.raises(RuntimeError) as exc_info:
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+    message = str(exc_info.value)
+    assert "BID_AGENT_TRACE_PROVIDER_KIND" in message
+    assert "not allowed" in message
+
+
+def test_deployment_refuses_invalid_trace_provider_kind(tmp_path: Path) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_ENVIRONMENT": "development",
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_TRACE_PROVIDER_KIND": "jaeger",
+    }
+
+    with pytest.raises(RuntimeError, match="BID_AGENT_TRACE_PROVIDER_KIND must be"):
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+
+@pytest.mark.parametrize(
+    ("missing_key", "expected_message"),
+    [
+        ("BID_AGENT_TRACE_ENDPOINT", "BID_AGENT_TRACE_ENDPOINT is required"),
+        ("BID_AGENT_TRACE_TIMEOUT_SECONDS", "BID_AGENT_TRACE_TIMEOUT_SECONDS is required"),
+        ("BID_AGENT_TRACE_HEADERS", "BID_AGENT_TRACE_HEADERS is required"),
+        ("BID_AGENT_TRACE_AUTH_TOKEN", "BID_AGENT_TRACE_AUTH_TOKEN is required"),
+    ],
+)
+def test_remote_trace_provider_requires_startup_configuration(
+    tmp_path: Path,
+    missing_key: str,
+    expected_message: str,
+) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_ENVIRONMENT": "development",
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_TRACE_PROVIDER_KIND": "http",
+        "BID_AGENT_TRACE_ENDPOINT": "https://127.0.0.1:4318",
+        "BID_AGENT_TRACE_TIMEOUT_SECONDS": "5",
+        "BID_AGENT_TRACE_HEADERS": "x-bid-agent-env:test",
+        "BID_AGENT_TRACE_AUTH_TOKEN": "trace-token-for-tests",
+    }
+    env.pop(missing_key)
+
+    with pytest.raises(RuntimeError, match=expected_message):
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "expected_message"),
+    [
+        (
+            "BID_AGENT_TRACE_TIMEOUT_SECONDS",
+            "not-a-number",
+            "BID_AGENT_TRACE_TIMEOUT_SECONDS must be a number",
+        ),
+        (
+            "BID_AGENT_TRACE_TIMEOUT_SECONDS",
+            "0",
+            "BID_AGENT_TRACE_TIMEOUT_SECONDS must be at least",
+        ),
+        (
+            "BID_AGENT_TRACE_HEADERS",
+            "authorization:Bearer secret",
+            "BID_AGENT_TRACE_HEADERS must not include authorization headers",
+        ),
+        (
+            "BID_AGENT_TRACE_AUTH_TOKEN",
+            "short",
+            "BID_AGENT_TRACE_AUTH_TOKEN must be at least",
+        ),
+    ],
+)
+def test_remote_trace_provider_rejects_invalid_startup_parameters(
+    tmp_path: Path,
+    key: str,
+    value: str,
+    expected_message: str,
+) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_ENVIRONMENT": "development",
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_TRACE_PROVIDER_KIND": "otlp",
+        "BID_AGENT_TRACE_ENDPOINT": "https://127.0.0.1:4318",
+        "BID_AGENT_TRACE_TIMEOUT_SECONDS": "5",
+        "BID_AGENT_TRACE_HEADERS": "x-bid-agent-env:test",
+        "BID_AGENT_TRACE_AUTH_TOKEN": "trace-token-for-tests",
+        key: value,
+    }
+
+    with pytest.raises(RuntimeError, match=expected_message):
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+
+def test_remote_trace_provider_kind_fails_until_adapter_exists(tmp_path: Path) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_ENVIRONMENT": "development",
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_TRACE_PROVIDER_KIND": "otlp",
+        "BID_AGENT_TRACE_ENDPOINT": "https://127.0.0.1:4318",
+        "BID_AGENT_TRACE_TIMEOUT_SECONDS": "5",
+        "BID_AGENT_TRACE_HEADERS": "x-bid-agent-env:test",
+        "BID_AGENT_TRACE_AUTH_TOKEN": "trace-token-for-tests",
+    }
+
+    with pytest.raises(
+        RuntimeError,
+        match="BID_AGENT_TRACE_PROVIDER_KIND=otlp is not supported by this build",
+    ):
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+
+def test_private_deployment_rejects_remote_trace_provider(tmp_path: Path) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PRIVATE",
+        "BID_AGENT_OCR_PROVIDER_KIND": "http",
+        "BID_AGENT_OCR_ENDPOINT": "https://127.0.0.1:8443",
+        "BID_AGENT_OCR_PROVIDER_NAME": "internal-ocr",
+        "BID_AGENT_OCR_PROVIDER_VERSION": "2026.08",
+        "BID_AGENT_OCR_MODEL_NAME": "ocr-model",
+        "BID_AGENT_OCR_TIMEOUT_SECONDS": "5",
+        "BID_AGENT_PRIVATE_ALLOWED_CIDRS": "127.0.0.1/32",
+        "BID_AGENT_ARTIFACT_SCANNER": "clamav",
+        "BID_AGENT_TRACE_PROVIDER_KIND": "http",
+        "BID_AGENT_TRACE_ENDPOINT": "https://127.0.0.1:4318",
+        "BID_AGENT_TRACE_TIMEOUT_SECONDS": "5",
+        "BID_AGENT_TRACE_HEADERS": "x-bid-agent-env:test",
+        "BID_AGENT_TRACE_AUTH_TOKEN": "trace-token-for-tests",
+    }
+
+    with pytest.raises(SecurityValidationError) as exc_info:
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+    codes = {violation.code.value for violation in exc_info.value.violations}
+    assert "PRIVATE_TELEMETRY_ENABLED" in codes
+
+
 def test_private_deployment_rejects_non_allowlisted_http_provider(tmp_path: Path) -> None:
     env = {
         "BID_AGENT_DEPLOYMENT_MODE": "PRIVATE",
@@ -158,6 +403,203 @@ def test_private_deployment_refuses_fake_ocr_provider(tmp_path: Path) -> None:
     }
 
     with pytest.raises(RuntimeError, match="OCR_PROVIDER_KIND=fake is not allowed in PRIVATE mode"):
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+
+@pytest.mark.parametrize("retrieval_mode", ["vector", "hybrid"])
+@pytest.mark.parametrize("deployment_environment", ["development", "test"])
+def test_public_demo_deployment_allows_local_vector_retrieval(
+    tmp_path: Path,
+    retrieval_mode: str,
+    deployment_environment: str,
+) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_ENVIRONMENT": deployment_environment,
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_RETRIEVAL_MODE": retrieval_mode,
+        "BID_AGENT_EMBEDDING_PROVIDER_KIND": "local_hash",
+        "BID_AGENT_EMBEDDING_DIMENSION": "32",
+        "BID_AGENT_VECTOR_STORE_KIND": "memory",
+        "BID_AGENT_VECTOR_DIMENSION": "32",
+    }
+
+    app = create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+    bundle = cast(Any, app.state.bundle)
+    assert bundle.retrieval_mode == retrieval_mode
+    assert isinstance(bundle.vector_retrieval_service, VectorRetrievalService)
+    assert isinstance(
+        bundle.vector_retrieval_service.provider_registry.public_embedding,
+        LocalHashEmbeddingProvider,
+    )
+    assert isinstance(
+        bundle.vector_retrieval_service.provider_registry.public_vector_store,
+        InMemoryVectorStoreProvider,
+    )
+    if retrieval_mode == "hybrid":
+        assert isinstance(bundle.hybrid_retrieval_service, HybridRetrievalService)
+    else:
+        assert bundle.hybrid_retrieval_service is None
+    assert cast(Any, app.state.startup_security_validation).allowed
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {
+            "BID_AGENT_DEPLOYMENT_MODE": "PRIVATE",
+            "BID_AGENT_OCR_PROVIDER_KIND": "http",
+            "BID_AGENT_OCR_ENDPOINT": "https://127.0.0.1:8443",
+            "BID_AGENT_OCR_PROVIDER_NAME": "internal-ocr",
+            "BID_AGENT_OCR_PROVIDER_VERSION": "2026.08",
+            "BID_AGENT_OCR_MODEL_NAME": "ocr-model",
+            "BID_AGENT_OCR_TIMEOUT_SECONDS": "5",
+            "BID_AGENT_PRIVATE_ALLOWED_CIDRS": "127.0.0.1/32",
+            "BID_AGENT_ARTIFACT_SCANNER": "clamav",
+        },
+        {
+            "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+            "BID_AGENT_ENVIRONMENT": "production",
+            "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+            "BID_AGENT_ARTIFACT_SCANNER": "clamav",
+        },
+    ],
+)
+@pytest.mark.parametrize("vector_store_kind", ["memory", "fake", "none"])
+def test_deployment_refuses_stand_in_vector_stores_for_private_or_production(
+    tmp_path: Path,
+    env: dict[str, str],
+    vector_store_kind: str,
+) -> None:
+    env = {
+        **env,
+        "BID_AGENT_RETRIEVAL_MODE": "vector",
+        "BID_AGENT_EMBEDDING_PROVIDER_KIND": "local_hash",
+        "BID_AGENT_EMBEDDING_DIMENSION": "32",
+        "BID_AGENT_VECTOR_STORE_KIND": vector_store_kind,
+        "BID_AGENT_VECTOR_DIMENSION": "32",
+    }
+
+    with pytest.raises(RuntimeError) as exc_info:
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+    message = str(exc_info.value)
+    assert "BID_AGENT_VECTOR_STORE_KIND" in message
+    assert "not allowed" in message
+
+
+def test_deployment_refuses_invalid_vector_store_kind(tmp_path: Path) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_ENVIRONMENT": "development",
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_RETRIEVAL_MODE": "vector",
+        "BID_AGENT_EMBEDDING_PROVIDER_KIND": "local_hash",
+        "BID_AGENT_EMBEDDING_DIMENSION": "32",
+        "BID_AGENT_VECTOR_STORE_KIND": "weaviate",
+        "BID_AGENT_VECTOR_DIMENSION": "32",
+    }
+
+    with pytest.raises(RuntimeError, match="BID_AGENT_VECTOR_STORE_KIND must be"):
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+
+@pytest.mark.parametrize(
+    ("missing_key", "expected_message"),
+    [
+        ("BID_AGENT_VECTOR_STORE_ENDPOINT", "BID_AGENT_VECTOR_STORE_ENDPOINT is required"),
+        ("BID_AGENT_VECTOR_STORE_COLLECTION", "BID_AGENT_VECTOR_STORE_COLLECTION is required"),
+        ("BID_AGENT_VECTOR_STORE_API_KEY", "BID_AGENT_VECTOR_STORE_API_KEY is required"),
+    ],
+)
+def test_remote_vector_store_requires_startup_configuration(
+    tmp_path: Path,
+    missing_key: str,
+    expected_message: str,
+) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_ENVIRONMENT": "development",
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_RETRIEVAL_MODE": "vector",
+        "BID_AGENT_EMBEDDING_PROVIDER_KIND": "local_hash",
+        "BID_AGENT_EMBEDDING_DIMENSION": "32",
+        "BID_AGENT_VECTOR_STORE_KIND": "qdrant",
+        "BID_AGENT_VECTOR_DIMENSION": "32",
+        "BID_AGENT_VECTOR_STORE_ENDPOINT": "https://vector.example.test",
+        "BID_AGENT_VECTOR_STORE_COLLECTION": "bid-documents",
+        "BID_AGENT_VECTOR_STORE_API_KEY": "test-key",
+    }
+    env.pop(missing_key)
+
+    with pytest.raises(RuntimeError, match=expected_message):
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+
+def test_remote_vector_store_kind_fails_until_adapter_exists(tmp_path: Path) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_ENVIRONMENT": "development",
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_RETRIEVAL_MODE": "vector",
+        "BID_AGENT_EMBEDDING_PROVIDER_KIND": "local_hash",
+        "BID_AGENT_EMBEDDING_DIMENSION": "32",
+        "BID_AGENT_VECTOR_STORE_KIND": "qdrant",
+        "BID_AGENT_VECTOR_DIMENSION": "32",
+        "BID_AGENT_VECTOR_STORE_ENDPOINT": "https://vector.example.test",
+        "BID_AGENT_VECTOR_STORE_COLLECTION": "bid-documents",
+        "BID_AGENT_VECTOR_STORE_API_KEY": "test-key",
+    }
+
+    with pytest.raises(
+        RuntimeError,
+        match="BID_AGENT_VECTOR_STORE_KIND=qdrant is not supported by this build",
+    ):
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+
+@pytest.mark.parametrize(
+    ("missing_key", "expected_message"),
+    [
+        ("BID_AGENT_EMBEDDING_DIMENSION", "BID_AGENT_EMBEDDING_DIMENSION is required"),
+        ("BID_AGENT_VECTOR_DIMENSION", "BID_AGENT_VECTOR_DIMENSION is required"),
+    ],
+)
+def test_vector_retrieval_requires_embedding_and_store_dimensions(
+    tmp_path: Path,
+    missing_key: str,
+    expected_message: str,
+) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_ENVIRONMENT": "development",
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_RETRIEVAL_MODE": "vector",
+        "BID_AGENT_EMBEDDING_PROVIDER_KIND": "local_hash",
+        "BID_AGENT_EMBEDDING_DIMENSION": "32",
+        "BID_AGENT_VECTOR_STORE_KIND": "memory",
+        "BID_AGENT_VECTOR_DIMENSION": "32",
+    }
+    env.pop(missing_key)
+
+    with pytest.raises(RuntimeError, match=expected_message):
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+
+def test_vector_retrieval_rejects_dimension_mismatch(tmp_path: Path) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_ENVIRONMENT": "development",
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_RETRIEVAL_MODE": "vector",
+        "BID_AGENT_EMBEDDING_PROVIDER_KIND": "local_hash",
+        "BID_AGENT_EMBEDDING_DIMENSION": "32",
+        "BID_AGENT_VECTOR_STORE_KIND": "memory",
+        "BID_AGENT_VECTOR_DIMENSION": "64",
+    }
+
+    with pytest.raises(RuntimeError, match="EMBEDDING_DIMENSION must match"):
         create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
 
 
@@ -423,3 +865,6 @@ def test_api_main_local_dev_app_ignores_deployment_factory_guard(
     reloaded = importlib.reload(api_main)
     bundle = cast(Any, reloaded.app.state.bundle)
     assert isinstance(bundle.ocr_provider, FakeOCRProvider)
+    assert bundle.retrieval_mode == "keyword"
+    assert bundle.vector_retrieval_service is None
+    assert bundle.hybrid_retrieval_service is None

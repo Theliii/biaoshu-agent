@@ -42,7 +42,10 @@ from domain import (
 )
 from infrastructure import DocumentRepository
 from providers import (
+    EmbeddingRequest,
     EmbeddingResponse,
+    InMemoryVectorStoreProvider,
+    LocalHashEmbeddingProvider,
     ProviderError,
     ProviderRegistry,
     VectorIndexNotConfiguredError,
@@ -397,6 +400,65 @@ def test_search_blocks_rejects_empty_query(query_text: str) -> None:
 def test_search_blocks_rejects_invalid_top_k() -> None:
     with pytest.raises(ValidationError):
         RetrievalQuery(project_id="project-a", query_text="投标", top_k=0)
+
+
+def test_in_memory_vector_store_searches_repository_blocks(tmp_path: Path) -> None:
+    repository = _repository(tmp_path)
+    _seed_document(
+        repository,
+        project_id="project-a",
+        document_id="doc-a",
+        task_id="task-a",
+        checksum="checksum-a",
+        blocks=[
+            _block(
+                document_id="doc-a",
+                page_number=1,
+                block_id="p1-b1",
+                block_type="text",
+                text="质保期不少于三年",
+            )
+        ],
+    )
+    embedding_provider = LocalHashEmbeddingProvider(dimensions=8)
+    query = RetrievalQuery(project_id="project-a", query_text="质保期不少于三年")
+    query_vector = embedding_provider.embed(
+        request=EmbeddingRequest(
+            execution_context=_private_execution_context(),
+            input_texts=(query.query_text,),
+            model_name=embedding_provider.model_name,
+        )
+    ).vectors[0]
+    vector_store = InMemoryVectorStoreProvider(
+        repository=repository,
+        embedding_provider=embedding_provider,
+        dimensions=8,
+    )
+
+    result = vector_store.search(
+        request=query,
+        execution_context=_private_execution_context(),
+        query_vector=query_vector,
+    )
+
+    assert result.total_candidates == 1
+    assert [candidate.block_id for candidate in result.candidates] == ["p1-b1"]
+    assert result.candidates[0].retrieval_method is RetrievalMethod.VECTOR
+
+
+def test_in_memory_vector_store_rejects_query_dimension_mismatch(tmp_path: Path) -> None:
+    vector_store = InMemoryVectorStoreProvider(
+        repository=_repository(tmp_path),
+        embedding_provider=LocalHashEmbeddingProvider(dimensions=8),
+        dimensions=8,
+    )
+
+    with pytest.raises(ProviderError, match="query vector dimension"):
+        vector_store.search(
+            request=RetrievalQuery(project_id="project-a", query_text="质保期"),
+            execution_context=_private_execution_context(),
+            query_vector=(0.1, 0.2),
+        )
 
 
 def test_vector_search_returns_repository_backed_recall(tmp_path: Path) -> None:

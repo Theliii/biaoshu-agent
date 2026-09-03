@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -24,12 +25,16 @@ from application import (
     ClamAVArtifactSecurityScanner,
     DataRetention,
     DeploymentScope,
+    DocumentRetrievalService,
+    HybridRetrievalConfig,
+    HybridRetrievalService,
     NetworkAllowlist,
     OidcJwtAuthProvider,
     ProviderEndpointConfig,
     RuntimeSecurityConfig,
     ScoringExtractionService,
     TechnicalParameterExtractionService,
+    VectorRetrievalService,
     build_authentication_service_from_environment,
     build_export_approval_config_from_environment,
     validate_startup_security,
@@ -45,9 +50,17 @@ from providers import (
     DeterministicRequirementLLMProvider,
     DeterministicScoringLLMProvider,
     DeterministicTechnicalParameterLLMProvider,
+    EmbeddingProvider,
     FakeOCRProvider,
+    InMemoryTraceProvider,
+    InMemoryVectorStoreProvider,
+    LocalHashEmbeddingProvider,
+    LoggingTraceProvider,
+    NoopTraceProvider,
     OCRProvider,
     ProviderRegistry,
+    TraceProvider,
+    VectorStoreProvider,
     build_ocr_provider_from_environment,
     build_requirement_llm_provider_from_environment,
     build_scoring_llm_provider_from_environment,
@@ -57,6 +70,48 @@ from providers import (
 _LOCAL_DOCUMENT_PARSER_ENDPOINT = "local://local-document-parser"
 _LOCAL_DOCUMENT_PARSER_NAME = "local-document-parser"
 _LOCAL_DOCUMENT_PARSER_VERSION = "builtin"
+_RETRIEVAL_MODES = frozenset({"keyword", "vector", "hybrid"})
+_LOCAL_VECTOR_STORE_KINDS = frozenset({"memory", "in_memory"})
+_DISABLED_PROVIDER_KINDS = frozenset({"none", "disabled"})
+_REMOTE_VECTOR_STORE_KINDS = frozenset({"qdrant", "milvus", "pgvector"})
+_STAND_IN_VECTOR_STORE_KINDS = _DISABLED_PROVIDER_KINDS | {"fake"}
+_LOCAL_HASH_EMBEDDING_KINDS = frozenset({"local_hash"})
+_STAND_IN_EMBEDDING_KINDS = _DISABLED_PROVIDER_KINDS | {"fake"}
+_LOCAL_TRACE_PROVIDER_KINDS = frozenset({"noop", "logging", "memory", "in_memory"})
+_DISABLED_TRACE_PROVIDER_KINDS = _DISABLED_PROVIDER_KINDS | {"off"}
+_REMOTE_TRACE_PROVIDER_KINDS = frozenset({"http", "otlp"})
+
+
+@dataclass(frozen=True, slots=True)
+class RetrievalDeploymentConfig:
+    mode: str
+    embedding_provider: EmbeddingProvider | None = None
+    vector_store_kind: str | None = None
+    vector_store_endpoint: str | None = None
+    vector_dimension: int | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return self.mode in {"vector", "hybrid"}
+
+
+@dataclass(frozen=True, slots=True)
+class RetrievalDeploymentServices:
+    vector_retrieval_service: VectorRetrievalService | None = None
+    hybrid_retrieval_service: HybridRetrievalService | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TraceDeploymentConfig:
+    kind: str
+    trace_provider: TraceProvider | None = None
+    provider_name: str | None = None
+    endpoint: str | None = None
+    remote_kind: str | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return self.trace_provider is not None or self.endpoint is not None
 
 
 def _required_environment_value(environment: Mapping[str, str], key: str, *, when: str) -> str:
@@ -84,6 +139,24 @@ def _parse_int_environment_value(
     return value
 
 
+def _parse_required_int_environment_value(
+    environment: Mapping[str, str],
+    key: str,
+    *,
+    when: str,
+    minimum: int,
+    maximum: int,
+) -> int:
+    raw = _required_environment_value(environment, key, when=when)
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{key} must be an integer") from exc
+    if value < minimum or value > maximum:
+        raise RuntimeError(f"{key} must be between {minimum} and {maximum}")
+    return value
+
+
 def _parse_float_environment_value(
     environment: Mapping[str, str],
     key: str,
@@ -99,6 +172,138 @@ def _parse_float_environment_value(
     if value < minimum:
         raise RuntimeError(f"{key} must be at least {minimum:g}")
     return value
+
+
+def _parse_required_float_environment_value(
+    environment: Mapping[str, str],
+    key: str,
+    *,
+    when: str,
+    minimum: float,
+) -> float:
+    raw = _required_environment_value(environment, key, when=when)
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{key} must be a number") from exc
+    if value < minimum:
+        raise RuntimeError(f"{key} must be at least {minimum:g}")
+    return value
+
+
+def _normalized_provider_kind(value: str) -> str:
+    return value.strip().lower().replace("-", "_")
+
+
+def _trace_provider_allowed(
+    *,
+    mode: DeploymentMode,
+    environment: Mapping[str, str],
+) -> bool:
+    deployment_environment = environment.get("BID_AGENT_ENVIRONMENT", "development").strip().lower()
+    return mode is DeploymentMode.PUBLIC_DEMO and deployment_environment in {"development", "test"}
+
+
+def _validate_trace_auth_token(environment: Mapping[str, str], *, when: str) -> None:
+    key = "BID_AGENT_TRACE_AUTH_TOKEN"
+    raw = environment.get(key)
+    if raw is None or not raw.strip():
+        raise RuntimeError(f"{key} is required when {when}")
+    if raw != raw.strip() or len(raw) < 16 or not raw.isprintable():
+        raise RuntimeError(
+            "BID_AGENT_TRACE_AUTH_TOKEN must be at least 16 printable characters "
+            "with no surrounding whitespace"
+        )
+
+
+def _validate_trace_headers(environment: Mapping[str, str], *, when: str) -> None:
+    key = "BID_AGENT_TRACE_HEADERS"
+    raw = _required_environment_value(environment, key, when=when)
+    for item in raw.split(","):
+        if ":" not in item:
+            raise RuntimeError("BID_AGENT_TRACE_HEADERS must be comma-separated name:value pairs")
+        name, value = (part.strip() for part in item.split(":", 1))
+        if not name or not value:
+            raise RuntimeError("BID_AGENT_TRACE_HEADERS must be comma-separated name:value pairs")
+        if name.lower() in {"authorization", "proxy-authorization"}:
+            raise RuntimeError(
+                "BID_AGENT_TRACE_HEADERS must not include authorization headers; "
+                "use BID_AGENT_TRACE_AUTH_TOKEN"
+            )
+        if any(ord(char) < 33 or ord(char) > 126 or char == ":" for char in name):
+            raise RuntimeError("BID_AGENT_TRACE_HEADERS contains an invalid header name")
+        if "\r" in value or "\n" in value or not value.isprintable():
+            raise RuntimeError("BID_AGENT_TRACE_HEADERS contains an invalid header value")
+
+
+def _build_local_trace_provider(kind: str) -> TraceProvider:
+    if kind == "logging":
+        return LoggingTraceProvider()
+    if kind in {"memory", "in_memory"}:
+        return InMemoryTraceProvider()
+    return NoopTraceProvider()
+
+
+def _build_trace_deployment_config(
+    *,
+    mode: DeploymentMode,
+    environment: Mapping[str, str],
+) -> TraceDeploymentConfig:
+    raw_kind = environment.get("BID_AGENT_TRACE_PROVIDER_KIND")
+    if raw_kind is None or not raw_kind.strip():
+        if _trace_provider_allowed(mode=mode, environment=environment):
+            provider: TraceProvider = NoopTraceProvider()
+            return TraceDeploymentConfig(
+                kind="noop",
+                trace_provider=provider,
+                provider_name=provider.provider_name,
+                endpoint=provider.endpoint,
+            )
+        return TraceDeploymentConfig(kind="disabled")
+
+    kind = _normalized_provider_kind(raw_kind)
+    if kind in _DISABLED_TRACE_PROVIDER_KINDS:
+        return TraceDeploymentConfig(kind=kind)
+    if kind in _LOCAL_TRACE_PROVIDER_KINDS:
+        if not _trace_provider_allowed(mode=mode, environment=environment):
+            raise RuntimeError(
+                f"BID_AGENT_TRACE_PROVIDER_KIND={kind} is not allowed in PRIVATE "
+                "or production deployments"
+            )
+        provider = _build_local_trace_provider(kind)
+        return TraceDeploymentConfig(
+            kind=kind,
+            trace_provider=provider,
+            provider_name=provider.provider_name,
+            endpoint=provider.endpoint,
+        )
+    if kind in _REMOTE_TRACE_PROVIDER_KINDS:
+        when = f"BID_AGENT_TRACE_PROVIDER_KIND={kind}"
+        endpoint = _required_environment_value(environment, "BID_AGENT_TRACE_ENDPOINT", when=when)
+        _parse_required_float_environment_value(
+            environment,
+            "BID_AGENT_TRACE_TIMEOUT_SECONDS",
+            when=when,
+            minimum=0.001,
+        )
+        _validate_trace_headers(environment, when=when)
+        _validate_trace_auth_token(environment, when=when)
+        return TraceDeploymentConfig(
+            kind=kind,
+            provider_name=f"{kind}-trace",
+            endpoint=endpoint,
+            remote_kind=kind,
+        )
+    raise RuntimeError(
+        "BID_AGENT_TRACE_PROVIDER_KIND must be none, disabled, noop, logging, memory, http, or otlp"
+    )
+
+
+def _raise_if_remote_trace_provider_unsupported(config: TraceDeploymentConfig) -> None:
+    if config.remote_kind is not None:
+        raise RuntimeError(
+            f"BID_AGENT_TRACE_PROVIDER_KIND={config.remote_kind} is not supported by this build"
+        )
 
 
 def _build_artifact_storage(
@@ -202,6 +407,193 @@ def _build_artifact_scanner(
     raise RuntimeError("production artifact storage requires BID_AGENT_ARTIFACT_SCANNER=clamav")
 
 
+def _build_retrieval_deployment_config(
+    *,
+    mode: DeploymentMode,
+    environment: Mapping[str, str],
+) -> RetrievalDeploymentConfig:
+    retrieval_mode = environment.get("BID_AGENT_RETRIEVAL_MODE", "keyword").strip().lower()
+    if retrieval_mode not in _RETRIEVAL_MODES:
+        raise RuntimeError("BID_AGENT_RETRIEVAL_MODE must be keyword, vector, or hybrid")
+    if retrieval_mode == "keyword":
+        _validate_unused_retrieval_provider_kinds(environment)
+        return RetrievalDeploymentConfig(mode=retrieval_mode)
+
+    when = f"BID_AGENT_RETRIEVAL_MODE={retrieval_mode}"
+    embedding_kind = _normalized_provider_kind(
+        _required_environment_value(
+            environment,
+            "BID_AGENT_EMBEDDING_PROVIDER_KIND",
+            when=when,
+        )
+    )
+    vector_store_kind = _normalized_provider_kind(
+        _required_environment_value(
+            environment,
+            "BID_AGENT_VECTOR_STORE_KIND",
+            when=when,
+        )
+    )
+    embedding_dimension = _parse_required_int_environment_value(
+        environment,
+        "BID_AGENT_EMBEDDING_DIMENSION",
+        when=when,
+        minimum=1,
+        maximum=65536,
+    )
+    vector_dimension = _parse_required_int_environment_value(
+        environment,
+        "BID_AGENT_VECTOR_DIMENSION",
+        when=when,
+        minimum=1,
+        maximum=65536,
+    )
+    if embedding_dimension != vector_dimension:
+        raise RuntimeError("BID_AGENT_EMBEDDING_DIMENSION must match BID_AGENT_VECTOR_DIMENSION")
+    embedding_provider = _build_embedding_provider(
+        kind=embedding_kind,
+        dimensions=embedding_dimension,
+        retrieval_mode=retrieval_mode,
+    )
+    vector_store_endpoint = _validate_vector_store_config(
+        mode=mode,
+        environment=environment,
+        kind=vector_store_kind,
+        retrieval_mode=retrieval_mode,
+    )
+    return RetrievalDeploymentConfig(
+        mode=retrieval_mode,
+        embedding_provider=embedding_provider,
+        vector_store_kind=vector_store_kind,
+        vector_store_endpoint=vector_store_endpoint,
+        vector_dimension=vector_dimension,
+    )
+
+
+def _validate_unused_retrieval_provider_kinds(environment: Mapping[str, str]) -> None:
+    embedding_kind = environment.get("BID_AGENT_EMBEDDING_PROVIDER_KIND")
+    if embedding_kind is not None and _normalized_provider_kind(embedding_kind) not in (
+        _LOCAL_HASH_EMBEDDING_KINDS | _STAND_IN_EMBEDDING_KINDS
+    ):
+        raise RuntimeError("BID_AGENT_EMBEDDING_PROVIDER_KIND must be local_hash, none, or fake")
+    vector_store_kind = environment.get("BID_AGENT_VECTOR_STORE_KIND")
+    if vector_store_kind is not None and _normalized_provider_kind(vector_store_kind) not in (
+        _LOCAL_VECTOR_STORE_KINDS | _REMOTE_VECTOR_STORE_KINDS | _STAND_IN_VECTOR_STORE_KINDS
+    ):
+        raise RuntimeError(
+            "BID_AGENT_VECTOR_STORE_KIND must be none, memory, qdrant, milvus, pgvector, or fake"
+        )
+
+
+def _build_embedding_provider(
+    *,
+    kind: str,
+    dimensions: int,
+    retrieval_mode: str,
+) -> EmbeddingProvider:
+    if kind in _STAND_IN_EMBEDDING_KINDS:
+        raise RuntimeError(
+            f"BID_AGENT_EMBEDDING_PROVIDER_KIND={kind} is not allowed when "
+            f"BID_AGENT_RETRIEVAL_MODE={retrieval_mode}"
+        )
+    if kind not in _LOCAL_HASH_EMBEDDING_KINDS:
+        raise RuntimeError("BID_AGENT_EMBEDDING_PROVIDER_KIND must be local_hash")
+    return LocalHashEmbeddingProvider(dimensions=dimensions)
+
+
+def _validate_vector_store_config(
+    *,
+    mode: DeploymentMode,
+    environment: Mapping[str, str],
+    kind: str,
+    retrieval_mode: str,
+) -> str:
+    if kind in _STAND_IN_VECTOR_STORE_KINDS:
+        raise RuntimeError(
+            f"BID_AGENT_VECTOR_STORE_KIND={kind} is not allowed when "
+            f"BID_AGENT_RETRIEVAL_MODE={retrieval_mode}"
+        )
+    if kind in _LOCAL_VECTOR_STORE_KINDS:
+        if not _local_vector_store_allowed(mode=mode, environment=environment):
+            raise RuntimeError(
+                "BID_AGENT_VECTOR_STORE_KIND=memory is not allowed in PRIVATE or production "
+                "retrieval deployments"
+            )
+        return "local://in-memory-vector-store"
+    if kind in _REMOTE_VECTOR_STORE_KINDS:
+        _validate_remote_vector_store_config(environment=environment, kind=kind)
+    raise RuntimeError(
+        "BID_AGENT_VECTOR_STORE_KIND must be none, memory, qdrant, milvus, pgvector, or fake"
+    )
+
+
+def _local_vector_store_allowed(
+    *,
+    mode: DeploymentMode,
+    environment: Mapping[str, str],
+) -> bool:
+    deployment_environment = environment.get("BID_AGENT_ENVIRONMENT", "development").strip().lower()
+    return mode is DeploymentMode.PUBLIC_DEMO and deployment_environment in {"development", "test"}
+
+
+def _validate_remote_vector_store_config(
+    *,
+    environment: Mapping[str, str],
+    kind: str,
+) -> None:
+    when = f"BID_AGENT_VECTOR_STORE_KIND={kind}"
+    _required_environment_value(environment, "BID_AGENT_VECTOR_STORE_ENDPOINT", when=when)
+    _required_environment_value(environment, "BID_AGENT_VECTOR_STORE_COLLECTION", when=when)
+    _required_environment_value(environment, "BID_AGENT_VECTOR_STORE_API_KEY", when=when)
+    raise RuntimeError(f"BID_AGENT_VECTOR_STORE_KIND={kind} is not supported by this build")
+
+
+def _build_retrieval_deployment_services(
+    *,
+    data_dir: Path,
+    config: RetrievalDeploymentConfig,
+    runtime_security_config: RuntimeSecurityConfig,
+) -> RetrievalDeploymentServices:
+    if not config.enabled:
+        return RetrievalDeploymentServices()
+    if (
+        config.embedding_provider is None
+        or config.vector_store_kind not in _LOCAL_VECTOR_STORE_KINDS
+        or config.vector_dimension is None
+    ):
+        raise RuntimeError("retrieval providers are not configured")
+    repository = DocumentRepository(resolve_database_path(data_dir))
+    vector_store: VectorStoreProvider = InMemoryVectorStoreProvider(
+        repository=repository,
+        embedding_provider=config.embedding_provider,
+        dimensions=config.vector_dimension,
+    )
+    provider_registry = ProviderRegistry(
+        public_llm=DeterministicScoringLLMProvider(),
+        public_embedding=config.embedding_provider,
+        public_vector_store=vector_store,
+        embedding=config.embedding_provider,
+        vector_store=vector_store,
+    )
+    vector_service = VectorRetrievalService(
+        repository=repository,
+        provider_registry=provider_registry,
+        runtime_security_config=runtime_security_config,
+    )
+    return RetrievalDeploymentServices(
+        vector_retrieval_service=vector_service,
+        hybrid_retrieval_service=(
+            HybridRetrievalService(
+                keyword_retrieval_service=DocumentRetrievalService(repository=repository),
+                vector_retrieval_service=vector_service,
+                config=HybridRetrievalConfig(),
+            )
+            if config.mode == "hybrid"
+            else None
+        ),
+    )
+
+
 def _parse_mode(value: str | None) -> DeploymentMode:
     normalized = (value or "").strip()
     if not normalized:
@@ -239,6 +631,8 @@ def _build_runtime_security_config(
     technical_parameter_llm_provider: DeterministicTechnicalParameterLLMProvider | None = None,
     authentication_service: AuthenticationService | None = None,
     artifact_storage: ArtifactStorageProvider | None = None,
+    retrieval_config: RetrievalDeploymentConfig | None = None,
+    trace_config: TraceDeploymentConfig | None = None,
     environment: Mapping[str, str] | None = None,
 ) -> RuntimeSecurityConfig:
     env = os.environ if environment is None else environment
@@ -336,6 +730,49 @@ def _build_runtime_security_config(
                     telemetry_enabled=False,
                 )
             )
+    if (
+        retrieval_config is not None
+        and retrieval_config.embedding_provider is not None
+        and retrieval_config.vector_store_endpoint is not None
+    ):
+        providers.extend(
+            (
+                ProviderEndpointConfig(
+                    kind=ProviderKind.EMBEDDING,
+                    name=retrieval_config.embedding_provider.model_name,
+                    endpoint=retrieval_config.embedding_provider.endpoint,
+                    deployment_scope=DeploymentScope.PRIVATE,
+                    data_retention=DataRetention.NONE,
+                    telemetry_enabled=False,
+                ),
+                ProviderEndpointConfig(
+                    kind=ProviderKind.VECTOR_STORE,
+                    name=retrieval_config.vector_store_kind or "vector-store",
+                    endpoint=retrieval_config.vector_store_endpoint,
+                    deployment_scope=DeploymentScope.PRIVATE,
+                    data_retention=DataRetention.NONE,
+                    telemetry_enabled=False,
+                ),
+            )
+        )
+    if trace_config is not None and trace_config.remote_kind is not None:
+        trace_endpoint = trace_config.endpoint
+        if trace_endpoint is None:
+            raise RuntimeError("BID_AGENT_TRACE_ENDPOINT is required for remote trace providers")
+        providers.append(
+            ProviderEndpointConfig(
+                kind=ProviderKind.TRACE,
+                name=trace_config.provider_name or trace_config.kind,
+                endpoint=trace_endpoint,
+                deployment_scope=(
+                    DeploymentScope.PRIVATE
+                    if mode is DeploymentMode.PRIVATE
+                    else DeploymentScope.PUBLIC
+                ),
+                data_retention=DataRetention.NONE,
+                telemetry_enabled=True,
+            )
+        )
     return RuntimeSecurityConfig(
         mode=mode,
         providers=tuple(providers),
@@ -424,6 +861,8 @@ def create_deployment_app(
         deployment_mode=mode, environment=env
     )
     artifact_storage = _build_artifact_storage(data_dir=resolved_data_dir, environment=env)
+    retrieval_config = _build_retrieval_deployment_config(mode=mode, environment=env)
+    trace_config = _build_trace_deployment_config(mode=mode, environment=env)
     if mode is DeploymentMode.PRIVATE and authentication_service.config.mode not in {
         AuthMode.REQUIRED,
         AuthMode.OIDC,
@@ -437,10 +876,19 @@ def create_deployment_app(
         technical_parameter_llm_provider=technical_parameter_llm_provider,
         authentication_service=authentication_service,
         artifact_storage=artifact_storage,
+        retrieval_config=retrieval_config,
+        trace_config=trace_config,
         environment=env,
     )
     validation = validate_startup_security(runtime_security_config)
     validation.raise_if_denied()
+    _raise_if_remote_trace_provider_unsupported(trace_config)
+    resolve_data_root(resolved_data_dir).mkdir(parents=True, exist_ok=True)
+    retrieval_services = _build_retrieval_deployment_services(
+        data_dir=resolved_data_dir,
+        config=retrieval_config,
+        runtime_security_config=runtime_security_config,
+    )
     artifact_scanner = _build_artifact_scanner(mode=mode, environment=env)
     retention_days_raw = env.get("BID_AGENT_ARTIFACT_RETENTION_DAYS", "7")
     try:
@@ -488,6 +936,9 @@ def create_deployment_app(
         scoring_service=scoring_service,
         requirement_service=requirement_service,
         technical_parameter_service=technical_parameter_service,
+        retrieval_mode=retrieval_config.mode,
+        vector_retrieval_service=retrieval_services.vector_retrieval_service,
+        hybrid_retrieval_service=retrieval_services.hybrid_retrieval_service,
         enable_ocr_worker=_parse_bool(env.get("BID_AGENT_ENABLE_OCR_WORKER")),
         ocr_worker_poll_interval_seconds=float(
             env.get("BID_AGENT_OCR_WORKER_POLL_INTERVAL_SECONDS", "1.0")
@@ -507,6 +958,8 @@ def create_deployment_app(
     )
     app.state.runtime_security_config = runtime_security_config
     app.state.startup_security_validation = validation
+    app.state.trace_provider = trace_config.trace_provider
+    app.state.trace_deployment_config = trace_config
     return app
 
 

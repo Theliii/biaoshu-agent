@@ -50,6 +50,57 @@ port 必须是 `1..65535`，timeout 必须为正数，`BID_AGENT_CLAMAV_MAX_SCAN
 受保护的 `/v1/operations/artifacts:reconcile` 手工触发。
 `/v1/operations/artifacts/metrics` 只返回数量和状态，不返回文件内容、密钥或扫描报告。
 
+检索治理配置：
+
+```bash
+export BID_AGENT_RETRIEVAL_MODE=keyword
+```
+
+`keyword` 是默认值，继续使用 SQLite 中已解析 blocks 的项目内关键词检索，不装配
+embedding 或 vector store。显式设置为 `vector` 或 `hybrid` 时，部署入口必须同时配置
+`BID_AGENT_EMBEDDING_PROVIDER_KIND`、`BID_AGENT_EMBEDDING_DIMENSION`、
+`BID_AGENT_VECTOR_STORE_KIND` 和 `BID_AGENT_VECTOR_DIMENSION`，且两个 dimension 必须一致。
+当前 build 只有 `local_hash` embedding 和 `memory` vector store 可实际装配；它们只允许
+`PUBLIC_DEMO` 的 development/test 演练：
+
+```bash
+export BID_AGENT_RETRIEVAL_MODE=hybrid
+export BID_AGENT_ENVIRONMENT=development
+export BID_AGENT_EMBEDDING_PROVIDER_KIND=local_hash
+export BID_AGENT_EMBEDDING_DIMENSION=32
+export BID_AGENT_VECTOR_STORE_KIND=memory
+export BID_AGENT_VECTOR_DIMENSION=32
+```
+
+`PRIVATE`、production 以及任何需要持久化索引的部署不得使用 `memory`、`fake`、`none`
+作为 vector store；这些配置会在 `api.launch:create_deployment_app` 启动期失败。`qdrant`、
+`milvus`、`pgvector` 目前只做启动期必填项校验（endpoint、collection、api key、dimension），
+配置完整后仍会明确失败为当前 build 未实现，不会伪装成可用远端向量库。`/v1/projects/{id}/search`
+请求体仍只接受 `query` 和 `top_k`，检索模式与 provider 配置只能来自启动期环境变量。
+
+Tracing 治理配置：
+
+```bash
+export BID_AGENT_TRACE_PROVIDER_KIND=noop
+```
+
+当前仓库没有真实 OpenTelemetry collector、HTTP trace backend 或外部 exporter adapter。
+`api.launch:create_deployment_app` 只装配本地轻量 trace provider 或校验远端配置，不在
+HTTP 请求体中接受 trace provider、endpoint、headers、token 或 sampling 配置。
+
+- 未设置 `BID_AGENT_TRACE_PROVIDER_KIND` 时，`PUBLIC_DEMO` 的 development/test 默认使用
+  进程内 `noop`；`PRIVATE` 和 production 默认保持 tracing disabled，不装配 provider。
+- `noop`、`logging`、`memory` 只允许 `PUBLIC_DEMO` development/test 演练。`memory` 只保存
+  trace 名称、`project_id`、`request_id` 和属性键名；`logging` 也只输出这些元数据，不写正文、
+  prompt、token、Authorization 头、provider payload 或 traceback。
+- `http` / `otlp` 会在启动期要求 `BID_AGENT_TRACE_ENDPOINT`、
+  `BID_AGENT_TRACE_TIMEOUT_SECONDS`、`BID_AGENT_TRACE_HEADERS` 和
+  `BID_AGENT_TRACE_AUTH_TOKEN`。`BID_AGENT_TRACE_HEADERS` 不能包含 `authorization` 或
+  `proxy-authorization`，认证 token 必须走独立 secret 变量。
+- 远端 trace 配置会登记为 `ProviderKind.TRACE` 并进入启动期安全校验；PRIVATE 当前按既有
+  `PRIVATE_TELEMETRY_ENABLED` 策略拒绝。PUBLIC_DEMO 即使远端配置完整，也会明确失败为当前
+  build 未实现，不会假装已经上报。
+
 ## 1.1 异步任务 Worker 与 fake Provider
 
 异步任务 API 使用数据库中的 `task_runs` 表保存状态、幂等指纹、执行上下文摘要和租约信息：
