@@ -402,6 +402,11 @@ export interface ResponseMatrixReviewRecord {
   previous_status: RequirementReviewStatus;
   new_status: RequirementReviewStatus;
   reviewer_id: string;
+  reviewer: {
+    user_id: string;
+    display_name: string | null;
+    email: string | null;
+  };
   review_comment: string | null;
   request_id: string;
   created_at: string | null;

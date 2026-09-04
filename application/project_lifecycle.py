@@ -9,12 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from domain import ExecutionContext, PolicyEngine, ProjectRecord
-from domain.audit import (
-    AUDIT_ACTOR_UNAUTHENTICATED,
-    AuditAction,
-    AuditDetail,
-    AuditResult,
-)
+from domain.audit import AuditAction, AuditDetail, AuditResult
 from domain.document import (
     DocumentRecord,
     OcrTaskView,
@@ -122,7 +117,7 @@ class ProjectLifecycleService:
         self,
         *,
         context: ExecutionContext,
-        actor: str = AUDIT_ACTOR_UNAUTHENTICATED,
+        actor: str,
     ) -> ProjectPurgeSummary | None:
         project_id = context.project_id
         project = self.project_repository.get_project(project_id=project_id)
@@ -178,7 +173,7 @@ class ProjectLifecycleService:
         *,
         context: ExecutionContext,
         approval_token: str | None = None,
-        actor: str = AUDIT_ACTOR_UNAUTHENTICATED,
+        actor: str,
     ) -> ProjectExportFile | None:
         project_id = context.project_id
         project = self.project_repository.get_project(project_id=project_id)

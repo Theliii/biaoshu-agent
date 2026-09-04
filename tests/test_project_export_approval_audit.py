@@ -212,6 +212,27 @@ def test_private_project_export_succeeds_with_the_configured_approval_secret(
         assert detail["artifact_bytes"] == len(response.content)
 
 
+def test_private_final_export_run_keeps_approval_token_gate(tmp_path: Path) -> None:
+    with TestClient(_app(tmp_path, approval=ExportApprovalConfig(APPROVAL_TOKEN))) as client:
+        project_id = _private_project(client, name="内部导出中心项目")
+        body = {"export_type": "PROJECT_JSON", "export_mode": "FINAL"}
+
+        denied = client.post(f"/v1/projects/{project_id}/export-runs", json=body)
+        approved = client.post(
+            f"/v1/projects/{project_id}/export-runs",
+            json=body,
+            headers={EXPORT_APPROVAL_HEADER: APPROVAL_TOKEN},
+        )
+
+        assert denied.status_code == 403
+        _error_contract(denied, code="EXPORT_APPROVAL_REQUIRED")
+        assert approved.status_code == 200, approved.text
+        export_run = approved.json()["export_run"]
+        assert export_run["export_mode"] == "FINAL"
+        assert export_run["requested_by"] == "local-development-user"
+        assert APPROVAL_TOKEN not in approved.text
+
+
 def test_export_is_denied_when_no_approval_secret_is_configured(tmp_path: Path) -> None:
     # An unconfigured deployment fails closed instead of releasing internal data.
     with TestClient(_app(tmp_path)) as client:

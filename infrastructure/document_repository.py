@@ -1218,6 +1218,22 @@ class DocumentRepository:
             ).fetchone()
         return _response_matrix_item_from_row(row) if row is not None else None
 
+    def get_response_matrix_item_project_id(self, *, matrix_item_id: str) -> str | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT project_id FROM response_matrix_items WHERE matrix_item_id = ?",
+                (matrix_item_id,),
+            ).fetchone()
+        return None if row is None else str(row["project_id"])
+
+    def get_requirement_run_project_id(self, *, run_id: str) -> str | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT project_id FROM requirement_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+        return None if row is None else str(row["project_id"])
+
     def get_requirement_run_by_run_id(
         self,
         *,

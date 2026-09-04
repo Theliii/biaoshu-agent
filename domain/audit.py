@@ -27,6 +27,7 @@ AuditDetail = dict[str, str | int | bool]
 class AuditAction(StrEnum):
     PROJECT_DELETE = "PROJECT_DELETE"
     PROJECT_EXPORT = "PROJECT_EXPORT"
+    RESPONSE_MATRIX_REVIEW = "RESPONSE_MATRIX_REVIEW"
 
 
 class AuditResult(StrEnum):

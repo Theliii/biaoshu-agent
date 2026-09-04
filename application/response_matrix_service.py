@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from uuid import uuid4
 
 from domain import (
-    AUDIT_ACTOR_UNAUTHENTICATED,
     EvidenceReference,
     MatrixResponseStatus,
     RequirementItemRecord,
@@ -28,11 +27,6 @@ from infrastructure.document_repository import DocumentRepository
 REQUIREMENT_TITLE_MAX_LENGTH = 120
 EVIDENCE_QUOTE_MAX_LENGTH = 400
 
-# No authentication layer exists in this repository yet, so a reviewer identity cannot be
-# derived from the request. Reviews are attributed to this explicit placeholder instead of
-# an invented user, and README.md records that a production deployment must add real
-# authentication and authorization before the review trail means anything.
-REVIEWER_ID_UNAUTHENTICATED = AUDIT_ACTOR_UNAUTHENTICATED
 _PARAMETER_NAME_TRIM_CHARS = " \t|/、:：，,。;；-—()（）"
 _PARAMETER_NAME_TRIM_SUFFIXES: tuple[str, ...] = (
     "必须",
@@ -581,7 +575,6 @@ def _normalized_parameter_name(value: str) -> str:
 
 __all__ = [
     "EVIDENCE_QUOTE_MAX_LENGTH",
-    "REVIEWER_ID_UNAUTHENTICATED",
     "EvidenceSelection",
     "EvidenceSourceNotFoundError",
     "ResponseMatrixItemNotFoundError",

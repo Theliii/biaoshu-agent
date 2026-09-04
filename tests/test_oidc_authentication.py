@@ -48,7 +48,7 @@ def _token(private_key: rsa.RSAPrivateKey, **overrides: Any) -> str:
         "exp": datetime.now(UTC) + timedelta(minutes=5),
         "name": "OIDC User",
         "email": "user@example.test",
-        "role": "PROJECT_ADMIN",
+        "role": "OWNER",
         **overrides,
     }
     return jwt.encode(claims, private_key, algorithm="RS256", headers={"kid": "key-1"})
@@ -77,8 +77,10 @@ def test_oidc_provider_validates_claims_and_maps_stable_identity(monkeypatch: An
     assert first.issuer == "https://issuer.example"
     assert first.subject == "subject-1"
     assert first.email == "user@example.test"
+    assert first.tenant_id == "default"
+    assert first.roles == ("OWNER",)
+    assert first.auth_mode == "oidc"
     assert first.authentication_method is AuthenticationMethod.OIDC_JWT
-    assert first.roles == ()
 
 
 def test_oidc_provider_rejects_wrong_issuer_audience_and_expiry(monkeypatch: Any) -> None:

@@ -99,6 +99,7 @@ from domain import (
     ProviderKind,
     RequirementReviewStatus,
     ResponseMatrixItem,
+    ResponseMatrixReviewRecord,
     RetrievalQuery,
     RetrievalResult,
     ReviewAgentRunRecord,
@@ -349,9 +350,25 @@ def resolve_database_path(data_dir: Path | str | None) -> Path:
 
 
 def _project_id_from_request(request: Request) -> str | None:
-    path = request.url.path.strip("/").split("/")
+    request_path = request.url.path
+    path = request_path.strip("/").split("/")
     if len(path) >= 3 and path[0] == "v1" and path[1] == "projects":
         return path[2]
+    if request_path.startswith(
+        (
+            "/v1/documents/",
+            "/v1/ocr-tasks/",
+            "/v1/requirement-runs/",
+            "/v1/scoring-runs/",
+            "/v1/technical-parameter-runs/",
+            "/v1/analysis-runs/",
+            "/v1/review-agent-runs/",
+            "/v1/response-matrix/",
+            "/v1/export-runs/",
+            "/v1/export-artifacts/",
+        )
+    ):
+        return None
     return request.query_params.get("project_id")
 
 
@@ -360,45 +377,54 @@ def _permission_for_request(request: Request) -> Permission | None:
     method = request.method
     if path == "/v1/projects":
         return None
+    if path.startswith("/v1/projects/") and method == "DELETE":
+        return Permission.PROJECT_DELETE
     if path.endswith("/audit-events"):
-        return Permission.PROJECT_ADMIN
+        return Permission.AUDIT_READ
     if path.endswith("/export"):
-        return Permission.PROJECT_EXPORT
+        return Permission.EXPORT_DOWNLOAD
     if "/tasks" in path:
-        return Permission.PROJECT_ADMIN
+        return Permission.ANALYSIS_RUN
     if (
         "/export-runs" in path
         or "/export-artifacts/" in path
         or path.endswith("/export-artifacts:reconcile")
     ):
-        return Permission.PROJECT_EXPORT
+        if method in {"POST", "PUT", "PATCH"} and "/export-artifacts/" not in path:
+            return Permission.EXPORT_CREATE
+        return Permission.EXPORT_DOWNLOAD
     if "/response-matrix" in path:
         if path.endswith(":review"):
             return Permission.RESPONSE_MATRIX_REVIEW
         if path.endswith(":validate"):
             return None
-        return (
-            Permission.RESPONSE_MATRIX_WRITE
-            if method in {"POST", "PATCH"}
-            else Permission.RESPONSE_MATRIX_READ
-        )
+        if method in {"POST", "PATCH"}:
+            return Permission.RESPONSE_MATRIX_EDIT
+        return Permission.PROJECT_READ
     if "/documents" in path or "/ocr-tasks" in path:
         if method == "DELETE":
-            return Permission.PROJECT_ADMIN
-        return Permission.DOCUMENT_WRITE if method == "POST" else Permission.DOCUMENT_READ
+            return Permission.DOCUMENT_DELETE
+        if method == "POST" and "/ocr-tasks" in path:
+            return Permission.ANALYSIS_RUN
+        if method == "POST":
+            return Permission.DOCUMENT_UPLOAD
+        return Permission.PROJECT_READ
     if "/members" in path:
-        return Permission.PROJECT_ADMIN
+        if method in {"POST", "PUT", "PATCH", "DELETE"}:
+            return Permission.PROJECT_MANAGE_MEMBERS
+        return Permission.PROJECT_READ
     if (
         "/analysis-runs" in path
         or "/review-agent-runs" in path
-        or "/review-suggestions" in path
         or "/requirement-runs" in path
         or "/scoring-runs" in path
         or "/technical-parameter" in path
     ):
-        return Permission.REQUIREMENT_WRITE if method == "POST" else Permission.REQUIREMENT_READ
+        return Permission.ANALYSIS_RUN if method == "POST" else Permission.PROJECT_READ
+    if "/review-suggestions" in path:
+        return Permission.PROJECT_READ
     if path.endswith("/search"):
-        return Permission.DOCUMENT_READ
+        return Permission.PROJECT_READ
     return Permission.PROJECT_READ
 
 
@@ -657,7 +683,7 @@ def create_app(
                 )
             if project_id is not None and request.url.path.endswith(":validate"):
                 permissions = (
-                    Permission.RESPONSE_MATRIX_WRITE,
+                    Permission.RESPONSE_MATRIX_EDIT,
                     Permission.RESPONSE_MATRIX_REVIEW,
                 )
                 try:
@@ -781,7 +807,7 @@ def create_app(
             row = bundle.task_service.create(
                 project_id=project_id,
                 task_type=payload.task_type,
-                requested_by=_request_principal(request).user_id,
+                requested_by=_request_actor(request),
                 request_id=request.state.request_id,
                 idempotency_key=idempotency_key.strip(),
                 input_snapshot_id=payload.input_snapshot_id,
@@ -847,9 +873,13 @@ def create_app(
     def auth_session(request: Request) -> dict[str, object]:
         principal = _request_principal(request)
         return {
+            "current_user": _current_user_payload(principal),
             "user_id": principal.user_id,
             "display_name": principal.display_name,
             "email": principal.email,
+            "tenant_id": principal.tenant_id,
+            "roles": list(principal.roles),
+            "auth_mode": principal.auth_mode,
             "issuer": principal.issuer,
             "subject": principal.subject,
             "authentication_method": principal.authentication_method.value,
@@ -897,12 +927,14 @@ def create_app(
         except ValueError as exc:
             raise _project_service_http_error(exc) from exc
         bundle.identity_repository.upsert_user(
-            user_id=principal.user_id, display_name=principal.display_name
+            user_id=principal.user_id,
+            display_name=principal.display_name,
+            email=principal.email,
         )
         bundle.identity_repository.set_project_member(
             project_id=project.project_id,
             user_id=principal.user_id,
-            role=ProjectRole.PROJECT_ADMIN,
+            role=ProjectRole.OWNER,
         )
         return _project_payload(project)
 
@@ -955,7 +987,7 @@ def create_app(
         bundle = request.app.state.bundle
         principal = _request_principal(request)
         bundle.authorization_service.authorize(
-            principal=principal, project_id=project_id, permission=Permission.PROJECT_ADMIN
+            principal=principal, project_id=project_id, permission=Permission.PROJECT_READ
         )
         members = bundle.identity_repository.list_project_members(project_id=project_id)
         return {"project_id": project_id, "members": members, "total": len(members)}
@@ -967,7 +999,9 @@ def create_app(
         bundle = request.app.state.bundle
         principal = _request_principal(request)
         bundle.authorization_service.authorize(
-            principal=principal, project_id=project_id, permission=Permission.PROJECT_ADMIN
+            principal=principal,
+            project_id=project_id,
+            permission=Permission.PROJECT_MANAGE_MEMBERS,
         )
         bundle.identity_repository.upsert_user(
             user_id=payload.user_id, display_name=payload.display_name
@@ -993,7 +1027,7 @@ def create_app(
         )
         try:
             summary = bundle.project_lifecycle_service.delete_project(
-                context=context, actor=_request_principal(request).user_id
+                context=context, actor=_request_actor(request)
             )
         except ProjectAuditUnavailableError as exc:
             raise ApiError(
@@ -1026,7 +1060,7 @@ def create_app(
             export = bundle.project_lifecycle_service.export_project(
                 context=context,
                 approval_token=export_approval,
-                actor=_request_principal(request).user_id,
+                actor=_request_actor(request),
             )
         except ProjectExportDeniedError as exc:
             raise ApiError(403, exc.code, exc.message) from exc
@@ -1060,7 +1094,7 @@ def create_app(
             bundle.project_lifecycle_service.authorize_export(
                 context=context,
                 approval_token=export_approval,
-                actor=_request_principal(request).user_id,
+                actor=_request_actor(request),
             )
         except ProjectExportDeniedError as exc:
             raise ApiError(403, exc.code, exc.message) from exc
@@ -1093,7 +1127,8 @@ def create_app(
                 project=project,
                 export_type=payload.export_type,
                 export_mode=payload.export_mode,
-                requested_by=_request_principal(request).user_id,
+                requested_by=_request_actor(request),
+                creator_identity=_principal_summary_payload(_request_principal(request)),
                 idempotency_key=idempotency_key,
             )
         except ExportEligibilityError as exc:
@@ -1168,30 +1203,54 @@ def create_app(
 
     @app.get("/v1/export-runs/{export_run_id}")
     def get_export_run(
-        export_run_id: str, request: Request, project_id: str = Query(...)
+        export_run_id: str,
+        request: Request,
+        project_id: str | None = Query(default=None),
     ) -> dict[str, object]:
         bundle = request.app.state.bundle
-        _get_project_or_404(bundle=bundle, project_id=project_id)
-        row = bundle.export_service.export_repository.get_run(export_run_id=export_run_id)
-        if row is None or row["project_id"] != project_id:
-            raise ApiError(404, "EXPORT_RUN_NOT_FOUND", "export run was not found")
+        project, row = _get_export_run_scope_or_404(
+            bundle=bundle,
+            export_run_id=export_run_id,
+            project_id=project_id,
+        )
+        _authorize_project_scope(
+            bundle=bundle,
+            request=request,
+            project_id=project.project_id,
+            permission=Permission.EXPORT_DOWNLOAD,
+            not_found_code="EXPORT_RUN_NOT_FOUND",
+            not_found_message="export run was not found",
+        )
         return {"export_run": _export_run_payload(row)}
 
     @app.get("/v1/export-artifacts/{artifact_id}/download")
     def download_export_artifact(
-        artifact_id: str, request: Request, project_id: str = Query(...)
+        artifact_id: str,
+        request: Request,
+        project_id: str | None = Query(default=None),
     ) -> Response:
         bundle = request.app.state.bundle
-        _get_project_or_404(bundle=bundle, project_id=project_id)
+        project = _get_export_artifact_scope_or_404(
+            bundle=bundle,
+            artifact_id=artifact_id,
+            project_id=project_id,
+        )
+        _authorize_project_scope(
+            bundle=bundle,
+            request=request,
+            project_id=project.project_id,
+            permission=Permission.EXPORT_DOWNLOAD,
+            not_found_code="EXPORT_ARTIFACT_NOT_FOUND",
+            not_found_message="export artifact was not found",
+        )
         try:
             row, content = bundle.export_artifact_lifecycle.validate_download(
                 artifact_id=artifact_id,
-                project_id=project_id,
+                project_id=project.project_id,
             )
         except ExportArtifactValidationError as exc:
             status = 404 if exc.code == "EXPORT_ARTIFACT_NOT_FOUND" else 409
             raise ApiError(status, exc.code, "export artifact is not available") from exc
-        project = _get_project_or_404(bundle=bundle, project_id=project_id)
         _record_export_audit(
             bundle=bundle,
             project=project,
@@ -1372,6 +1431,14 @@ def create_app(
             run_id=run_id,
             project_id=project_id,
         )
+        _authorize_project_scope(
+            bundle=bundle,
+            request=request,
+            project_id=project.project_id,
+            permission=Permission.PROJECT_READ,
+            not_found_code="SCORING_RUN_NOT_FOUND",
+            not_found_message="scoring run was not found",
+        )
         document_api = _document_api(bundle=bundle, project=project)
         try:
             view = document_api.get_scoring_result(
@@ -1448,10 +1515,24 @@ def create_app(
 
     @app.get("/v1/requirement-runs/{run_id}")
     def get_requirement_run(
-        run_id: str, request: Request, project_id: str = Query(...)
+        run_id: str,
+        request: Request,
+        project_id: str | None = Query(default=None),
     ) -> dict[str, object]:
         bundle = request.app.state.bundle
-        project = _get_project_or_404(bundle=bundle, project_id=project_id)
+        project = _get_requirement_run_scope_or_404(
+            bundle=bundle,
+            run_id=run_id,
+            project_id=project_id,
+        )
+        _authorize_project_scope(
+            bundle=bundle,
+            request=request,
+            project_id=project.project_id,
+            permission=Permission.PROJECT_READ,
+            not_found_code="REQUIREMENT_RUN_NOT_FOUND",
+            not_found_message="requirement run was not found",
+        )
         view = bundle.document_repository.get_requirement_run_by_run_id(
             project_id=project.project_id, run_id=run_id
         )
@@ -1534,6 +1615,14 @@ def create_app(
             bundle=bundle,
             run_id=run_id,
             project_id=project_id,
+        )
+        _authorize_project_scope(
+            bundle=bundle,
+            request=request,
+            project_id=project.project_id,
+            permission=Permission.PROJECT_READ,
+            not_found_code="TECHNICAL_PARAMETER_RUN_NOT_FOUND",
+            not_found_message="technical parameter run was not found",
         )
         try:
             view = _document_api(bundle=bundle, project=project).get_technical_parameter_run(
@@ -1628,13 +1717,21 @@ def create_app(
     def get_analysis_run(
         run_id: str,
         request: Request,
-        project_id: str = Query(...),
+        project_id: str | None = Query(default=None),
     ) -> dict[str, object]:
         bundle = request.app.state.bundle
         project = _get_analysis_run_scope_or_404(
             bundle=bundle,
             run_id=run_id,
             project_id=project_id,
+        )
+        _authorize_project_scope(
+            bundle=bundle,
+            request=request,
+            project_id=project.project_id,
+            permission=Permission.PROJECT_READ,
+            not_found_code="ANALYSIS_RUN_NOT_FOUND",
+            not_found_message="analysis run was not found",
         )
         try:
             run = _analysis_run_service(bundle).get_analysis_run(
@@ -1692,13 +1789,21 @@ def create_app(
     def get_review_agent_run(
         run_id: str,
         request: Request,
-        project_id: str = Query(...),
+        project_id: str | None = Query(default=None),
     ) -> dict[str, object]:
         bundle = request.app.state.bundle
         project = _get_review_agent_run_scope_or_404(
             bundle=bundle,
             run_id=run_id,
             project_id=project_id,
+        )
+        _authorize_project_scope(
+            bundle=bundle,
+            request=request,
+            project_id=project.project_id,
+            permission=Permission.PROJECT_READ,
+            not_found_code="REVIEW_AGENT_RUN_NOT_FOUND",
+            not_found_message="review agent run was not found",
         )
         try:
             run = _review_agent_service(bundle).get_review_agent_run(
@@ -1794,14 +1899,26 @@ def create_app(
         matrix_item_id: str,
         payload: ResponseMatrixUpdateRequest,
         request: Request,
-        project_id: str = Query(...),
+        project_id: str | None = Query(default=None),
     ) -> dict[str, object]:
         bundle = request.app.state.bundle
-        _get_project_or_404(bundle=bundle, project_id=project_id)
+        project = _get_response_matrix_scope_or_404(
+            bundle=bundle,
+            matrix_item_id=matrix_item_id,
+            project_id=project_id,
+        )
+        _authorize_project_scope(
+            bundle=bundle,
+            request=request,
+            project_id=project.project_id,
+            permission=Permission.RESPONSE_MATRIX_EDIT,
+            not_found_code="MATRIX_ITEM_NOT_FOUND",
+            not_found_message="response matrix item was not found",
+        )
         service = _response_matrix_service(bundle)
         try:
             item = service.update_response(
-                project_id=project_id,
+                project_id=project.project_id,
                 matrix_item_id=matrix_item_id,
                 expected_version=payload.expected_version,
                 response_text=payload.response_text,
@@ -1837,17 +1954,29 @@ def create_app(
     def get_response_matrix_validation(
         matrix_item_id: str,
         request: Request,
-        project_id: str = Query(...),
+        project_id: str | None = Query(default=None),
     ) -> dict[str, object]:
         bundle = request.app.state.bundle
-        _get_project_or_404(bundle=bundle, project_id=project_id)
+        project = _get_response_matrix_scope_or_404(
+            bundle=bundle,
+            matrix_item_id=matrix_item_id,
+            project_id=project_id,
+        )
+        _authorize_project_scope(
+            bundle=bundle,
+            request=request,
+            project_id=project.project_id,
+            permission=Permission.PROJECT_READ,
+            not_found_code="MATRIX_ITEM_NOT_FOUND",
+            not_found_message="response matrix item was not found",
+        )
         service = _response_matrix_service(bundle)
         try:
-            item = service.get_item(project_id=project_id, matrix_item_id=matrix_item_id)
+            item = service.get_item(project_id=project.project_id, matrix_item_id=matrix_item_id)
         except _MATRIX_ERRORS as exc:
             raise _matrix_http_error(exc) from exc
         return {
-            "project_id": project_id,
+            "project_id": project.project_id,
             "matrix_item_id": item.matrix_item_id,
             "validation_status": item.validation_status.value,
             "rule_results": [result.model_dump(mode="json") for result in item.rule_results],
@@ -1859,47 +1988,106 @@ def create_app(
         matrix_item_id: str,
         payload: ResponseMatrixReviewRequest,
         request: Request,
-        project_id: str = Query(...),
+        project_id: str | None = Query(default=None),
     ) -> dict[str, object]:
         bundle = request.app.state.bundle
-        _get_project_or_404(bundle=bundle, project_id=project_id)
+        project = _get_response_matrix_scope_or_404(
+            bundle=bundle,
+            matrix_item_id=matrix_item_id,
+            project_id=project_id,
+        )
+        _authorize_project_scope(
+            bundle=bundle,
+            request=request,
+            project_id=project.project_id,
+            permission=Permission.RESPONSE_MATRIX_REVIEW,
+            not_found_code="MATRIX_ITEM_NOT_FOUND",
+            not_found_message="response matrix item was not found",
+        )
         service = _response_matrix_service(bundle)
+        principal = _request_principal(request)
+        try:
+            current_item = service.get_item(
+                project_id=project.project_id,
+                matrix_item_id=matrix_item_id,
+            )
+        except _MATRIX_ERRORS as exc:
+            raise _matrix_http_error(exc) from exc
+        audit_event = _record_response_matrix_review_audit(
+            bundle=bundle,
+            project=project,
+            request=request,
+            matrix_item_id=matrix_item_id,
+            previous_status=current_item.review_status,
+            new_status=payload.review_status,
+            actor=principal.user_id,
+        )
         try:
             item, review = service.review(
-                project_id=project_id,
+                project_id=project.project_id,
                 matrix_item_id=matrix_item_id,
                 review_status=payload.review_status,
                 expected_version=payload.expected_version,
                 request_id=request.state.request_id,
                 review_comment=payload.review_comment,
-                reviewer_id=_request_principal(request).user_id,
+                reviewer_id=principal.user_id,
             )
         except _MATRIX_ERRORS as exc:
+            _complete_response_matrix_review_audit(
+                bundle=bundle,
+                event_id=audit_event.event_id,
+                result=AuditResult.FAILED,
+                matrix_item_id=matrix_item_id,
+                previous_status=current_item.review_status,
+                new_status=payload.review_status,
+            )
             raise _matrix_http_error(exc) from exc
+        _complete_response_matrix_review_audit(
+            bundle=bundle,
+            event_id=audit_event.event_id,
+            result=AuditResult.SUCCEEDED,
+            matrix_item_id=review.matrix_item_id,
+            previous_status=review.previous_status,
+            new_status=review.new_status,
+        )
         return {
             "item": item.model_dump(mode="json"),
-            "review": review.model_dump(mode="json"),
+            "review": _response_matrix_review_payload(bundle=bundle, review=review),
         }
 
     @app.get("/v1/response-matrix/{matrix_item_id}/review-history")
     def get_response_matrix_review_history(
         matrix_item_id: str,
         request: Request,
-        project_id: str = Query(...),
+        project_id: str | None = Query(default=None),
     ) -> dict[str, object]:
         bundle = request.app.state.bundle
-        _get_project_or_404(bundle=bundle, project_id=project_id)
+        project = _get_response_matrix_scope_or_404(
+            bundle=bundle,
+            matrix_item_id=matrix_item_id,
+            project_id=project_id,
+        )
+        _authorize_project_scope(
+            bundle=bundle,
+            request=request,
+            project_id=project.project_id,
+            permission=Permission.PROJECT_READ,
+            not_found_code="MATRIX_ITEM_NOT_FOUND",
+            not_found_message="response matrix item was not found",
+        )
         service = _response_matrix_service(bundle)
         try:
             history = service.list_review_history(
-                project_id=project_id, matrix_item_id=matrix_item_id
+                project_id=project.project_id, matrix_item_id=matrix_item_id
             )
         except _MATRIX_ERRORS as exc:
             raise _matrix_http_error(exc) from exc
         return {
-            "project_id": project_id,
+            "project_id": project.project_id,
             "matrix_item_id": matrix_item_id,
-            "reviews": [record.model_dump(mode="json") for record in history],
+            "reviews": [
+                _response_matrix_review_payload(bundle=bundle, review=record) for record in history
+            ],
             "total": len(history),
         }
 
@@ -1961,6 +2149,14 @@ def create_app(
             document_id=document_id,
             project_id=project_id,
         )
+        _authorize_project_scope(
+            bundle=bundle,
+            request=request,
+            project_id=project.project_id,
+            permission=Permission.ANALYSIS_RUN,
+            not_found_code="DOCUMENT_NOT_FOUND",
+            not_found_message="document was not found",
+        )
         context = _build_execution_context(
             policy_engine=bundle.policy_engine,
             project=project,
@@ -2017,6 +2213,14 @@ def create_app(
             document_id=document_id,
             project_id=project_id,
         )
+        _authorize_project_scope(
+            bundle=bundle,
+            request=request,
+            project_id=project.project_id,
+            permission=Permission.ANALYSIS_RUN,
+            not_found_code="DOCUMENT_NOT_FOUND",
+            not_found_message="document was not found",
+        )
         context = _build_execution_context(
             policy_engine=bundle.policy_engine,
             project=project,
@@ -2062,6 +2266,14 @@ def create_app(
             task_id=task_id,
             project_id=project_id,
         )
+        _authorize_project_scope(
+            bundle=bundle,
+            request=request,
+            project_id=project.project_id,
+            permission=Permission.PROJECT_READ,
+            not_found_code="OCR_TASK_NOT_FOUND",
+            not_found_message="ocr task was not found",
+        )
         document_api = _document_api(bundle=bundle, project=project)
         document = bundle.document_repository.get_document(
             project_id=project.project_id,
@@ -2093,6 +2305,14 @@ def create_app(
             task_id=task_id,
             project_id=project_id,
         )
+        _authorize_project_scope(
+            bundle=bundle,
+            request=request,
+            project_id=project.project_id,
+            permission=Permission.ANALYSIS_RUN,
+            not_found_code="OCR_TASK_NOT_FOUND",
+            not_found_message="ocr task was not found",
+        )
         context = _build_execution_context(
             policy_engine=bundle.policy_engine,
             project=project,
@@ -2121,6 +2341,14 @@ def create_app(
             bundle=bundle,
             task_id=task_id,
             project_id=project_id,
+        )
+        _authorize_project_scope(
+            bundle=bundle,
+            request=request,
+            project_id=project.project_id,
+            permission=Permission.ANALYSIS_RUN,
+            not_found_code="OCR_TASK_NOT_FOUND",
+            not_found_message="ocr task was not found",
         )
         context = _build_execution_context(
             policy_engine=bundle.policy_engine,
@@ -2168,6 +2396,14 @@ def create_app(
             task_id=task_id,
             project_id=project_id,
         )
+        _authorize_project_scope(
+            bundle=bundle,
+            request=request,
+            project_id=project.project_id,
+            permission=Permission.ANALYSIS_RUN,
+            not_found_code="OCR_TASK_NOT_FOUND",
+            not_found_message="ocr task was not found",
+        )
         context = _build_execution_context(
             policy_engine=bundle.policy_engine,
             project=project,
@@ -2207,6 +2443,14 @@ def create_app(
             task_id=task_id,
             project_id=project_id,
         )
+        _authorize_project_scope(
+            bundle=bundle,
+            request=request,
+            project_id=project.project_id,
+            permission=Permission.ANALYSIS_RUN,
+            not_found_code="OCR_TASK_NOT_FOUND",
+            not_found_message="ocr task was not found",
+        )
         context = _build_execution_context(
             policy_engine=bundle.policy_engine,
             project=project,
@@ -2243,6 +2487,14 @@ def create_app(
             document_id=document_id,
             project_id=project_id,
         )
+        _authorize_project_scope(
+            bundle=bundle,
+            request=request,
+            project_id=project.project_id,
+            permission=Permission.PROJECT_READ,
+            not_found_code="DOCUMENT_NOT_FOUND",
+            not_found_message="document was not found",
+        )
         document_api = _document_api(bundle=bundle, project=project)
         view = document_api.get_parsed_document(
             project_id=project.project_id,
@@ -2265,6 +2517,14 @@ def create_app(
             document_id=document_id,
             project_id=project_id,
         )
+        _authorize_project_scope(
+            bundle=bundle,
+            request=request,
+            project_id=project.project_id,
+            permission=Permission.PROJECT_READ,
+            not_found_code="DOCUMENT_NOT_FOUND",
+            not_found_message="document was not found",
+        )
         document_api = _document_api(bundle=bundle, project=project)
         view = document_api.get_parsed_document(
             project_id=project.project_id,
@@ -2286,6 +2546,14 @@ def create_app(
             bundle=bundle,
             document_id=document_id,
             project_id=project_id,
+        )
+        _authorize_project_scope(
+            bundle=bundle,
+            request=request,
+            project_id=project.project_id,
+            permission=Permission.DOCUMENT_DELETE,
+            not_found_code="DOCUMENT_NOT_FOUND",
+            not_found_message="document was not found",
         )
         document_api = _document_api(bundle=bundle, project=project)
         deleted = document_api.delete_document(
@@ -2327,6 +2595,54 @@ def _request_principal(request: Request) -> AuthPrincipal:
         is_authenticated=False,
         authentication_method=AuthenticationMethod.ANONYMOUS,
     )
+
+
+def _request_actor(request: Request) -> str:
+    principal = _request_principal(request)
+    if not principal.is_authenticated:
+        raise ApiError(401, "AUTHENTICATION_REQUIRED", "authentication is required")
+    return principal.user_id
+
+
+def _principal_summary_payload(principal: AuthPrincipal) -> dict[str, str | None]:
+    return {
+        "user_id": principal.user_id,
+        "display_name": principal.display_name,
+        "email": principal.email,
+        "tenant_id": principal.tenant_id,
+    }
+
+
+def _authorize_project_scope(
+    *,
+    bundle: AppBundle,
+    request: Request,
+    project_id: str,
+    permission: Permission,
+    not_found_code: str,
+    not_found_message: str,
+) -> None:
+    try:
+        bundle.authorization_service.authorize(
+            principal=_request_principal(request),
+            project_id=project_id,
+            permission=permission,
+        )
+    except ProjectNotVisibleError as exc:
+        raise ApiError(404, not_found_code, not_found_message) from exc
+    except PermissionDeniedError as exc:
+        raise ApiError(403, "PERMISSION_DENIED", "permission denied") from exc
+
+
+def _current_user_payload(principal: AuthPrincipal) -> dict[str, object]:
+    return {
+        "user_id": principal.user_id,
+        "display_name": principal.display_name,
+        "email": principal.email,
+        "tenant_id": principal.tenant_id,
+        "roles": list(principal.roles),
+        "auth_mode": principal.auth_mode,
+    }
 
 
 def _get_project_or_404(*, bundle: AppBundle, project_id: str) -> ProjectRecord:
@@ -2371,6 +2687,7 @@ def _export_run_payload(row: sqlite3.Row) -> dict[str, object]:
         "media_type": row["media_type"],
         "size_bytes": row["size_bytes"],
         "sha256": row["sha256"],
+        "artifact_created_by": row["artifact_created_by"],
         "scan_status": row["scan_status"],
         "scanner_name": row["scanner_name"],
         "scanner_version": row["scanner_version"],
@@ -2422,7 +2739,7 @@ def _record_export_audit(
         bundle.audit_repository.record_event(
             project_id=project.project_id,
             request_id=request.state.request_id,
-            actor=_request_principal(request).user_id,
+            actor=_request_actor(request),
             action=AuditAction.PROJECT_EXPORT,
             result=AuditResult.SUCCEEDED,
             deployment_mode=project.deployment_mode,
@@ -2438,6 +2755,80 @@ def _record_export_audit(
         # Export remains usable if the metadata-only audit store is temporarily unavailable,
         # matching the existing read-only project export policy.
         return
+
+
+def _record_response_matrix_review_audit(
+    *,
+    bundle: AppBundle,
+    project: ProjectRecord,
+    request: Request,
+    matrix_item_id: str,
+    previous_status: RequirementReviewStatus,
+    new_status: RequirementReviewStatus,
+    actor: str,
+) -> AuditEventRecord:
+    try:
+        return bundle.audit_repository.record_event(
+            project_id=project.project_id,
+            request_id=request.state.request_id,
+            actor=actor,
+            action=AuditAction.RESPONSE_MATRIX_REVIEW,
+            result=AuditResult.STARTED,
+            deployment_mode=project.deployment_mode,
+            data_level=project.data_level,
+            detail={
+                "matrix_item_id": matrix_item_id,
+                "previous_status": previous_status.value,
+                "new_status": new_status.value,
+            },
+        )
+    except AuditWriteError as exc:
+        raise ApiError(503, "AUDIT_UNAVAILABLE", "audit event could not be written") from exc
+
+
+def _complete_response_matrix_review_audit(
+    *,
+    bundle: AppBundle,
+    event_id: str,
+    result: AuditResult,
+    matrix_item_id: str,
+    previous_status: RequirementReviewStatus,
+    new_status: RequirementReviewStatus,
+) -> None:
+    try:
+        bundle.audit_repository.complete_event(
+            event_id=event_id,
+            result=result,
+            detail={
+                "matrix_item_id": matrix_item_id,
+                "previous_status": previous_status.value,
+                "new_status": new_status.value,
+            },
+        )
+    except AuditWriteError:
+        return
+
+
+def _response_matrix_review_payload(
+    *, bundle: AppBundle, review: ResponseMatrixReviewRecord
+) -> dict[str, object]:
+    payload = cast(dict[str, object], review.model_dump(mode="json"))
+    payload["reviewer"] = _reviewer_summary_payload(
+        bundle=bundle,
+        reviewer_id=review.reviewer_id,
+    )
+    return payload
+
+
+def _reviewer_summary_payload(*, bundle: AppBundle, reviewer_id: str) -> dict[str, object]:
+    summary = bundle.identity_repository.get_user_summary(user_id=reviewer_id)
+    if summary is None:
+        return {"user_id": reviewer_id, "display_name": None, "email": None}
+    return {
+        "user_id": summary["user_id"],
+        "display_name": summary["display_name"],
+        "email": summary["email"],
+    }
 
 
 def _audit_event_payload(event: AuditEventRecord) -> dict[str, object]:
@@ -2585,6 +2976,20 @@ def _get_scoring_run_scope_or_404(
     return _get_project_or_404(bundle=bundle, project_id=actual_project_id)
 
 
+def _get_requirement_run_scope_or_404(
+    *,
+    bundle: AppBundle,
+    run_id: str,
+    project_id: str | None,
+) -> ProjectRecord:
+    actual_project_id = bundle.document_repository.get_requirement_run_project_id(run_id=run_id)
+    if actual_project_id is None:
+        raise ApiError(404, "REQUIREMENT_RUN_NOT_FOUND", "requirement run was not found")
+    if project_id is not None and project_id != actual_project_id:
+        raise ApiError(404, "REQUIREMENT_RUN_NOT_FOUND", "requirement run was not found")
+    return _get_project_or_404(bundle=bundle, project_id=actual_project_id)
+
+
 def _get_technical_parameter_run_scope_or_404(
     *,
     bundle: AppBundle,
@@ -2613,10 +3018,12 @@ def _get_analysis_run_scope_or_404(
     *,
     bundle: AppBundle,
     run_id: str,
-    project_id: str,
+    project_id: str | None,
 ) -> ProjectRecord:
     actual_project_id = bundle.document_repository.get_analysis_run_project_id(run_id=run_id)
-    if actual_project_id is None or project_id != actual_project_id:
+    if actual_project_id is None:
+        raise ApiError(404, "ANALYSIS_RUN_NOT_FOUND", "analysis run was not found")
+    if project_id is not None and project_id != actual_project_id:
         raise ApiError(404, "ANALYSIS_RUN_NOT_FOUND", "analysis run was not found")
     return _get_project_or_404(bundle=bundle, project_id=actual_project_id)
 
@@ -2640,6 +3047,22 @@ def _get_ocr_task_scope_or_404(
     if task is None:
         raise ApiError(404, "OCR_TASK_NOT_FOUND", "ocr task was not found")
     return project, task
+
+
+def _get_response_matrix_scope_or_404(
+    *,
+    bundle: AppBundle,
+    matrix_item_id: str,
+    project_id: str | None,
+) -> ProjectRecord:
+    actual_project_id = bundle.document_repository.get_response_matrix_item_project_id(
+        matrix_item_id=matrix_item_id
+    )
+    if actual_project_id is None:
+        raise ApiError(404, "MATRIX_ITEM_NOT_FOUND", "response matrix item was not found")
+    if project_id is not None and project_id != actual_project_id:
+        raise ApiError(404, "MATRIX_ITEM_NOT_FOUND", "response matrix item was not found")
+    return _get_project_or_404(bundle=bundle, project_id=actual_project_id)
 
 
 def _parse_task_payload(task: ParseTaskRecord) -> dict[str, object]:
@@ -2928,11 +3351,44 @@ def _get_review_agent_run_scope_or_404(
     *,
     bundle: AppBundle,
     run_id: str,
-    project_id: str,
+    project_id: str | None,
 ) -> ProjectRecord:
     actual_project_id = bundle.document_repository.get_review_agent_run_project_id(run_id=run_id)
-    if actual_project_id is None or project_id != actual_project_id:
+    if actual_project_id is None:
         raise ApiError(404, "REVIEW_AGENT_RUN_NOT_FOUND", "review agent run was not found")
+    if project_id is not None and project_id != actual_project_id:
+        raise ApiError(404, "REVIEW_AGENT_RUN_NOT_FOUND", "review agent run was not found")
+    return _get_project_or_404(bundle=bundle, project_id=actual_project_id)
+
+
+def _get_export_run_scope_or_404(
+    *,
+    bundle: AppBundle,
+    export_run_id: str,
+    project_id: str | None,
+) -> tuple[ProjectRecord, sqlite3.Row]:
+    row = bundle.export_service.export_repository.get_run(export_run_id=export_run_id)
+    if row is None:
+        raise ApiError(404, "EXPORT_RUN_NOT_FOUND", "export run was not found")
+    actual_project_id = str(row["project_id"])
+    if project_id is not None and project_id != actual_project_id:
+        raise ApiError(404, "EXPORT_RUN_NOT_FOUND", "export run was not found")
+    return _get_project_or_404(bundle=bundle, project_id=actual_project_id), row
+
+
+def _get_export_artifact_scope_or_404(
+    *,
+    bundle: AppBundle,
+    artifact_id: str,
+    project_id: str | None,
+) -> ProjectRecord:
+    actual_project_id = bundle.export_service.export_repository.get_artifact_project_id(
+        artifact_id=artifact_id
+    )
+    if actual_project_id is None:
+        raise ApiError(404, "EXPORT_ARTIFACT_NOT_FOUND", "export artifact was not found")
+    if project_id is not None and project_id != actual_project_id:
+        raise ApiError(404, "EXPORT_ARTIFACT_NOT_FOUND", "export artifact was not found")
     return _get_project_or_404(bundle=bundle, project_id=actual_project_id)
 
 

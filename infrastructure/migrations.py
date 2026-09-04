@@ -14,7 +14,7 @@ from domain.document import (
 )
 from domain.requirements import ReviewAgentRunStatus
 
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 21
 
 LEGACY_LEASE_OWNER = "legacy"
 
@@ -362,6 +362,7 @@ ON audit_events_archive(project_id, created_at DESC, event_id DESC);
 CREATE TABLE IF NOT EXISTS users (
     user_id TEXT PRIMARY KEY,
     display_name TEXT NOT NULL,
+    email TEXT,
     status TEXT NOT NULL DEFAULT 'active',
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -405,6 +406,7 @@ CREATE TABLE IF NOT EXISTS export_artifacts (
     storage_key TEXT NOT NULL,
     size_bytes INTEGER NOT NULL,
     sha256 TEXT NOT NULL,
+    created_by TEXT,
     scan_status TEXT NOT NULL DEFAULT 'NOT_SCANNED',
     scanner_name TEXT,
     scanner_version TEXT,
@@ -486,7 +488,9 @@ def migrate_database(db_path: Path) -> int:
         _ensure_ocr_task_columns(connection)
         _ensure_response_matrix_version_column(connection)
         _ensure_artifact_scan_columns(connection)
+        _ensure_export_artifact_actor_column(connection)
         _ensure_task_run_columns(connection)
+        _ensure_user_email_column(connection)
         connection.execute(
             "INSERT OR IGNORE INTO schema_migrations(version) VALUES (?)",
             (SCHEMA_VERSION,),
@@ -511,6 +515,23 @@ def _ensure_artifact_scan_columns(connection: sqlite3.Connection) -> None:
             connection.execute(
                 f"ALTER TABLE export_artifacts ADD COLUMN {column_name} {column_type}"
             )
+
+
+def _ensure_export_artifact_actor_column(connection: sqlite3.Connection) -> None:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(export_artifacts)")}
+    if "created_by" not in columns:
+        connection.execute("ALTER TABLE export_artifacts ADD COLUMN created_by TEXT")
+    connection.execute(
+        """
+        UPDATE export_artifacts
+        SET created_by = (
+            SELECT requested_by
+            FROM export_runs
+            WHERE export_runs.export_run_id = export_artifacts.export_run_id
+        )
+        WHERE created_by IS NULL
+        """
+    )
 
 
 _TASK_RUN_COLUMNS = (
@@ -551,6 +572,12 @@ def _ensure_task_run_columns(connection: sqlite3.Connection) -> None:
         """,
         (LEGACY_LEASE_OWNER,),
     )
+
+
+def _ensure_user_email_column(connection: sqlite3.Connection) -> None:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(users)").fetchall()}
+    if "email" not in columns:
+        connection.execute("ALTER TABLE users ADD COLUMN email TEXT")
 
 
 def _ensure_requirement_run_created_sequence(connection: sqlite3.Connection) -> None:

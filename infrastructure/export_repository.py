@@ -30,6 +30,7 @@ class ExportRepository:
                 sqlite3.Row | None,
                 db.execute(
                     "SELECT r.*, a.file_name, a.media_type, a.size_bytes, a.sha256, "
+                    "a.created_by AS artifact_created_by, "
                     "a.scan_status, a.scanner_name, a.scanner_version, a.scan_error_code "
                     "FROM export_runs AS r LEFT JOIN export_artifacts AS a "
                     "ON a.artifact_id=r.artifact_id "
@@ -45,6 +46,7 @@ class ExportRepository:
                 sqlite3.Row | None,
                 db.execute(
                     "SELECT r.*, a.file_name, a.media_type, a.size_bytes, a.sha256, "
+                    "a.created_by AS artifact_created_by, "
                     "a.scan_status, a.scanner_name, a.scanner_version, a.scan_error_code "
                     "FROM export_runs AS r LEFT JOIN export_artifacts AS a "
                     "ON a.artifact_id=r.artifact_id WHERE r.export_run_id=?",
@@ -57,6 +59,7 @@ class ExportRepository:
             db.row_factory = sqlite3.Row
             return db.execute(
                 "SELECT r.*, a.file_name, a.media_type, a.size_bytes, a.sha256, "
+                "a.created_by AS artifact_created_by, "
                 "a.scan_status, a.scanner_name, a.scanner_version, a.scan_error_code "
                 "FROM export_runs AS r LEFT JOIN export_artifacts AS a "
                 "ON a.artifact_id=r.artifact_id WHERE r.project_id=? "
@@ -127,6 +130,14 @@ class ExportRepository:
                     (artifact_id, project_id),
                 ).fetchone(),
             )
+
+    def get_artifact_project_id(self, *, artifact_id: str) -> str | None:
+        with sqlite3.connect(self.db_path) as db:
+            row = db.execute(
+                "SELECT project_id FROM export_artifacts WHERE artifact_id=?",
+                (artifact_id,),
+            ).fetchone()
+        return None if row is None else str(row[0])
 
     def get_artifact_with_run(self, *, artifact_id: str, project_id: str) -> sqlite3.Row | None:
         with sqlite3.connect(self.db_path) as db:

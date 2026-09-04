@@ -49,27 +49,41 @@ class AuthCredential:
     token: str
 
 
+@dataclass(frozen=True, slots=True)
+class ConfiguredIdentity:
+    token_digest: str
+    user_id: str
+    display_name: str
+    email: str | None
+    tenant_id: str
+    roles: tuple[str, ...] = ()
+
+
 class CurrentUserProvider(Protocol):
     def resolve(self, credential: AuthCredential) -> AuthPrincipal | None: ...
 
 
 class UserDirectory(Protocol):
-    def upsert_user(self, *, user_id: str, display_name: str) -> None: ...
+    def upsert_user(self, *, user_id: str, display_name: str, email: str | None = None) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
 class ConfiguredIdentityProvider:
-    identities: tuple[tuple[str, str, str], ...] = ()
+    identities: tuple[ConfiguredIdentity, ...] = ()
 
     def resolve(self, credential: AuthCredential) -> AuthPrincipal | None:
         digest = hashlib.sha256(credential.token.encode()).hexdigest()
-        for configured_digest, user_id, display_name in self.identities:
-            if hmac.compare_digest(digest, configured_digest):
+        for identity in self.identities:
+            if hmac.compare_digest(digest, identity.token_digest):
                 return AuthPrincipal(
-                    user_id=user_id,
-                    display_name=display_name,
+                    user_id=identity.user_id,
+                    display_name=identity.display_name,
                     is_authenticated=True,
                     authentication_method=AuthenticationMethod.BEARER_TOKEN,
+                    email=identity.email,
+                    tenant_id=identity.tenant_id,
+                    roles=identity.roles,
+                    auth_mode="configured",
                 )
         return None
 
@@ -82,6 +96,7 @@ class OidcJwtConfig:
     algorithms: tuple[str, ...] = ("RS256",)
     clock_skew_seconds: int = 30
     timeout_seconds: float = 5.0
+    default_tenant_id: str = "default"
 
     def __post_init__(self) -> None:
         if not self.issuer_url or not self.jwks_url or not self.audience:
@@ -166,15 +181,19 @@ class OidcJwtAuthProvider:
         subject = str(claims["sub"])
         user_id = "oidc_" + hashlib.sha256(f"{issuer}\x00{subject}".encode()).hexdigest()[:32]
         email = claims.get("email")
+        tenant_id = claims.get("tenant_id") or claims.get("tid") or self.config.default_tenant_id
         display_name = claims.get("preferred_username") or claims.get("name") or email or subject
         return AuthPrincipal(
             user_id=user_id,
             display_name=str(display_name)[:200],
             is_authenticated=True,
             authentication_method=AuthenticationMethod.OIDC_JWT,
+            email=str(email)[:320] if isinstance(email, str) else None,
+            tenant_id=str(tenant_id)[:200],
+            roles=_roles_from_claims(claims),
+            auth_mode="oidc",
             issuer=issuer,
             subject=subject,
-            email=str(email)[:320] if isinstance(email, str) else None,
         )
 
 
@@ -183,6 +202,7 @@ class AuthConfig:
     mode: AuthMode
     deployment_mode: DeploymentMode
     allow_anonymous_read: bool = False
+    default_tenant_id: str = "default"
 
     def __post_init__(self) -> None:
         if self.deployment_mode is DeploymentMode.PRIVATE and self.mode not in {
@@ -204,10 +224,14 @@ class AuthenticationService:
         if credential is None:
             if self.config.mode is AuthMode.DEVELOPMENT:
                 return AuthPrincipal(
-                    "local-development-user",
-                    "Local development user",
-                    True,
-                    AuthenticationMethod.LOCAL_DEVELOPMENT,
+                    user_id="local-development-user",
+                    display_name="Local development user",
+                    is_authenticated=True,
+                    authentication_method=AuthenticationMethod.LOCAL_DEVELOPMENT,
+                    email="local-development-user@example.test",
+                    tenant_id="local-development",
+                    roles=("OWNER",),
+                    auth_mode="dev",
                     is_local_development_identity=True,
                 )
             if self.config.allow_anonymous_read:
@@ -220,12 +244,34 @@ class AuthenticationService:
             self.user_directory.upsert_user(
                 user_id=principal.user_id,
                 display_name=principal.display_name,
+                email=principal.email,
             )
         return principal
 
 
 def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _roles_from_claims(claims: Mapping[str, Any]) -> tuple[str, ...]:
+    values: list[str] = []
+    for key in ("roles", "role", "groups"):
+        raw_value = claims.get(key)
+        values.extend(_normalize_roles(raw_value))
+    realm_access = claims.get("realm_access")
+    if isinstance(realm_access, Mapping):
+        values.extend(_normalize_roles(realm_access.get("roles")))
+    return tuple(dict.fromkeys(values))
+
+
+def _normalize_roles(value: object) -> tuple[str, ...]:
+    if isinstance(value, str):
+        candidates = (item.strip() for item in value.replace(";", "|").split("|"))
+    elif isinstance(value, list | tuple):
+        candidates = (str(item).strip() for item in value)
+    else:
+        return ()
+    return tuple(item[:200] for item in candidates if item)
 
 
 def build_authentication_service_from_environment(
@@ -235,6 +281,7 @@ def build_authentication_service_from_environment(
     default_mode = "required" if deployment_mode is DeploymentMode.PRIVATE else "development"
     raw_mode = env.get("BID_AGENT_AUTH_MODE", default_mode).strip().lower()
     mode = AuthMode(raw_mode)
+    default_tenant_id = env.get("BID_AGENT_AUTH_DEFAULT_TENANT_ID", "default").strip() or "default"
     if mode is AuthMode.OIDC:
         config = OidcJwtConfig(
             issuer_url=env.get("BID_AGENT_OIDC_ISSUER_URL", "").strip(),
@@ -247,19 +294,36 @@ def build_authentication_service_from_environment(
             ),
             clock_skew_seconds=int(env.get("BID_AGENT_OIDC_CLOCK_SKEW_SECONDS", "30")),
             timeout_seconds=float(env.get("BID_AGENT_OIDC_TIMEOUT_SECONDS", "5")),
+            default_tenant_id=default_tenant_id,
         )
-        return AuthenticationService(AuthConfig(mode, deployment_mode), OidcJwtAuthProvider(config))
+        return AuthenticationService(
+            AuthConfig(mode, deployment_mode, default_tenant_id=default_tenant_id),
+            OidcJwtAuthProvider(config),
+        )
     allow = env.get("BID_AGENT_AUTH_ALLOW_ANONYMOUS_READ", "").lower() in {"1", "true", "yes", "on"}
-    entries: list[tuple[str, str, str]] = []
+    default_roles = _normalize_roles(env.get("BID_AGENT_AUTH_DEFAULT_ROLES", ""))
+    entries: list[ConfiguredIdentity] = []
     for entry in env.get("BID_AGENT_AUTH_IDENTITIES", "").split(","):
         if not entry.strip():
             continue
-        parts = entry.split(":", 2)
+        parts = entry.split(":", 5)
         if len(parts) < 2 or not parts[0] or not parts[1]:
             raise ValueError("invalid configured identity")
+        display_name = parts[2] if len(parts) >= 3 and parts[2] else parts[1]
+        email = parts[3] if len(parts) >= 4 and parts[3] else None
+        tenant_id = parts[4] if len(parts) >= 5 and parts[4] else default_tenant_id
+        roles = _normalize_roles(parts[5]) if len(parts) >= 6 else default_roles
         entries.append(
-            (hash_token(parts[0]), parts[1], parts[2] if len(parts) == 3 and parts[2] else parts[1])
+            ConfiguredIdentity(
+                token_digest=hash_token(parts[0]),
+                user_id=parts[1],
+                display_name=display_name[:200],
+                email=email[:320] if email is not None else None,
+                tenant_id=tenant_id[:200],
+                roles=roles,
+            )
         )
     return AuthenticationService(
-        AuthConfig(mode, deployment_mode, allow), ConfiguredIdentityProvider(tuple(entries))
+        AuthConfig(mode, deployment_mode, allow, default_tenant_id=default_tenant_id),
+        ConfiguredIdentityProvider(tuple(entries)),
     )

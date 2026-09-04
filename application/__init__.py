@@ -33,6 +33,7 @@ from .authentication import (
     AuthenticationError,
     AuthenticationService,
     AuthMode,
+    ConfiguredIdentity,
     ConfiguredIdentityProvider,
     InvalidCredentialsError,
     MissingCredentialsError,
@@ -89,7 +90,6 @@ from .requirement_service import (
     RequirementExtractionService,
 )
 from .response_matrix_service import (
-    REVIEWER_ID_UNAUTHENTICATED,
     EvidenceSelection,
     EvidenceSourceNotFoundError,
     ResponseMatrixItemNotFoundError,
@@ -163,6 +163,7 @@ __all__ = [
     "AuthenticationService",
     "AuthCredential",
     "ConfiguredIdentityProvider",
+    "ConfiguredIdentity",
     "ClamAVArtifactSecurityScanner",
     "OidcJwtAuthProvider",
     "OidcJwtConfig",
@@ -212,7 +213,6 @@ __all__ = [
     "RequirementExtractionService",
     "REQUIREMENT_MODEL_NAME_DEFAULT",
     "REQUIREMENT_PROMPT_VERSION_DEFAULT",
-    "REVIEWER_ID_UNAUTHENTICATED",
     "REVIEW_AGENT_OPERATION",
     "REVIEW_AGENT_RULE_VERSION",
     "EvidenceSelection",

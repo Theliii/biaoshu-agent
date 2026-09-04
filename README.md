@@ -462,7 +462,7 @@ curl "http://127.0.0.1:8000/v1/response-matrix/{matrix_item_id}/review-history?p
 
 `APPROVED` 还有额外硬性前置：响应文本不能为空、必须已经跑过规则校验、且校验结果必须是 `PASS`，否则返回 409 `REVIEW_NOT_ALLOWED`。审核写入和响应编辑都基于 `expected_version` 做条件更新，版本过期返回 409 `RESPONSE_MATRIX_VERSION_CONFLICT`，避免并发覆盖。每次审核动作都会在 `response_matrix_reviews` 留下 `project_id`、`matrix_item_id`、`previous_status`、`new_status`、`reviewer_id`、`review_comment`、`request_id` 和 `created_at`。
 
-默认本地开发入口使用开发身份；部署入口支持认证/授权配置和 OIDC/JWT。`reviewer_id` 在未接入真实身份时会落到占位主体 `unauthenticated-api-client`。生产环境必须先补齐认证授权，把真实审核人身份写入审核历史，否则审核记录不具备可追责性。
+默认本地开发入口使用开发身份，并在 `/v1/auth/session` 中标记 `auth_mode=dev`。部署入口支持配置 token 身份和 OIDC/JWT 身份解析，当前身份统一包含 `user_id`、`display_name`、`email`、`tenant_id`、`roles` 和 `auth_mode`；`reviewer_id`、export actor、audit actor 等主体字段由路由层从当前身份解析，不再由业务服务写入未认证占位主体。
 
 ### 项目级 AnalysisRun 编排
 

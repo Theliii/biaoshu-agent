@@ -133,6 +133,10 @@
 - 向量检索必须硬性注入 `project_id` 过滤条件。
 - 人工审核与导出权限要单独校验，不复用普通读取权限。
 - 项目删除只允许删除自己授权范围内的数据。
+- 项目成员角色限定为 `OWNER`、`ADMIN`、`ANALYST`、`REVIEWER`、`VIEWER`。项目创建者自动成为 `OWNER`；成员关系只保存在项目级 `project_members` 中，不引入组织级权限继承。
+- 项目权限动作使用稳定字符串：`project:read`、`project:manage_members`、`project:delete`、`document:upload`、`document:delete`、`analysis:run`、`response_matrix:edit`、`response_matrix:review`、`export:create`、`export:download`、`audit:read`。
+- 路由层只把请求映射到权限动作；是否允许由集中授权服务根据当前身份、项目存在性和项目成员角色判断。非成员访问项目资源与项目不存在使用相同的 404 语义，避免泄露项目归属。
+- `OWNER` 拥有全部项目权限；`ADMIN` 可管理成员、运行分析、编辑/审核响应矩阵、创建/下载导出并读取审计，但不能删除项目；`ANALYST` 可上传/删除文档、运行分析、编辑响应矩阵和创建导出；`REVIEWER` 只能读取项目、审核响应矩阵并下载导出；`VIEWER` 只能读取项目并下载导出。
 
 ## 8. 文档注入防护
 

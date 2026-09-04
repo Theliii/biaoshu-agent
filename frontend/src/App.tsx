@@ -605,7 +605,7 @@ function RequirementMatrixPanel({ projectId }: { projectId: string | null }): Re
                                 {reviewStatusLabel(record.previous_status)} →{' '}
                                 {reviewStatusLabel(record.new_status)}
                                 <small>
-                                  {record.reviewer_id}
+                                  {record.reviewer.display_name ?? record.reviewer.email ?? record.reviewer_id}
                                   {record.created_at ? ` · ${record.created_at}` : ''}
                                   {record.review_comment ? ` · ${record.review_comment}` : ''}
                                 </small>

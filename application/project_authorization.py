@@ -36,13 +36,11 @@ class ProjectAuthorizationService:
         self, *, principal: AuthPrincipal, project_id: str, permission: Permission
     ) -> ProjectAccess:
         if principal.is_local_development_identity:
-            return ProjectAccess(ProjectRole.PROJECT_ADMIN, frozenset(Permission))
+            return ProjectAccess(ProjectRole.OWNER, frozenset(Permission))
         if not principal.is_authenticated:
             if getattr(self.auth_config, "allow_anonymous_read", False) and permission in {
                 Permission.PROJECT_READ,
-                Permission.DOCUMENT_READ,
-                Permission.REQUIREMENT_READ,
-                Permission.RESPONSE_MATRIX_READ,
+                Permission.EXPORT_DOWNLOAD,
             }:
                 return ProjectAccess(None, frozenset({permission}))
             raise ProjectNotVisibleError()

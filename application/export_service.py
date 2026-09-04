@@ -21,6 +21,7 @@ from .docx_export_renderer import DocxExportRendererError, ReviewReportDocxRende
 
 EXPORT_SNAPSHOT_VERSION = "1.0"
 EXPORT_ARTIFACT_RETENTION_DAYS = 7
+DRAFT_EXPORT_NOTICE = "内部草稿，非投标承诺"
 
 
 class ExportEligibilityError(RuntimeError):
@@ -58,6 +59,7 @@ class AuditableExportService:
         export_type: ExportType,
         export_mode: ExportMode,
         requested_by: str,
+        creator_identity: dict[str, str | None],
         idempotency_key: str | None,
     ) -> GeneratedExport:
         if idempotency_key:
@@ -66,7 +68,13 @@ class AuditableExportService:
             )
             if existing is not None:
                 return self._existing(existing)
-        snapshot = self._snapshot(project=project, mode=export_mode, requested_by=requested_by)
+        snapshot = self._snapshot(
+            project=project,
+            export_type=export_type,
+            mode=export_mode,
+            requested_by=requested_by,
+            creator_identity=creator_identity,
+        )
         self._check_sources(snapshot)
         if export_mode is ExportMode.FINAL:
             self._check_eligibility(snapshot)
@@ -104,6 +112,7 @@ class AuditableExportService:
                 "storage_key": f"exports/{project.project_id}/{artifact_id}.{suffix}",
                 "size_bytes": len(content),
                 "sha256": digest,
+                "created_by": requested_by,
                 "expires_at": (
                     datetime.now(UTC) + timedelta(days=self.artifact_retention_days)
                 ).isoformat(),
@@ -123,7 +132,13 @@ class AuditableExportService:
         )
 
     def _snapshot(
-        self, *, project: ProjectRecord, mode: ExportMode, requested_by: str
+        self,
+        *,
+        project: ProjectRecord,
+        export_type: ExportType,
+        mode: ExportMode,
+        requested_by: str,
+        creator_identity: dict[str, str | None],
     ) -> dict[str, Any]:
         requirements = self.repository.list_requirement_items(project_id=project.project_id)
         matrix = self.repository.list_response_matrix_items(project_id=project.project_id)
@@ -138,9 +153,19 @@ class AuditableExportService:
             "schema_version": EXPORT_SNAPSHOT_VERSION,
             "project_id": project.project_id,
             "project_name": project.name,
+            "export_type": export_type.value,
             "export_mode": mode.value,
+            "created_at": datetime.now(UTC).isoformat(),
             "generated_at": datetime.now(UTC).isoformat(),
             "requested_by": requested_by,
+            "creator": dict(creator_identity),
+            "is_final": mode is ExportMode.FINAL,
+            "commitment_boundary": (
+                "FINAL_SYSTEM_CHECKED_SNAPSHOT"
+                if mode is ExportMode.FINAL
+                else "INTERNAL_DRAFT_NON_BID_COMMITMENT"
+            ),
+            "draft_notice": DRAFT_EXPORT_NOTICE if mode is ExportMode.DRAFT else None,
             "requirement_items": [item.model_dump(mode="json") for item in requirements],
             "response_matrix_items": [item.model_dump(mode="json") for item in matrix],
             "validation_results": [
@@ -215,7 +240,7 @@ class AuditableExportService:
                 problems.append(
                     {"matrix_item_id": item["matrix_item_id"], "code": "EXPORT_NOT_APPROVED"}
                 )
-            if item["validation_status"] == "FAIL":
+            if item["validation_status"] != "PASS":
                 problems.append(
                     {"matrix_item_id": item["matrix_item_id"], "code": "EXPORT_VALIDATION_FAILED"}
                 )
@@ -265,8 +290,9 @@ class AuditableExportService:
 def _xlsx(snapshot: dict[str, Any]) -> bytes:
     requirements = {item["requirement_id"]: item for item in snapshot["requirement_items"]}
     matrix_items = snapshot["response_matrix_items"]
-    draft_notice = (
-        "内部草稿，非投标承诺" if snapshot["export_mode"] == ExportMode.DRAFT.value else ""
+    draft_notice = str(
+        snapshot.get("draft_notice")
+        or (DRAFT_EXPORT_NOTICE if snapshot["export_mode"] == ExportMode.DRAFT.value else "")
     )
     project_rows = [
         ["字段", "值"],
