@@ -56,6 +56,8 @@ from .technical_parameter_llm import (
     DETERMINISTIC_TECHNICAL_PARAMETER_PROVIDER_ENDPOINT,
     DETERMINISTIC_TECHNICAL_PARAMETER_PROVIDER_NAME,
     DeterministicTechnicalParameterLLMProvider,
+    HttpTechnicalParameterLLMProvider,
+    HttpTechnicalParameterLLMProviderConfig,
     build_technical_parameter_llm_provider_from_environment,
 )
 from .trace import InMemoryTraceProvider, LoggingTraceProvider, NoopTraceProvider, TraceEventSummary
@@ -89,6 +91,8 @@ __all__ = [
     "HttpRequirementLLMProviderConfig",
     "HttpScoringLLMProvider",
     "HttpScoringLLMProviderConfig",
+    "HttpTechnicalParameterLLMProvider",
+    "HttpTechnicalParameterLLMProviderConfig",
     "InMemoryTraceProvider",
     "InMemoryVectorStoreProvider",
     "KeywordSearchProvider",

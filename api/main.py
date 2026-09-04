@@ -3042,6 +3042,7 @@ def build_technical_parameter_extraction_service(
     data_dir: Path | str | None,
     runtime_security_config: RuntimeSecurityConfig,
     technical_parameter_llm_provider: LLMProvider | None,
+    private_technical_parameter_llm_provider: LLMProvider | None = None,
     model_name: str,
 ) -> TechnicalParameterExtractionService | None:
     if technical_parameter_llm_provider is None:
@@ -3050,7 +3051,10 @@ def build_technical_parameter_extraction_service(
     repository = DocumentRepository(resolve_database_path(data_dir))
     return TechnicalParameterExtractionService(
         document_repository=repository,
-        provider_registry=ProviderRegistry(public_llm=technical_parameter_llm_provider),
+        provider_registry=ProviderRegistry(
+            public_llm=technical_parameter_llm_provider,
+            private_llm=private_technical_parameter_llm_provider,
+        ),
         runtime_security_config=runtime_security_config,
         model_name=model_name,
     )
@@ -3103,6 +3107,7 @@ def _local_dev_app() -> FastAPI:
             data_dir=None,
             runtime_security_config=runtime_security_config,
             technical_parameter_llm_provider=technical_parameter_llm_provider,
+            private_technical_parameter_llm_provider=technical_parameter_llm_provider,
             model_name=(
                 TECHNICAL_PARAMETER_MODEL_NAME_DEFAULT
                 if technical_parameter_llm_provider is None

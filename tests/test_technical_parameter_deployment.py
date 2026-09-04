@@ -28,6 +28,7 @@ from providers import (
     DETERMINISTIC_TECHNICAL_PARAMETER_PROVIDER_NAME,
     DeterministicTechnicalParameterLLMProvider,
     FakeOCRProvider,
+    HttpTechnicalParameterLLMProvider,
 )
 
 TECHNICAL_PARAGRAPH = "服务器CPU核心数不低于8核；内存容量不小于32GB。"
@@ -126,7 +127,7 @@ def test_deployment_app_injects_deterministic_technical_parameter_service(
         "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
         "BID_AGENT_ENVIRONMENT": "development",
         "BID_AGENT_OCR_PROVIDER_KIND": "fake",
-        "BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND": provider_kind,
+        "BID_AGENT_TECHNICAL_PROVIDER_KIND": provider_kind,
         "BID_AGENT_DATA_DIR": str(tmp_path / "deployment-data"),
     }
 
@@ -183,13 +184,13 @@ def test_private_deployment_refuses_unconfigured_or_local_technical_parameter_pr
         "BID_AGENT_DATA_DIR": str(tmp_path / "deployment-data"),
     }
     if provider_kind is not None:
-        env["BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND"] = provider_kind
+        env["BID_AGENT_TECHNICAL_PROVIDER_KIND"] = provider_kind
 
     if provider_kind is None:
         app = create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
         assert cast(Any, app.state.bundle).technical_parameter_service is None
     else:
-        with pytest.raises(RuntimeError, match="BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND"):
+        with pytest.raises(RuntimeError, match="BID_AGENT_TECHNICAL_PROVIDER_KIND"):
             create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
 
 
@@ -203,27 +204,32 @@ def test_production_deployment_refuses_stand_in_technical_parameter_provider(
         "BID_AGENT_ENVIRONMENT": "production",
         "BID_AGENT_OCR_PROVIDER_KIND": "fake",
         "BID_AGENT_ARTIFACT_SCANNER": "clamav",
-        "BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND": provider_kind,
+        "BID_AGENT_TECHNICAL_PROVIDER_KIND": provider_kind,
         "BID_AGENT_DATA_DIR": str(tmp_path / "deployment-data"),
     }
 
-    with pytest.raises(RuntimeError, match="BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND"):
+    with pytest.raises(RuntimeError, match="BID_AGENT_TECHNICAL_PROVIDER_KIND"):
         create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
 
 
 @pytest.mark.parametrize("provider_kind", ["http", "vendor"])
-def test_remote_technical_parameter_provider_requires_endpoint_before_unsupported_adapter(
+def test_remote_technical_parameter_provider_requires_endpoint(
     tmp_path: Path,
     provider_kind: str,
 ) -> None:
     env = {
         "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
         "BID_AGENT_OCR_PROVIDER_KIND": "fake",
-        "BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND": provider_kind,
+        "BID_AGENT_TECHNICAL_PROVIDER_KIND": provider_kind,
+        "BID_AGENT_TECHNICAL_MODEL_NAME": "technical-model",
+        "BID_AGENT_TECHNICAL_TENANT_ID": "tenant-a",
+        "BID_AGENT_TECHNICAL_AUTH_TOKEN": "technical-auth-token",
+        "BID_AGENT_TECHNICAL_VENDOR_KEY": "technical-vendor-key",
+        "BID_AGENT_TECHNICAL_TIMEOUT_SECONDS": "5",
         "BID_AGENT_DATA_DIR": str(tmp_path / "deployment-data"),
     }
 
-    with pytest.raises(RuntimeError, match="BID_AGENT_TECHNICAL_PARAMETER_ENDPOINT is required"):
+    with pytest.raises(RuntimeError, match="BID_AGENT_TECHNICAL_ENDPOINT is required"):
         create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
 
 
@@ -231,24 +237,66 @@ def test_remote_technical_parameter_provider_requires_secret_config(tmp_path: Pa
     env = {
         "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
         "BID_AGENT_OCR_PROVIDER_KIND": "fake",
-        "BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND": "http",
-        "BID_AGENT_TECHNICAL_PARAMETER_ENDPOINT": "https://127.0.0.1:8443",
-        "BID_AGENT_TECHNICAL_PARAMETER_MODEL_NAME": "technical-model",
-        "BID_AGENT_TECHNICAL_PARAMETER_TENANT_ID": "tenant-a",
-        "BID_AGENT_TECHNICAL_PARAMETER_TIMEOUT_SECONDS": "5",
+        "BID_AGENT_TECHNICAL_PROVIDER_KIND": "http",
+        "BID_AGENT_TECHNICAL_ENDPOINT": "https://127.0.0.1:8443",
+        "BID_AGENT_TECHNICAL_MODEL_NAME": "technical-model",
+        "BID_AGENT_TECHNICAL_TENANT_ID": "tenant-a",
+        "BID_AGENT_TECHNICAL_TIMEOUT_SECONDS": "5",
         "BID_AGENT_DATA_DIR": str(tmp_path / "deployment-data"),
     }
 
-    with pytest.raises(RuntimeError, match="BID_AGENT_TECHNICAL_PARAMETER_AUTH_TOKEN is required"):
+    with pytest.raises(RuntimeError, match="BID_AGENT_TECHNICAL_AUTH_TOKEN is required"):
         create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
 
 
-def test_fully_configured_remote_technical_parameter_provider_fails_as_unsupported_build(
+def test_fully_configured_remote_technical_parameter_provider_starts(
     tmp_path: Path,
 ) -> None:
     env = {
-        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
-        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_DEPLOYMENT_MODE": "PRIVATE",
+        "BID_AGENT_ENVIRONMENT": "production",
+        "BID_AGENT_OCR_PROVIDER_KIND": "http",
+        "BID_AGENT_OCR_ENDPOINT": "https://127.0.0.1:8443",
+        "BID_AGENT_OCR_PROVIDER_NAME": "internal-ocr",
+        "BID_AGENT_OCR_PROVIDER_VERSION": "2026.08",
+        "BID_AGENT_OCR_MODEL_NAME": "ocr-model",
+        "BID_AGENT_OCR_TIMEOUT_SECONDS": "5",
+        "BID_AGENT_PRIVATE_ALLOWED_CIDRS": "127.0.0.1/32",
+        "BID_AGENT_ARTIFACT_SCANNER": "clamav",
+        "BID_AGENT_TECHNICAL_PROVIDER_KIND": "http",
+        "BID_AGENT_TECHNICAL_ENDPOINT": "https://127.0.0.1:8443",
+        "BID_AGENT_TECHNICAL_MODEL_NAME": "technical-model",
+        "BID_AGENT_TECHNICAL_TENANT_ID": "tenant-a",
+        "BID_AGENT_TECHNICAL_AUTH_TOKEN": "technical-auth-token",
+        "BID_AGENT_TECHNICAL_VENDOR_KEY": "technical-vendor-key",
+        "BID_AGENT_TECHNICAL_TIMEOUT_SECONDS": "5",
+        "BID_AGENT_DATA_DIR": str(tmp_path / "deployment-data"),
+    }
+
+    app = create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+    bundle = cast(Any, app.state.bundle)
+    assert isinstance(
+        bundle.technical_parameter_service.provider_registry.public_llm,
+        HttpTechnicalParameterLLMProvider,
+    )
+    assert cast(Any, app.state.startup_security_validation).allowed
+
+
+def test_remote_technical_parameter_provider_accepts_legacy_environment_aliases(
+    tmp_path: Path,
+) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PRIVATE",
+        "BID_AGENT_ENVIRONMENT": "production",
+        "BID_AGENT_OCR_PROVIDER_KIND": "http",
+        "BID_AGENT_OCR_ENDPOINT": "https://127.0.0.1:8443",
+        "BID_AGENT_OCR_PROVIDER_NAME": "internal-ocr",
+        "BID_AGENT_OCR_PROVIDER_VERSION": "2026.08",
+        "BID_AGENT_OCR_MODEL_NAME": "ocr-model",
+        "BID_AGENT_OCR_TIMEOUT_SECONDS": "5",
+        "BID_AGENT_PRIVATE_ALLOWED_CIDRS": "127.0.0.1/32",
+        "BID_AGENT_ARTIFACT_SCANNER": "clamav",
         "BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND": "http",
         "BID_AGENT_TECHNICAL_PARAMETER_ENDPOINT": "https://127.0.0.1:8443",
         "BID_AGENT_TECHNICAL_PARAMETER_MODEL_NAME": "technical-model",
@@ -259,8 +307,13 @@ def test_fully_configured_remote_technical_parameter_provider_fails_as_unsupport
         "BID_AGENT_DATA_DIR": str(tmp_path / "deployment-data"),
     }
 
-    with pytest.raises(RuntimeError, match="BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND=http"):
-        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+    app = create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+    bundle = cast(Any, app.state.bundle)
+    provider = bundle.technical_parameter_service.provider_registry.private_llm
+    assert isinstance(provider, HttpTechnicalParameterLLMProvider)
+    assert provider.provider_name == "technical-model"
+    assert cast(Any, app.state.startup_security_validation).allowed
 
 
 def test_deployment_app_fails_loudly_on_invalid_technical_parameter_kind(
@@ -269,13 +322,13 @@ def test_deployment_app_fails_loudly_on_invalid_technical_parameter_kind(
     env = {
         "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
         "BID_AGENT_OCR_PROVIDER_KIND": "fake",
-        "BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND": "openai",
+        "BID_AGENT_TECHNICAL_PROVIDER_KIND": "openai",
         "BID_AGENT_DATA_DIR": str(tmp_path / "deployment-data"),
     }
 
     with pytest.raises(
         RuntimeError,
-        match="BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND must be",
+        match="BID_AGENT_TECHNICAL_PROVIDER_KIND must be",
     ):
         create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
 
@@ -295,6 +348,7 @@ def test_technical_parameter_request_body_cannot_override_provider_configuration
             "document_id": document_id,
             "model_name": "attacker-selected-model",
             "prompt_version": "attacker-prompt",
+            "prompt": "attacker-prompt-body",
             "provider_kind": "http",
             "backend": "remote",
             "endpoint": "https://evil.example.com",
@@ -318,6 +372,7 @@ def test_technical_parameter_request_body_cannot_override_provider_configuration
     assert ("body", "vendor_key") in forbidden_fields
     assert ("body", "model_name") in forbidden_fields
     assert ("body", "prompt_version") in forbidden_fields
+    assert ("body", "prompt") in forbidden_fields
 
 
 def test_technical_parameter_run_uses_service_side_model_and_prompt_defaults(
@@ -350,7 +405,7 @@ def test_api_main_local_dev_app_keeps_local_technical_parameter_fallback(
 ) -> None:
     monkeypatch.setenv("BID_AGENT_DEPLOYMENT_MODE", "PRIVATE")
     monkeypatch.setenv("BID_AGENT_OCR_PROVIDER_KIND", "fake")
-    monkeypatch.setenv("BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND", "local")
+    monkeypatch.setenv("BID_AGENT_TECHNICAL_PROVIDER_KIND", "local")
     monkeypatch.setenv("BID_AGENT_REQUIREMENT_PROVIDER_KIND", "none")
 
     import importlib

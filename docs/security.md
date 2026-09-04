@@ -235,13 +235,13 @@
 
 ### 10.3.5 Technical Parameter Provider 装配边界
 
-`api.launch:create_deployment_app` 是部署入口唯一的 technical parameter extraction provider 装配边界。HTTP 请求体只允许提交 `document_id`、`timeout_seconds` 和 `max_retries`，不能提交 backend、provider kind、endpoint、model、prompt version、token、tenant 或 vendor key。
+`api.launch:create_deployment_app` 是部署入口唯一的 technical parameter extraction provider 装配边界。HTTP 请求体只允许提交 `document_id`、`timeout_seconds` 和 `max_retries`，不能提交 backend、provider kind、endpoint、model、prompt version、prompt、token、tenant 或 vendor key。
 
 - `PUBLIC_DEMO` development/test 可显式禁用 technical parameter extraction，也可使用 `fake`、`local`、`heuristic` 对应的进程内 deterministic technical parameter provider 演练。该 provider 不访问网络、不读时钟、不使用随机数，输出仍需通过结构化 schema、source ref 和 quote 校验。
 - `PRIVATE` 与 production 不能显式使用 `none`、`disabled`、`fake`、`local` 或 `heuristic` technical parameter provider；误配置必须启动失败，不能在运行时静默返回占位技术参数结果或把禁用配置伪装为生产抽取能力。
-- `http` / `vendor` 远端 technical parameter provider 必须在启动期提供 endpoint、model、tenant、auth token、vendor key 和 timeout；错误文案只包含配置变量名，不回显 token、vendor key、prompt、正文、连接串或 provider 响应。
-- 当前 build 尚无真实 technical parameter LLM adapter；远端配置完整后仍明确失败为当前 build 不支持，避免生产部署误以为已经接入真实技术参数抽取模型。
-- `TechnicalParameterExtractionService` 使用服务端装配的默认 model 和 prompt version；HTTP 请求体不能覆盖。
+- `http` / `vendor` 远端 technical parameter provider 必须在启动期提供 `BID_AGENT_TECHNICAL_ENDPOINT`、`BID_AGENT_TECHNICAL_MODEL_NAME`、`BID_AGENT_TECHNICAL_TENANT_ID`、`BID_AGENT_TECHNICAL_AUTH_TOKEN`、`BID_AGENT_TECHNICAL_VENDOR_KEY` 和 `BID_AGENT_TECHNICAL_TIMEOUT_SECONDS`；旧的 `BID_AGENT_TECHNICAL_PARAMETER_*` 名称仍兼容。错误文案只包含配置变量名，不回显 token、vendor key、prompt、正文、连接串或 provider 响应。
+- 当前 build 已实现最小真实 technical parameter HTTP adapter。请求只能由服务端根据 `TechnicalParameterAgent` 的 `LLMRequest` 构造，HTTP body 不能覆盖 backend、endpoint、model、prompt、token、tenant、vendor key 或 provider kind；响应必须通过 `TechnicalParameterOutputEnvelope` / `TechnicalParameterOutputItem` schema 校验，并额外限制 `operator` 和 `category` 的允许集合，才能进入现有 source ref、quote 和去重校验。
+- `TechnicalParameterExtractionService` 使用服务端装配的默认 model 和 prompt version；HTTP 请求体不能覆盖。超时转成 `ProviderTimeoutError`，连接失败、非 2xx、非法 JSON、非法 schema 或非法 operator/category 转成 `ProviderError`，异常文本不泄漏 secret、正文、provider 响应或内部 URL。
 
 ### 10.3.6 向量检索 Provider 装配边界
 

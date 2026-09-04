@@ -52,7 +52,7 @@ def test_public_demo_deployment_accepts_fake_analysis_providers(tmp_path: Path) 
         "BID_AGENT_OCR_PROVIDER_KIND": "fake",
         "BID_AGENT_SCORING_PROVIDER_KIND": "fake",
         "BID_AGENT_REQUIREMENT_PROVIDER_KIND": "fake",
-        "BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND": "fake",
+        "BID_AGENT_TECHNICAL_PROVIDER_KIND": "fake",
         "BID_AGENT_DATA_DIR": str(tmp_path / "deployment-data"),
     }
 
@@ -80,7 +80,7 @@ def test_public_demo_deployment_accepts_fake_analysis_providers(tmp_path: Path) 
     [
         ("BID_AGENT_SCORING_PROVIDER_KIND", "scoring"),
         ("BID_AGENT_REQUIREMENT_PROVIDER_KIND", "requirement"),
-        ("BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND", "technical parameter"),
+        ("BID_AGENT_TECHNICAL_PROVIDER_KIND", "technical parameter"),
     ],
 )
 def test_private_deployment_refuses_fake_analysis_providers(
@@ -118,7 +118,7 @@ def test_private_deployment_refuses_fake_analysis_providers(
         {
             "BID_AGENT_SCORING_PROVIDER_KIND": "none",
             "BID_AGENT_REQUIREMENT_PROVIDER_KIND": "disabled",
-            "BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND": "none",
+            "BID_AGENT_TECHNICAL_PROVIDER_KIND": "none",
         },
     ],
 )
@@ -857,7 +857,7 @@ def test_api_main_local_dev_app_ignores_deployment_factory_guard(
     monkeypatch.setenv("BID_AGENT_OCR_PROVIDER_KIND", "fake")
     monkeypatch.setenv("BID_AGENT_SCORING_PROVIDER_KIND", "fake")
     monkeypatch.setenv("BID_AGENT_REQUIREMENT_PROVIDER_KIND", "none")
-    monkeypatch.setenv("BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND", "none")
+    monkeypatch.setenv("BID_AGENT_TECHNICAL_PROVIDER_KIND", "none")
 
     import importlib
 

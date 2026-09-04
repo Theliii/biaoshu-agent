@@ -48,13 +48,14 @@ from infrastructure import (
 )
 from providers import (
     DeterministicScoringLLMProvider,
-    DeterministicTechnicalParameterLLMProvider,
     EmbeddingProvider,
     FakeOCRProvider,
     HttpRequirementLLMProvider,
     HttpRequirementLLMProviderConfig,
     HttpScoringLLMProvider,
     HttpScoringLLMProviderConfig,
+    HttpTechnicalParameterLLMProvider,
+    HttpTechnicalParameterLLMProviderConfig,
     InMemoryTraceProvider,
     InMemoryVectorStoreProvider,
     LLMProvider,
@@ -88,6 +89,8 @@ _LOCAL_SCORING_PROVIDER_KINDS = frozenset({"fake", "local", "heuristic", "local_
 _REMOTE_SCORING_PROVIDER_KINDS = frozenset({"http", "vendor"})
 _LOCAL_REQUIREMENT_PROVIDER_KINDS = frozenset({"fake", "local", "heuristic", "local_heuristic"})
 _REMOTE_REQUIREMENT_PROVIDER_KINDS = frozenset({"http", "vendor"})
+_TECHNICAL_PARAMETER_PROVIDER_KIND_KEY = "BID_AGENT_TECHNICAL_PROVIDER_KIND"
+_LEGACY_TECHNICAL_PARAMETER_PROVIDER_KIND_KEY = "BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND"
 _LOCAL_TECHNICAL_PARAMETER_PROVIDER_KINDS = frozenset(
     {"fake", "local", "heuristic", "local_heuristic"}
 )
@@ -155,7 +158,7 @@ class RequirementDeploymentConfig:
 @dataclass(frozen=True, slots=True)
 class TechnicalParameterDeploymentConfig:
     kind: str
-    provider: DeterministicTechnicalParameterLLMProvider | None = None
+    provider: LLMProvider | None = None
     provider_name: str | None = None
     endpoint: str | None = None
     remote_kind: str | None = None
@@ -382,19 +385,71 @@ def _validate_remote_requirement_provider_config(
     )
 
 
+def _technical_parameter_environment_raw(
+    environment: Mapping[str, str],
+    key: str,
+    aliases: tuple[str, ...] = (),
+) -> tuple[str, str] | None:
+    for candidate in (key, *aliases):
+        raw = environment.get(candidate)
+        if raw is not None and raw.strip():
+            return candidate, raw
+    return None
+
+
 def _validate_technical_parameter_secret(
     environment: Mapping[str, str],
     key: str,
     *,
     when: str,
-) -> None:
-    raw = environment.get(key)
-    if raw is None or not raw.strip():
+    aliases: tuple[str, ...] = (),
+) -> str:
+    resolved = _technical_parameter_environment_raw(environment, key, aliases)
+    if resolved is None:
         raise RuntimeError(f"{key} is required when {when}")
+    resolved_key, raw = resolved
     if raw != raw.strip() or len(raw) < 16 or not raw.isprintable():
         raise RuntimeError(
-            f"{key} must be at least 16 printable characters with no surrounding whitespace"
+            f"{resolved_key} must be at least 16 printable characters "
+            "with no surrounding whitespace"
         )
+    return raw
+
+
+def _required_technical_parameter_environment_value(
+    environment: Mapping[str, str],
+    key: str,
+    *,
+    when: str,
+    aliases: tuple[str, ...] = (),
+) -> str:
+    resolved = _technical_parameter_environment_raw(environment, key, aliases)
+    if resolved is not None:
+        return resolved[1].strip()
+    raise RuntimeError(f"{key} is required when {when}")
+
+
+def _parse_required_technical_parameter_float_environment_value(
+    environment: Mapping[str, str],
+    key: str,
+    *,
+    when: str,
+    minimum: float,
+    aliases: tuple[str, ...] = (),
+) -> float:
+    raw = _required_technical_parameter_environment_value(
+        environment,
+        key,
+        when=when,
+        aliases=aliases,
+    )
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{key} must be a number") from exc
+    if value < minimum:
+        raise RuntimeError(f"{key} must be at least {minimum:g}")
+    return value
 
 
 def _validate_remote_technical_parameter_provider_config(
@@ -402,41 +457,58 @@ def _validate_remote_technical_parameter_provider_config(
     environment: Mapping[str, str],
     kind: str,
 ) -> TechnicalParameterDeploymentConfig:
-    when = f"BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND={kind}"
-    endpoint = _required_environment_value(
+    when = f"{_TECHNICAL_PARAMETER_PROVIDER_KIND_KEY}={kind}"
+    endpoint = _required_technical_parameter_environment_value(
         environment,
-        "BID_AGENT_TECHNICAL_PARAMETER_ENDPOINT",
+        "BID_AGENT_TECHNICAL_ENDPOINT",
         when=when,
+        aliases=("BID_AGENT_TECHNICAL_PARAMETER_ENDPOINT",),
     )
-    model_name = _required_environment_value(
+    model_name = _required_technical_parameter_environment_value(
         environment,
-        "BID_AGENT_TECHNICAL_PARAMETER_MODEL_NAME",
+        "BID_AGENT_TECHNICAL_MODEL_NAME",
         when=when,
+        aliases=("BID_AGENT_TECHNICAL_PARAMETER_MODEL_NAME",),
     )
-    _required_environment_value(
+    tenant_id = _required_technical_parameter_environment_value(
         environment,
-        "BID_AGENT_TECHNICAL_PARAMETER_TENANT_ID",
+        "BID_AGENT_TECHNICAL_TENANT_ID",
         when=when,
+        aliases=("BID_AGENT_TECHNICAL_PARAMETER_TENANT_ID",),
     )
-    _validate_technical_parameter_secret(
+    auth_token = _validate_technical_parameter_secret(
         environment,
-        "BID_AGENT_TECHNICAL_PARAMETER_AUTH_TOKEN",
+        "BID_AGENT_TECHNICAL_AUTH_TOKEN",
         when=when,
+        aliases=("BID_AGENT_TECHNICAL_PARAMETER_AUTH_TOKEN",),
     )
-    _validate_technical_parameter_secret(
+    vendor_key = _validate_technical_parameter_secret(
         environment,
-        "BID_AGENT_TECHNICAL_PARAMETER_VENDOR_KEY",
+        "BID_AGENT_TECHNICAL_VENDOR_KEY",
         when=when,
+        aliases=("BID_AGENT_TECHNICAL_PARAMETER_VENDOR_KEY",),
     )
-    _parse_required_float_environment_value(
+    timeout_seconds = _parse_required_technical_parameter_float_environment_value(
         environment,
-        "BID_AGENT_TECHNICAL_PARAMETER_TIMEOUT_SECONDS",
+        "BID_AGENT_TECHNICAL_TIMEOUT_SECONDS",
         when=when,
         minimum=0.001,
+        aliases=("BID_AGENT_TECHNICAL_PARAMETER_TIMEOUT_SECONDS",),
+    )
+    provider = HttpTechnicalParameterLLMProvider(
+        HttpTechnicalParameterLLMProviderConfig(
+            endpoint=endpoint,
+            model_name=model_name,
+            tenant_id=tenant_id,
+            auth_token=auth_token,
+            vendor_key=vendor_key,
+            timeout_seconds=timeout_seconds,
+        )
     )
     return TechnicalParameterDeploymentConfig(
         kind=kind,
-        provider_name=model_name,
+        provider=provider,
+        provider_name=provider.provider_name,
         endpoint=endpoint,
         remote_kind=kind,
     )
@@ -939,9 +1011,7 @@ def _build_runtime_security_config(
     if technical_parameter_config is not None and technical_parameter_config.enabled:
         technical_parameter_endpoint = technical_parameter_config.endpoint
         if technical_parameter_endpoint is None:
-            raise RuntimeError(
-                "BID_AGENT_TECHNICAL_PARAMETER_ENDPOINT is required for technical providers"
-            )
+            raise RuntimeError("BID_AGENT_TECHNICAL_ENDPOINT is required for technical providers")
         providers.append(
             ProviderEndpointConfig(
                 kind=ProviderKind.LLM,
@@ -950,7 +1020,7 @@ def _build_runtime_security_config(
                 deployment_scope=(
                     DeploymentScope.PRIVATE
                     if mode is DeploymentMode.PRIVATE
-                    or technical_parameter_config.provider is not None
+                    or technical_parameter_config.remote_kind is None
                     else DeploymentScope.PUBLIC
                 ),
                 data_retention=DataRetention.NONE,
@@ -1161,7 +1231,9 @@ def _build_technical_parameter_llm_provider(
     mode: DeploymentMode,
     environment: Mapping[str, str],
 ) -> TechnicalParameterDeploymentConfig:
-    raw_kind = environment.get("BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND")
+    raw_kind = environment.get(_TECHNICAL_PARAMETER_PROVIDER_KIND_KEY) or environment.get(
+        _LEGACY_TECHNICAL_PARAMETER_PROVIDER_KIND_KEY
+    )
     if raw_kind is None or not raw_kind.strip():
         return TechnicalParameterDeploymentConfig(kind="disabled")
 
@@ -1170,18 +1242,18 @@ def _build_technical_parameter_llm_provider(
         if _local_technical_parameter_provider_allowed(mode=mode, environment=environment):
             return TechnicalParameterDeploymentConfig(kind=kind)
         raise RuntimeError(
-            f"BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND={kind} is not allowed in PRIVATE "
+            f"{_TECHNICAL_PARAMETER_PROVIDER_KIND_KEY}={kind} is not allowed in PRIVATE "
             "or production deployments"
         )
     if kind in _LOCAL_TECHNICAL_PARAMETER_PROVIDER_KINDS:
         if not _local_technical_parameter_provider_allowed(mode=mode, environment=environment):
             if mode is DeploymentMode.PRIVATE:
                 raise RuntimeError(
-                    f"BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND={kind} is not allowed "
+                    f"{_TECHNICAL_PARAMETER_PROVIDER_KIND_KEY}={kind} is not allowed "
                     "in PRIVATE mode"
                 )
             raise RuntimeError(
-                f"BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND={kind} is not allowed "
+                f"{_TECHNICAL_PARAMETER_PROVIDER_KIND_KEY}={kind} is not allowed "
                 "in production deployments"
             )
         provider = build_technical_parameter_llm_provider_from_environment(environment=environment)
@@ -1199,19 +1271,9 @@ def _build_technical_parameter_llm_provider(
             kind=kind,
         )
     raise RuntimeError(
-        "BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND must be none, disabled, fake, local, "
+        f"{_TECHNICAL_PARAMETER_PROVIDER_KIND_KEY} must be none, disabled, fake, local, "
         "heuristic, http, or vendor"
     )
-
-
-def _raise_if_remote_technical_parameter_provider_unsupported(
-    config: TechnicalParameterDeploymentConfig,
-) -> None:
-    if config.remote_kind is not None:
-        raise RuntimeError(
-            "BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND="
-            f"{config.remote_kind} is not supported by this build"
-        )
 
 
 def create_deployment_app(
@@ -1254,7 +1316,6 @@ def create_deployment_app(
     )
     validation = validate_startup_security(runtime_security_config)
     validation.raise_if_denied()
-    _raise_if_remote_technical_parameter_provider_unsupported(technical_parameter_config)
     _raise_if_remote_trace_provider_unsupported(trace_config)
     resolve_data_root(resolved_data_dir).mkdir(parents=True, exist_ok=True)
     retrieval_services = _build_retrieval_deployment_services(
@@ -1307,6 +1368,9 @@ def create_deployment_app(
             data_dir=resolved_data_dir,
             runtime_security_config=runtime_security_config,
             technical_parameter_llm_provider=technical_parameter_config.provider,
+            private_technical_parameter_llm_provider=(
+                technical_parameter_config.provider if mode is DeploymentMode.PRIVATE else None
+            ),
             model_name=technical_parameter_config.provider.provider_name,
         )
     )

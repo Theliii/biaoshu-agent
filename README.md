@@ -40,8 +40,8 @@
   - OCR task 的 lease claim / takeover / fencing 和 DB-backed polling worker
 - `providers/`
   - LLM 抽象和 Fake Provider
-  - 确定性离线需求抽取 Provider
-  - 确定性离线技术参数抽取 Provider
+  - 评分、需求和技术参数的确定性离线 Provider 与远端 HTTP Adapter
+  - Embedding、VectorStore、Trace 和对象存储 Provider 适配器
   - 本地文档解析 Provider
   - OCR HTTP Adapter 和 Fake Provider
   - 测试用 Fake Parser
@@ -176,7 +176,9 @@ cp .env.example .env
 - 启动模式：`BID_AGENT_DEPLOYMENT_MODE=PUBLIC_DEMO|PRIVATE`
 - 数据目录：`BID_AGENT_DATA_DIR=.bid-agent-data`
 - OCR：`BID_AGENT_OCR_PROVIDER_KIND=fake|http`，`http` 还需要 endpoint、provider name、version、model 和 timeout
-- 分析 Provider：`BID_AGENT_SCORING_PROVIDER_KIND`、`BID_AGENT_REQUIREMENT_PROVIDER_KIND`、`BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND`
+- 分析 Provider：`BID_AGENT_SCORING_PROVIDER_KIND`、`BID_AGENT_REQUIREMENT_PROVIDER_KIND`、`BID_AGENT_TECHNICAL_PROVIDER_KIND`（兼容旧的 `BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND`）
+- 检索：`BID_AGENT_VECTOR_STORE_KIND`、`BID_AGENT_VECTOR_DIMENSION`
+- Trace：`BID_AGENT_TRACE_PROVIDER_KIND`
 - 认证：`BID_AGENT_AUTH_MODE`、`BID_AGENT_AUTH_IDENTITIES`、`BID_AGENT_OIDC_*`
 - 导出审批：`BID_AGENT_EXPORT_APPROVAL_TOKEN`
 - 制品存储：`BID_AGENT_ARTIFACT_STORAGE=local|s3` 和 `BID_AGENT_S3_*`
@@ -195,11 +197,11 @@ uvicorn api.main:app --reload
 
 ```bash
 export BID_AGENT_REQUIREMENT_PROVIDER_KIND=fake
-export BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND=fake
+export BID_AGENT_TECHNICAL_PROVIDER_KIND=fake
 uvicorn api.main:app --reload
 ```
 
-未设置对应变量时，需求抽取、技术参数抽取和矩阵相关路由返回统一的结构化 503（`REQUIREMENT_SERVICE_UNAVAILABLE` / `TECHNICAL_PARAMETER_SERVICE_UNAVAILABLE` / `RESPONSE_MATRIX_SERVICE_UNAVAILABLE`），不会出现 None service、未捕获异常或 traceback 泄漏。AnalysisRun 会复用这些服务；如果某个子阶段缺少 Provider/Service，父运行只持久化安全的阶段失败码和失败文案。取值只允许 `fake`、`none` 或不设置；`http` / `vendor` 目前会在启动期直接失败，`PRIVATE` 模式下 `fake` 会被 `api.launch` 拒绝。
+未设置对应变量时，需求抽取、技术参数抽取和矩阵相关路由返回统一的结构化 503（`REQUIREMENT_SERVICE_UNAVAILABLE` / `TECHNICAL_PARAMETER_SERVICE_UNAVAILABLE` / `RESPONSE_MATRIX_SERVICE_UNAVAILABLE`），不会出现 None service、未捕获异常或 traceback 泄漏。AnalysisRun 会复用这些服务；如果某个子阶段缺少 Provider/Service，父运行只持久化安全的阶段失败码和失败文案。取值只允许 `fake`、`none` 或不设置；`http` / `vendor` 这类部署型配置请走 `api.launch:create_deployment_app`，`api.main:app` 本地入口不会装配它们，`PRIVATE` 模式下 `fake` 会被 `api.launch` 拒绝。
 
 如果要启动更完整的部署配置，并让 OCR、评分、需求抽取和技术参数抽取都按环境变量装配，使用：
 
@@ -208,12 +210,12 @@ export BID_AGENT_DEPLOYMENT_MODE=PUBLIC_DEMO
 export BID_AGENT_OCR_PROVIDER_KIND=fake
 export BID_AGENT_REQUIREMENT_PROVIDER_KIND=fake
 export BID_AGENT_SCORING_PROVIDER_KIND=fake
-export BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND=fake
+export BID_AGENT_TECHNICAL_PROVIDER_KIND=fake
 export BID_AGENT_DATA_DIR=.bid-agent-data
 uvicorn api.launch:create_deployment_app --factory --host 127.0.0.1 --port 8000
 ```
 
-`api.launch:create_deployment_app` 会执行启动期安全校验，并按环境变量装配 OCR、评分、需求、技术参数、认证、导出审批、制品存储和制品扫描。`BID_AGENT_ENVIRONMENT=production`、PRIVATE 模式或 S3 存储下不能使用未扫描制品的 noop 配置，通常需要配置 `BID_AGENT_ARTIFACT_SCANNER=clamav`。
+`api.launch:create_deployment_app` 会执行启动期安全校验，并按环境变量装配 OCR、评分、需求、技术参数、Embedding、VectorStore、Trace、认证、导出审批、制品存储和制品扫描。`BID_AGENT_ENVIRONMENT=production`、PRIVATE 模式或 S3 存储下不能使用未扫描制品的 noop 配置，通常需要配置 `BID_AGENT_ARTIFACT_SCANNER=clamav`。
 
 ### 启动前端工作台
 
@@ -340,7 +342,7 @@ curl -X POST http://127.0.0.1:8000/v1/projects/{project_id}/search \
   -d '{"query":"评分办法","top_k":10}'
 ```
 
-当前 HTTP 路径只暴露基于已解析 blocks 的项目级关键词检索。向量检索和混合检索的服务编排存在于应用层，但 HTTP 最小闭环不配置真实 Embedding 或 VectorStore。
+当前 HTTP 路径只暴露基于已解析 blocks 的项目级关键词检索。向量检索和混合检索需要通过 `api.launch:create_deployment_app` 并配置 `BID_AGENT_VECTOR_STORE_KIND` 和 `BID_AGENT_VECTOR_DIMENSION`；`api.main:app` 本地闭环不会装配真实 Embedding 或 VectorStore。
 
 ### OCR Provider
 
@@ -359,7 +361,7 @@ OCR 执行日志只记录 `task_id`、`project_id`、`provider`、`attempt`、`d
 
 ### 评分运行
 
-评分 HTTP 接口复用 `DocumentApi.extract_scoring(...)` 和 `DocumentApi.get_scoring_result(...)`，并要求应用已注入 `ScoringExtractionService`。默认 `api.main:app` 不配置评分 provider，因此这些路由会返回结构化 503；要在本地跑通评分示例，请使用上面的 `api.launch:create_deployment_app` 启动方式并显式设置 `BID_AGENT_SCORING_PROVIDER_KIND=fake` 或接入真实 provider。
+评分 HTTP 接口复用 `DocumentApi.extract_scoring(...)` 和 `DocumentApi.get_scoring_result(...)`，并要求应用已注入 `ScoringExtractionService`。默认 `api.main:app` 不配置评分 provider，因此这些路由会返回结构化 503；要在本地跑通评分示例，请使用上面的 `api.launch:create_deployment_app` 启动方式并显式设置 `BID_AGENT_SCORING_PROVIDER_KIND=fake` 或接入真实 provider。远端 `http` / `vendor` 配置也只在部署入口装配。
 
 创建评分运行：
 
@@ -380,7 +382,7 @@ curl "http://127.0.0.1:8000/v1/scoring-runs/{run_id}?project_id={project_id}"
 
 ### 技术参数抽取
 
-技术参数抽取要求已装配 technical parameter provider（见上文 `BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND`）。请求体只能选择已解析文档和执行预算，不能传 provider、model、prompt version、data level 或 network policy。
+技术参数抽取要求已装配 technical parameter provider（见上文 `BID_AGENT_TECHNICAL_PROVIDER_KIND`，兼容旧的 `BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND`）。请求体只能选择已解析文档和执行预算，不能传 provider、model、prompt version、data level 或 network policy。
 
 创建技术参数抽取运行：
 
@@ -402,7 +404,7 @@ curl "http://127.0.0.1:8000/v1/projects/{project_id}/technical-parameters"
 
 ### 需求项抽取、响应矩阵与人工审核
 
-需求抽取要求已装配 requirement provider（见上文 `BID_AGENT_REQUIREMENT_PROVIDER_KIND`）。请求体不能选择 model 或 prompt version，这些由启动期装配决定。
+需求抽取要求已装配 requirement provider（见上文 `BID_AGENT_REQUIREMENT_PROVIDER_KIND`）。请求体不能选择 model 或 prompt version，这些由启动期装配决定。评分、需求和技术参数的 `http` / `vendor` 配置只在 `api.launch:create_deployment_app` 中生效。
 
 创建需求抽取运行：
 
@@ -587,7 +589,7 @@ python -m cli.audit_retention
 
 ## 下一步推进
 
-- 真实 Provider 补齐：OCR、技术参数 LLM、Embedding、Reranker、ObjectStorage、VectorStore、Trace Provider 还需要补全，并把 PRIVATE / PUBLIC_DEMO 的启动装配做完整。
+- 真实 Provider 装配：OCR、评分、需求、技术参数、Embedding、Reranker、ObjectStorage、VectorStore、Trace Provider 的启动期校验和部署装配已经收口到 `api.launch:create_deployment_app`，后续主要是按环境继续补齐真实 endpoint、密钥和网络边界。
 - 核心分析闭环：需求项、评分项和技术参数已有最小链路，跨文档分析编排还没有形成完整链路。
 - 审核流程：ReviewAgent、真实审核人身份和可恢复 checkpoint 还需要补齐。
 - 导出能力：JSON、响应矩阵 XLSX 和审核报告 DOCX 已进入统一 ExportRun 模型；DOCX 是辅助分析报告，不是最终投标文件。

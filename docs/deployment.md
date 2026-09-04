@@ -216,9 +216,9 @@ uvicorn api.launch:create_deployment_app --factory --host 127.0.0.1 --port 8000
 
 技术参数抽取服务的注入边界是 `create_app(technical_parameter_service=...)`；`api/launch.py` 按模式装配它，路由层只拿到接口实例。
 
-- `BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND` 未设置：不构造 `TechnicalParameterExtractionService`，`POST /v1/projects/{id}/technical-parameter-runs` 继续返回结构化 503 `TECHNICAL_PARAMETER_SERVICE_UNAVAILABLE`。显式设置 `none` 或 `disabled` 只允许 `PUBLIC_DEMO` development/test；`PRIVATE` 或 production 会在启动期失败，不能把禁用配置当成生产技术参数抽取实现。
-- `BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND=fake`、`local` 或 `heuristic`：使用进程内的 `DeterministicTechnicalParameterLLMProvider`（`providers/technical_parameter_llm.py`），端点为 `local://deterministic-technical-parameter-llm`，无外部 LLM 依赖。它只解析 `TechnicalParameterAgent` 已经放进 prompt 的文档块和表格引用，输出仍经过结构化 schema、source ref 和 quote 校验；所有条目都带 `needs_review`，因为本地规则只能定位参数，不能替代技术符合性判断。这些本地 provider 只允许 `PUBLIC_DEMO` development/test，`PRIVATE` 或 production 启动失败。
-- `BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND=http` 或 `vendor`：部署入口先校验 `BID_AGENT_TECHNICAL_PARAMETER_ENDPOINT`、`BID_AGENT_TECHNICAL_PARAMETER_MODEL_NAME`、`BID_AGENT_TECHNICAL_PARAMETER_TENANT_ID`、`BID_AGENT_TECHNICAL_PARAMETER_AUTH_TOKEN`、`BID_AGENT_TECHNICAL_PARAMETER_VENDOR_KEY` 和 `BID_AGENT_TECHNICAL_PARAMETER_TIMEOUT_SECONDS`。缺项或非法 timeout/token/vendor key 会稳定失败且不回显 secret；配置完整后仍失败为当前 build 不支持，因为仓库还没有真实 technical parameter LLM adapter。其他取值同样在启动时失败。
+- `BID_AGENT_TECHNICAL_PROVIDER_KIND` 未设置：不构造 `TechnicalParameterExtractionService`，`POST /v1/projects/{id}/technical-parameter-runs` 继续返回结构化 503 `TECHNICAL_PARAMETER_SERVICE_UNAVAILABLE`。显式设置 `none` 或 `disabled` 只允许 `PUBLIC_DEMO` development/test；`PRIVATE` 或 production 会在启动期失败，不能把禁用配置当成生产技术参数抽取实现。
+- `BID_AGENT_TECHNICAL_PROVIDER_KIND=fake`、`local` 或 `heuristic`：使用进程内的 `DeterministicTechnicalParameterLLMProvider`（`providers/technical_parameter_llm.py`），端点为 `local://deterministic-technical-parameter-llm`，无外部 LLM 依赖。它只解析 `TechnicalParameterAgent` 已经放进 prompt 的文档块和表格引用，输出仍经过结构化 schema、source ref 和 quote 校验；所有条目都带 `needs_review`，因为本地规则只能定位参数，不能替代技术符合性判断。这些本地 provider 只允许 `PUBLIC_DEMO` development/test，`PRIVATE` 或 production 启动失败。
+- `BID_AGENT_TECHNICAL_PROVIDER_KIND=http` 或 `vendor`：部署入口先校验 `BID_AGENT_TECHNICAL_ENDPOINT`、`BID_AGENT_TECHNICAL_MODEL_NAME`、`BID_AGENT_TECHNICAL_TENANT_ID`、`BID_AGENT_TECHNICAL_AUTH_TOKEN`、`BID_AGENT_TECHNICAL_VENDOR_KEY` 和 `BID_AGENT_TECHNICAL_TIMEOUT_SECONDS`；旧的 `BID_AGENT_TECHNICAL_PARAMETER_*` 名称仍兼容。配置完整后由 `HttpTechnicalParameterLLMProvider` 调用仓库定义的稳定 HTTP 契约；缺项、非法 timeout/token/vendor key 或非法 endpoint 会稳定失败且不回显 secret。`PRIVATE` 和 production 都可以使用这条远端链路，前提是启动期安全校验通过。其他取值同样在启动时失败。
 - Provider 以 `ProviderKind.LLM`、`DataRetention.NONE`、`telemetry_enabled=False` 写入 `RuntimeSecurityConfig`，因此启动期与任务期安全校验都覆盖它。
 - HTTP 请求体只接受 `document_id`、`timeout_seconds` 和 `max_retries`；provider kind、backend、endpoint、model、prompt version、token、tenant 和 vendor key 都只能来自服务端启动配置。
 
@@ -227,7 +227,7 @@ uvicorn api.launch:create_deployment_app --factory --host 127.0.0.1 --port 8000
 ```bash
 export BID_AGENT_DEPLOYMENT_MODE=PUBLIC_DEMO
 export BID_AGENT_OCR_PROVIDER_KIND=fake
-export BID_AGENT_TECHNICAL_PARAMETER_PROVIDER_KIND=fake
+export BID_AGENT_TECHNICAL_PROVIDER_KIND=fake
 export BID_AGENT_DATA_DIR=.bid-agent-data
 uvicorn api.launch:create_deployment_app --factory --host 127.0.0.1 --port 8000
 ```
