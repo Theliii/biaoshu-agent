@@ -683,12 +683,18 @@ class AnalysisRunService:
                 child_run_ids.append(child_run.run_id)
             child_results.append(result)
         aggregation = _aggregate_scoring_results(child_results)
+        scoring_item_count = aggregation["source_item_count"]
+        canonical_scoring_item_count = aggregation["canonical_item_count"]
+        if not isinstance(scoring_item_count, int) or not isinstance(
+            canonical_scoring_item_count, int
+        ):
+            raise RuntimeError("invalid scoring aggregation result")
         return AnalysisRunStageRecord(
             stage=AnalysisRunStage.SCORING_EXTRACTION,
             status=AnalysisRunStageStatus.SUCCEEDED,
             scoring_run_ids=child_run_ids,
-            scoring_item_count=int(aggregation["source_item_count"]),
-            canonical_scoring_item_count=int(aggregation["canonical_item_count"]),
+            scoring_item_count=scoring_item_count,
+            canonical_scoring_item_count=canonical_scoring_item_count,
         )
 
     def _run_matrix_initialization_stage(
@@ -949,17 +955,18 @@ def _aggregate_scoring_results(
         key=lambda item: (
             str(item["normalized_text"]),
             str(item["category"]).casefold(),
-            int(item["score_value"]),
+            _score_value(item["score_value"]),
             str(item["canonical_item_id"]),
         )
     )
+    total_score = sum(_score_value(item["score_value"]) for item in canonical_items)
     return {
         "summary": {
             "source_run_count": len(source_run_ids),
             "source_item_count": source_item_count,
             "canonical_item_count": len(canonical_items),
             "source_document_count": len(source_document_ids),
-            "total_score": sum(int(item["score_value"]) for item in canonical_items),
+            "total_score": total_score,
         },
         "source_item_count": source_item_count,
         "canonical_item_count": len(canonical_items),

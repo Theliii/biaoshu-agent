@@ -202,17 +202,17 @@ class ResponseMatrixService:
             item = existing.get(_requirement_canonical_key(requirement))
             if item is None:
                 continue
-            requirement = requirements_by_id.get(item.requirement_id)
-            if requirement is None:
+            current_requirement = requirements_by_id.get(item.requirement_id)
+            if current_requirement is None:
                 continue
             associated_item = _associate_technical_parameter(
                 item=item,
-                requirement=requirement,
+                requirement=current_requirement,
                 technical_parameters=technical_parameters,
             )
             rule_results = list(
                 evaluate_response_rules(
-                    requirement=requirement,
+                    requirement=current_requirement,
                     item=associated_item,
                     context=context,
                 )
@@ -234,7 +234,7 @@ class ResponseMatrixService:
                 ),
                 expected_version=item.version,
             )
-            existing[_requirement_canonical_key(requirement)] = updated
+            existing[_requirement_canonical_key(current_requirement)] = updated
             results.append(updated)
         return results
 
