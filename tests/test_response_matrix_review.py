@@ -24,9 +24,12 @@ from application import (
     NetworkAllowlist,
     ProviderEndpointConfig,
     RuntimeSecurityConfig,
+    ScoringExtractionService,
     TechnicalParameterExtractionService,
 )
 from application.analysis_run_service import _build_request_fingerprint
+from application.requirement_service import REQUIREMENT_EXTRACTION_OPERATION
+from application.scoring_service import SCORING_EXTRACTION_OPERATION
 from domain import (
     DataLevel,
     DeploymentMode,
@@ -58,11 +61,17 @@ from domain.document import (
     DocumentFileType,
     DocumentRecord,
     DocumentStatus,
+    RequirementRunRecord,
+    RequirementRunStatus,
+    ScoringRunRecord,
+    ScoringRunStatus,
 )
 from infrastructure.document_repository import DocumentRepository
 from providers import (
+    DETERMINISTIC_SCORING_PROVIDER_ENDPOINT,
     DETERMINISTIC_TECHNICAL_PARAMETER_PROVIDER_ENDPOINT,
     DeterministicRequirementLLMProvider,
+    DeterministicScoringLLMProvider,
     DeterministicTechnicalParameterLLMProvider,
     FakeOCRProvider,
     ProviderRegistry,
@@ -522,10 +531,34 @@ def _technical_parameter_service(data_dir: Path) -> TechnicalParameterExtraction
     )
 
 
+def _scoring_service(data_dir: Path) -> ScoringExtractionService:
+    provider = DeterministicScoringLLMProvider()
+    return ScoringExtractionService(
+        document_repository=DocumentRepository(data_dir / "app.sqlite3"),
+        provider_registry=ProviderRegistry(public_llm=provider),
+        runtime_security_config=RuntimeSecurityConfig(
+            mode=DeploymentMode.PUBLIC_DEMO,
+            providers=(
+                ProviderEndpointConfig(
+                    kind=ProviderKind.LLM,
+                    name=provider.provider_name,
+                    endpoint=DETERMINISTIC_SCORING_PROVIDER_ENDPOINT,
+                    deployment_scope=DeploymentScope.PRIVATE,
+                    data_retention=DataRetention.NONE,
+                    telemetry_enabled=False,
+                ),
+            ),
+            private_allowlist=NetworkAllowlist(),
+            environment={},
+        ),
+    )
+
+
 def _app(
     data_dir: Path,
     *,
     with_requirement_provider: bool = True,
+    with_scoring_provider: bool = False,
     with_technical_parameter_provider: bool = False,
 ) -> FastAPI:
     provider = DeterministicRequirementLLMProvider() if with_requirement_provider else None
@@ -545,6 +578,7 @@ def _app(
         technical_parameter_service=(
             _technical_parameter_service(data_dir) if with_technical_parameter_provider else None
         ),
+        scoring_service=_scoring_service(data_dir) if with_scoring_provider else None,
     )
 
 
@@ -561,13 +595,20 @@ def _create_project(client: TestClient, *, name: str) -> str:
     return cast(str, _json(response)["project_id"])
 
 
-def _upload(client: TestClient, *, project_id: str, filename: str = "tender.docx") -> str:
+def _upload(
+    client: TestClient,
+    *,
+    project_id: str,
+    filename: str = "tender.docx",
+    paragraph: str = TENDER_PARAGRAPH,
+    rows: list[list[str]] | None = None,
+) -> str:
     response = client.post(
         f"/v1/projects/{project_id}/documents",
         files={
             "file": (
                 filename,
-                _simple_docx(TENDER_PARAGRAPH, TENDER_ROWS),
+                _simple_docx(paragraph, TENDER_ROWS if rows is None else rows),
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             )
         },
@@ -628,14 +669,24 @@ def _technical_requirement_item(
 
 
 def test_analysis_run_orchestrates_extraction_matrix_and_validation(tmp_path: Path) -> None:
-    client = TestClient(_app(tmp_path / "data", with_technical_parameter_provider=True))
+    client = TestClient(
+        _app(
+            tmp_path / "data",
+            with_scoring_provider=True,
+            with_technical_parameter_provider=True,
+        )
+    )
     project_id = _create_project(client, name="Analysis")
-    document_id = _upload(client, project_id=project_id)
+    document_id = _upload(
+        client,
+        project_id=project_id,
+        paragraph=f"{TENDER_PARAGRAPH}\n评分项：开放接口能力 20 分，需提供接口清单。",
+    )
     _parse(client, document_id=document_id)
 
     response = client.post(
         f"/v1/projects/{project_id}/analysis-runs",
-        json={"document_id": document_id, "max_retries": 0},
+        json={"max_retries": 0},
         headers={"Idempotency-Key": "analysis-success"},
     )
 
@@ -644,8 +695,10 @@ def test_analysis_run_orchestrates_extraction_matrix_and_validation(tmp_path: Pa
     assert run["project_id"] == project_id
     assert run["document_id"] == document_id
     assert run["status"] == "completed"
+    assert run["result_json"]["document_count"] == 1
     assert [stage["stage"] for stage in run["stages"]] == [
         "REQUIREMENT_EXTRACTION",
+        "SCORING_EXTRACTION",
         "TECHNICAL_PARAMETER_EXTRACTION",
         "RESPONSE_MATRIX_INITIALIZATION",
         "VALIDATION",
@@ -653,6 +706,11 @@ def test_analysis_run_orchestrates_extraction_matrix_and_validation(tmp_path: Pa
     assert {stage["status"] for stage in run["stages"]} == {"SUCCEEDED"}
     result = run["result_json"]
     assert result["requirement_run_id"]
+    assert len(result["scoring_run_ids"]) == 1
+    assert result["scoring_item_count"] >= 1
+    assert result["canonical_scoring_item_count"] == len(result["canonical_scoring_items"])
+    assert result["scoring_summary"]["source_run_count"] == 1
+    assert result["scoring_summary"]["source_document_count"] == 1
     assert result["technical_parameter_run_id"]
     assert result["matrix_item_count"] >= 1
     assert result["validation_item_count"] == result["matrix_item_count"]
@@ -669,37 +727,130 @@ def test_analysis_run_orchestrates_extraction_matrix_and_validation(tmp_path: Pa
     assert _json(fetched)["analysis_run"]["run_id"] == run["run_id"]
 
 
+def test_analysis_run_defaults_to_parsed_documents_and_deduplicates_matrix(
+    tmp_path: Path,
+) -> None:
+    client = TestClient(
+        _app(
+            tmp_path / "data",
+            with_scoring_provider=True,
+            with_technical_parameter_provider=True,
+        )
+    )
+    project_id = _create_project(client, name="Analysis project scope")
+
+    scored_paragraph = f"{TENDER_PARAGRAPH}\n评分项：开放接口能力 20 分，需提供接口清单。"
+    primary_document_id = _upload(
+        client,
+        project_id=project_id,
+        filename="primary.docx",
+        paragraph=scored_paragraph,
+    )
+    _parse(client, document_id=primary_document_id)
+
+    duplicate_document_id = _upload(
+        client,
+        project_id=project_id,
+        filename="duplicate.docx",
+        paragraph="投标人必须提供有效的营业执照。系统响应时间应 不高于 2 秒。\n"
+        "评分项：开放接口能力 20 分，需提供接口清单。",
+    )
+    _parse(client, document_id=duplicate_document_id)
+
+    unparsed_document_id = _upload(
+        client,
+        project_id=project_id,
+        filename="attachment.docx",
+        paragraph="附录：系统响应时间应不高于2秒。",
+    )
+
+    response = client.post(
+        f"/v1/projects/{project_id}/analysis-runs",
+        json={"max_retries": 0},
+        headers={"Idempotency-Key": "analysis-project-scope"},
+    )
+
+    assert response.status_code == 200, _json(response)
+    run = _json(response)["analysis_run"]
+    assert run["status"] == "completed"
+    assert run["result_json"]["document_count"] == 2
+    assert run["result_json"]["document_ids"] == sorted(
+        [primary_document_id, duplicate_document_id]
+    )
+    requirements = _json(client.get(f"/v1/projects/{project_id}/requirements"))
+    parameters = _json(client.get(f"/v1/projects/{project_id}/technical-parameters"))
+    matrix = _json(client.get(f"/v1/projects/{project_id}/response-matrix"))
+    assert requirements["total"] > matrix["total"]
+    assert parameters["total"] == 1
+    result = run["result_json"]
+    assert len(result["scoring_run_ids"]) == 2
+    assert result["scoring_item_count"] > result["canonical_scoring_item_count"]
+    assert result["canonical_scoring_item_count"] == len(result["canonical_scoring_items"])
+    assert result["scoring_summary"]["source_run_count"] == 2
+    assert result["scoring_summary"]["source_document_count"] == 2
+    assert result["scoring_summary"]["total_score"] == sum(
+        item["score_value"] for item in result["canonical_scoring_items"]
+    )
+    assert all(
+        sorted(item["source_document_ids"]) == item["source_document_ids"]
+        for item in result["canonical_scoring_items"]
+    )
+    assert matrix["total"] == run["result_json"]["matrix_item_count"]
+    assert run["result_json"]["validation_item_count"] == matrix["total"]
+    assert unparsed_document_id not in run["result_json"]["document_ids"]
+
+
 def test_analysis_run_idempotency_replays_and_rejects_conflicts(tmp_path: Path) -> None:
-    client = TestClient(_app(tmp_path / "data", with_technical_parameter_provider=True))
+    client = TestClient(
+        _app(
+            tmp_path / "data",
+            with_scoring_provider=True,
+            with_technical_parameter_provider=True,
+        )
+    )
     project_id = _create_project(client, name="Analysis idempotency")
     document_id = _upload(client, project_id=project_id)
     _parse(client, document_id=document_id)
 
     first = client.post(
         f"/v1/projects/{project_id}/analysis-runs",
-        json={"document_id": document_id, "max_retries": 0},
+        json={"max_retries": 0},
         headers={"Idempotency-Key": "analysis-idempotent"},
     )
     second = client.post(
         f"/v1/projects/{project_id}/analysis-runs",
-        json={"document_id": document_id, "max_retries": 0},
+        json={"max_retries": 0},
         headers={"Idempotency-Key": "analysis-idempotent", "x-request-id": "different-request"},
     )
     conflict = client.post(
         f"/v1/projects/{project_id}/analysis-runs",
-        json={"document_id": document_id, "max_retries": 1},
+        json={"max_retries": 1},
         headers={"Idempotency-Key": "analysis-idempotent"},
     )
 
     assert first.status_code == 200, _json(first)
     assert second.status_code == 200, _json(second)
-    assert _json(second)["analysis_run"]["run_id"] == _json(first)["analysis_run"]["run_id"]
+    first_run = _json(first)["analysis_run"]
+    second_run = _json(second)["analysis_run"]
+    assert second_run["run_id"] == first_run["run_id"]
+    assert (
+        second_run["result_json"]["scoring_run_ids"] == first_run["result_json"]["scoring_run_ids"]
+    )
+    bundle = cast(Any, client.app).state.bundle
+    scoring_runs = bundle.document_repository.list_scoring_runs(project_id=project_id)
+    assert len(scoring_runs) == 1
     assert conflict.status_code == 409, _json(conflict)
     assert _json(conflict)["code"] == "IDEMPOTENCY_KEY_CONFLICT"
 
 
 def test_analysis_run_get_is_project_scoped(tmp_path: Path) -> None:
-    client = TestClient(_app(tmp_path / "data", with_technical_parameter_provider=True))
+    client = TestClient(
+        _app(
+            tmp_path / "data",
+            with_scoring_provider=True,
+            with_technical_parameter_provider=True,
+        )
+    )
     owner_project_id = _create_project(client, name="Analysis owner")
     other_project_id = _create_project(client, name="Analysis other")
     document_id = _upload(client, project_id=owner_project_id)
@@ -718,26 +869,31 @@ def test_analysis_run_get_is_project_scoped(tmp_path: Path) -> None:
 
 
 def test_analysis_run_persists_structured_missing_provider_failure(tmp_path: Path) -> None:
-    client = TestClient(_app(tmp_path / "data", with_technical_parameter_provider=False))
+    client = TestClient(
+        _app(
+            tmp_path / "data",
+            with_scoring_provider=False,
+            with_technical_parameter_provider=True,
+        )
+    )
     project_id = _create_project(client, name="Analysis missing provider")
     document_id = _upload(client, project_id=project_id)
     _parse(client, document_id=document_id)
 
     response = client.post(
         f"/v1/projects/{project_id}/analysis-runs",
-        json={"document_id": document_id},
+        json={},
     )
 
     assert response.status_code == 200, _json(response)
     run = _json(response)["analysis_run"]
     assert run["status"] == "failed"
-    assert run["error_code"] == "technical_parameter_service_unavailable"
+    assert run["error_code"] == "scoring_service_unavailable"
     stages = {stage["stage"]: stage for stage in run["stages"]}
     assert stages["REQUIREMENT_EXTRACTION"]["status"] == "SUCCEEDED"
-    assert stages["TECHNICAL_PARAMETER_EXTRACTION"]["status"] == "FAILED"
-    assert stages["TECHNICAL_PARAMETER_EXTRACTION"]["error_code"] == (
-        "technical_parameter_service_unavailable"
-    )
+    assert stages["SCORING_EXTRACTION"]["status"] == "FAILED"
+    assert stages["SCORING_EXTRACTION"]["error_code"] == "scoring_service_unavailable"
+    assert stages["TECHNICAL_PARAMETER_EXTRACTION"]["status"] == "SKIPPED"
     assert stages["RESPONSE_MATRIX_INITIALIZATION"]["status"] == "SKIPPED"
     assert stages["VALIDATION"]["status"] == "SKIPPED"
     persisted = json.dumps(run, ensure_ascii=False)
@@ -747,7 +903,13 @@ def test_analysis_run_persists_structured_missing_provider_failure(tmp_path: Pat
 
 
 def test_analysis_run_rejects_unparsed_documents_as_stage_failure(tmp_path: Path) -> None:
-    client = TestClient(_app(tmp_path / "data", with_technical_parameter_provider=True))
+    client = TestClient(
+        _app(
+            tmp_path / "data",
+            with_scoring_provider=True,
+            with_technical_parameter_provider=True,
+        )
+    )
     project_id = _create_project(client, name="Analysis unparsed")
     document_id = _upload(client, project_id=project_id)
 
@@ -763,6 +925,7 @@ def test_analysis_run_rejects_unparsed_documents_as_stage_failure(tmp_path: Path
     stages = {stage["stage"]: stage for stage in run["stages"]}
     assert stages["REQUIREMENT_EXTRACTION"]["status"] == "FAILED"
     assert stages["REQUIREMENT_EXTRACTION"]["error_code"] == "document_parse_required"
+    assert stages["SCORING_EXTRACTION"]["status"] == "SKIPPED"
     assert stages["TECHNICAL_PARAMETER_EXTRACTION"]["status"] == "SKIPPED"
     assert stages["RESPONSE_MATRIX_INITIALIZATION"]["status"] == "SKIPPED"
     assert stages["VALIDATION"]["status"] == "SKIPPED"
@@ -801,6 +964,7 @@ def test_analysis_run_marks_exhausted_recovery_without_running_stages(
     request_fingerprint = _build_request_fingerprint(
         project_id=project_id,
         document_id=document_id,
+        selected_document_ids=(document_id,),
         execution_context=context,
         timeout_seconds=1.0,
         max_retries=0,
@@ -809,6 +973,7 @@ def test_analysis_run_marks_exhausted_recovery_without_running_stages(
         AnalysisRunStageRecord(stage=stage, status=AnalysisRunStageStatus.PENDING)
         for stage in (
             AnalysisRunStage.REQUIREMENT_EXTRACTION,
+            AnalysisRunStage.SCORING_EXTRACTION,
             AnalysisRunStage.TECHNICAL_PARAMETER_EXTRACTION,
             AnalysisRunStage.RESPONSE_MATRIX_INITIALIZATION,
             AnalysisRunStage.VALIDATION,
@@ -837,6 +1002,7 @@ def test_analysis_run_marks_exhausted_recovery_without_running_stages(
     service = AnalysisRunService(
         document_repository=repository,
         requirement_service=None,
+        scoring_service=None,
         technical_parameter_service=None,
         response_matrix_service=None,
         max_attempts=1,
@@ -856,14 +1022,28 @@ def test_analysis_run_marks_exhausted_recovery_without_running_stages(
     assert recovered.error_code == ANALYSIS_RECOVERY_EXHAUSTED_ERROR_CODE
     assert recovered.error_message == ANALYSIS_RECOVERY_EXHAUSTED_MESSAGE
     assert recovered.result_json == {
+        "document_ids": [document_id],
+        "document_count": 1,
         "requirement_run_id": None,
         "technical_parameter_run_id": None,
+        "scoring_run_ids": [],
+        "scoring_item_count": None,
+        "canonical_scoring_item_count": None,
+        "scoring_summary": {
+            "source_run_count": 0,
+            "source_item_count": 0,
+            "canonical_item_count": 0,
+            "source_document_count": 0,
+            "total_score": 0,
+        },
+        "canonical_scoring_items": [],
         "matrix_item_count": None,
         "validation_item_count": None,
     }
     assert recovered.stages[0].status is AnalysisRunStageStatus.FAILED
     assert recovered.stages[0].error_code == ANALYSIS_RECOVERY_EXHAUSTED_ERROR_CODE
     assert [stage.status for stage in recovered.stages[1:]] == [
+        AnalysisRunStageStatus.SKIPPED,
         AnalysisRunStageStatus.SKIPPED,
         AnalysisRunStageStatus.SKIPPED,
         AnalysisRunStageStatus.SKIPPED,
@@ -876,6 +1056,170 @@ class _UnusedAnalysisDocumentApi:
 
     def extract_technical_parameters(self, **_kwargs: object) -> dict[str, object]:
         raise AssertionError("recovery exhaustion must not run technical parameter extraction")
+
+    def extract_scoring(self, **_kwargs: object) -> dict[str, object]:
+        raise AssertionError("recovery exhaustion must not run scoring extraction")
+
+
+def test_analysis_run_recovery_reuses_completed_scoring_children(tmp_path: Path) -> None:
+    repository = DocumentRepository(tmp_path / "db.sqlite3")
+    project_id = "project-retry"
+    document_id = "document-retry"
+    requirement_run_id = "requirementrun_retry"
+    scoring_run_id = "scoringrun_retry"
+    repository.insert_document_if_absent(
+        DocumentRecord(
+            document_id=document_id,
+            project_id=project_id,
+            filename="retry.docx",
+            mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            file_type=DocumentFileType.DOCX,
+            storage_path="documents/retry.docx",
+            checksum="analysis-retry-checksum",
+            size_bytes=10,
+            status=DocumentStatus.PARSED,
+            page_count=1,
+            parser_name="test-parser",
+            parser_version="v1",
+        )
+    )
+    repository.insert_requirement_run_if_absent(
+        RequirementRunRecord(
+            run_id=requirement_run_id,
+            project_id=project_id,
+            document_id=document_id,
+            operation_name=REQUIREMENT_EXTRACTION_OPERATION,
+            idempotency_key="analysis:analysisrun_retry:REQUIREMENT_EXTRACTION:document-retry",
+            request_fingerprint="requirement-fingerprint",
+            status=RequirementRunStatus.COMPLETED,
+            result_json={"requirements": []},
+        )
+    )
+    repository.insert_scoring_run_if_absent(
+        ScoringRunRecord(
+            run_id=scoring_run_id,
+            project_id=project_id,
+            document_id=document_id,
+            requirement_run_id=requirement_run_id,
+            operation_name=SCORING_EXTRACTION_OPERATION,
+            idempotency_key="analysis:analysisrun_retry:SCORING_EXTRACTION:document-retry",
+            request_fingerprint="scoring-fingerprint",
+            status=ScoringRunStatus.COMPLETED,
+            result_json={
+                "scoring_run_id": scoring_run_id,
+                "requirement_run_id": requirement_run_id,
+                "document_id": document_id,
+                "status": "ok",
+                "items": [
+                    {
+                        "item_name": "开放接口能力",
+                        "category": "uncategorized",
+                        "score_value": 20,
+                        "status": "valid",
+                        "explanation": "评分项：开放接口能力 20 分",
+                        "required_evidence": ["referenced tender text"],
+                        "source_refs": [
+                            {
+                                "document_id": document_id,
+                                "page_number": 1,
+                                "block_id": "block-1",
+                                "quote": "评分项：开放接口能力 20 分",
+                            }
+                        ],
+                    }
+                ],
+                "summary": {"item_count": 1, "total_score": 20},
+            },
+        )
+    )
+    decision = PolicyEngine().build_execution_context(
+        project_id=project_id,
+        request_id="request-retry",
+        data_level=DataLevel.PUBLIC,
+        requested_mode=DeploymentMode.PUBLIC_DEMO,
+    )
+    assert decision.value is not None
+    context = decision.value
+    request_fingerprint = _build_request_fingerprint(
+        project_id=project_id,
+        document_id=document_id,
+        selected_document_ids=(document_id,),
+        execution_context=context,
+        timeout_seconds=1.0,
+        max_retries=0,
+    )
+    stages = [
+        AnalysisRunStageRecord(
+            stage=AnalysisRunStage.REQUIREMENT_EXTRACTION,
+            status=AnalysisRunStageStatus.SUCCEEDED,
+            requirement_run_id=requirement_run_id,
+        ),
+        AnalysisRunStageRecord(
+            stage=AnalysisRunStage.SCORING_EXTRACTION,
+            status=AnalysisRunStageStatus.SUCCEEDED,
+            scoring_run_ids=[scoring_run_id],
+            scoring_item_count=1,
+            canonical_scoring_item_count=1,
+        ),
+        AnalysisRunStageRecord(
+            stage=AnalysisRunStage.TECHNICAL_PARAMETER_EXTRACTION,
+            status=AnalysisRunStageStatus.PENDING,
+        ),
+        AnalysisRunStageRecord(
+            stage=AnalysisRunStage.RESPONSE_MATRIX_INITIALIZATION,
+            status=AnalysisRunStageStatus.PENDING,
+        ),
+        AnalysisRunStageRecord(
+            stage=AnalysisRunStage.VALIDATION,
+            status=AnalysisRunStageStatus.PENDING,
+        ),
+    ]
+    repository.insert_analysis_run_if_absent(
+        AnalysisRunRecord(
+            run_id="analysisrun_retry",
+            project_id=project_id,
+            document_id=document_id,
+            operation_name=ANALYSIS_RUN_OPERATION,
+            idempotency_key="analysis-retry",
+            request_fingerprint=request_fingerprint,
+            status=AnalysisRunStatus.PENDING,
+            stages=stages,
+        )
+    )
+    assert repository.claim_analysis_run(
+        project_id=project_id,
+        operation_name=ANALYSIS_RUN_OPERATION,
+        idempotency_key="analysis-retry",
+        request_fingerprint=request_fingerprint,
+        lease_owner="stale-worker",
+        lease_seconds=0,
+    )
+    service = AnalysisRunService(
+        document_repository=repository,
+        requirement_service=None,
+        scoring_service=None,
+        technical_parameter_service=None,
+        response_matrix_service=None,
+        max_attempts=2,
+    )
+
+    recovered = service.run_analysis(
+        document_api=_UnusedAnalysisDocumentApi(),
+        project_id=project_id,
+        document_id=document_id,
+        execution_context=context,
+        idempotency_key="analysis-retry",
+        timeout_seconds=1.0,
+        max_retries=0,
+    )
+
+    assert recovered.status is AnalysisRunStatus.FAILED
+    assert recovered.error_code == "technical_parameter_service_unavailable"
+    assert recovered.result_json is not None
+    assert recovered.result_json["scoring_run_ids"] == [scoring_run_id]
+    assert recovered.result_json["scoring_item_count"] == 1
+    assert recovered.result_json["canonical_scoring_item_count"] == 1
+    assert len(repository.list_scoring_runs(project_id=project_id)) == 1
 
 
 def test_full_http_chain_from_upload_to_approved_review(tmp_path: Path) -> None:

@@ -62,6 +62,7 @@ class AnalysisRunStatus(StrEnum):
 
 class AnalysisRunStage(StrEnum):
     REQUIREMENT_EXTRACTION = "REQUIREMENT_EXTRACTION"
+    SCORING_EXTRACTION = "SCORING_EXTRACTION"
     TECHNICAL_PARAMETER_EXTRACTION = "TECHNICAL_PARAMETER_EXTRACTION"
     RESPONSE_MATRIX_INITIALIZATION = "RESPONSE_MATRIX_INITIALIZATION"
     VALIDATION = "VALIDATION"
@@ -504,6 +505,9 @@ class AnalysisRunStageRecord(BaseModel):
     error_message: str | None = None
     requirement_run_id: str | None = None
     technical_parameter_run_id: str | None = None
+    scoring_run_ids: list[str] | None = None
+    scoring_item_count: int | None = Field(default=None, ge=0)
+    canonical_scoring_item_count: int | None = Field(default=None, ge=0)
     matrix_item_count: int | None = Field(default=None, ge=0)
     validation_item_count: int | None = Field(default=None, ge=0)
 

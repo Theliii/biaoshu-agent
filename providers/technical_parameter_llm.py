@@ -114,7 +114,9 @@ class HttpTechnicalParameterLLMProviderConfig:
         if not provider_name:
             raise ValueError("technical parameter provider name configuration is required")
         if not isfinite(self.timeout_seconds) or self.timeout_seconds <= 0:
-            raise ValueError("technical parameter timeout configuration must be positive and finite")
+            raise ValueError(
+                "technical parameter timeout configuration must be positive and finite"
+            )
         parsed = urlparse(endpoint)
         if parsed.scheme not in {"http", "https"}:
             raise ValueError("technical parameter endpoint scheme must be http or https")
@@ -187,13 +189,17 @@ class HttpTechnicalParameterLLMProvider:
         except urllib.error.HTTPError as exc:
             status = exc.code
             if status == 504:
-                raise ProviderTimeoutError("technical parameter provider request timed out") from exc
+                raise ProviderTimeoutError(
+                    "technical parameter provider request timed out"
+                ) from exc
             raise ProviderError("technical parameter provider request failed") from exc
         except TimeoutError as exc:
             raise ProviderTimeoutError("technical parameter provider request timed out") from exc
         except urllib.error.URLError as exc:
             if isinstance(exc.reason, TimeoutError):
-                raise ProviderTimeoutError("technical parameter provider request timed out") from exc
+                raise ProviderTimeoutError(
+                    "technical parameter provider request timed out"
+                ) from exc
             raise ProviderError("technical parameter provider network request failed") from exc
         if status < 200 or status >= 300:
             raise ProviderError("technical parameter provider request failed")

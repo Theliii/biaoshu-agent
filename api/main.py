@@ -141,6 +141,7 @@ from providers.fake import FakeOCRProvider
 from providers.interfaces import LLMProvider, OCRProvider, ProviderRegistry
 from providers.ocr_adapter import build_ocr_provider_from_environment
 from providers.requirement_llm import build_requirement_llm_provider_from_environment
+from providers.scoring_llm import build_scoring_llm_provider_from_environment
 from providers.technical_parameter_llm import (
     build_technical_parameter_llm_provider_from_environment,
 )
@@ -252,12 +253,12 @@ class AnalysisRunCreateRequest(BaseModel):
     """Body of a project analysis run request.
 
     Provider, model, prompt, mode and data-level choices are intentionally excluded.
-    The run only selects the parsed source document and the execution budget.
+    When ``document_id`` is omitted the run covers every parsed document in the project.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    document_id: str = Field(min_length=1)
+    document_id: str | None = Field(default=None, min_length=1)
     timeout_seconds: float = Field(default=30.0, gt=0, le=60.0)
     max_retries: int = Field(default=2, ge=0, le=3)
 
@@ -509,6 +510,7 @@ def create_app(
     analysis_run_service = AnalysisRunService(
         document_repository=document_repository,
         requirement_service=requirement_service,
+        scoring_service=scoring_service,
         technical_parameter_service=technical_parameter_service,
         response_matrix_service=response_matrix_service,
     )
@@ -1781,7 +1783,7 @@ def create_app(
     ) -> dict[str, object]:
         bundle = request.app.state.bundle
         _get_project_or_404(bundle=bundle, project_id=project_id)
-        items = bundle.document_repository.list_response_matrix_items(
+        items = _response_matrix_service(bundle).list_items(
             project_id=project_id,
             review_status=None if review_status is None else review_status.value,
         )
@@ -3060,6 +3062,29 @@ def build_technical_parameter_extraction_service(
     )
 
 
+def build_scoring_extraction_service(
+    *,
+    data_dir: Path | str | None,
+    runtime_security_config: RuntimeSecurityConfig,
+    scoring_llm_provider: LLMProvider | None,
+    private_scoring_llm_provider: LLMProvider | None = None,
+    model_name: str | None = None,
+) -> ScoringExtractionService | None:
+    if scoring_llm_provider is None:
+        return None
+    resolve_data_root(data_dir).mkdir(parents=True, exist_ok=True)
+    repository = DocumentRepository(resolve_database_path(data_dir))
+    return ScoringExtractionService(
+        document_repository=repository,
+        provider_registry=ProviderRegistry(
+            public_llm=scoring_llm_provider,
+            private_llm=private_scoring_llm_provider,
+        ),
+        runtime_security_config=runtime_security_config,
+        model_name=model_name or scoring_llm_provider.provider_name,
+    )
+
+
 def _local_dev_app() -> FastAPI:
     """Assemble the app used by ``uvicorn api.main:app`` for local development.
 
@@ -3069,10 +3094,15 @@ def _local_dev_app() -> FastAPI:
     requests with a configuration that was silently rejected.
     """
     requirement_llm_provider = build_requirement_llm_provider_from_environment()
+    scoring_llm_provider = build_scoring_llm_provider_from_environment()
     technical_parameter_llm_provider = build_technical_parameter_llm_provider_from_environment()
     providers: tuple[ProviderEndpointConfig, ...] = ()
     provider_configs: list[ProviderEndpointConfig] = []
-    for llm_provider in (requirement_llm_provider, technical_parameter_llm_provider):
+    for llm_provider in (
+        requirement_llm_provider,
+        scoring_llm_provider,
+        technical_parameter_llm_provider,
+    ):
         if llm_provider is not None:
             provider_configs.append(
                 ProviderEndpointConfig(
@@ -3102,6 +3132,12 @@ def _local_dev_app() -> FastAPI:
                 if requirement_llm_provider is None
                 else requirement_llm_provider.provider_name
             ),
+        ),
+        scoring_service=build_scoring_extraction_service(
+            data_dir=None,
+            runtime_security_config=runtime_security_config,
+            scoring_llm_provider=scoring_llm_provider,
+            private_scoring_llm_provider=scoring_llm_provider,
         ),
         technical_parameter_service=build_technical_parameter_extraction_service(
             data_dir=None,

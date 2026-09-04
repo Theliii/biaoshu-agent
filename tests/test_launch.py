@@ -866,7 +866,10 @@ def test_api_main_local_dev_app_ignores_deployment_factory_guard(
     reloaded = importlib.reload(api_main)
     bundle = cast(Any, reloaded.app.state.bundle)
     assert isinstance(bundle.ocr_provider, FakeOCRProvider)
-    assert bundle.scoring_service is None
+    assert isinstance(
+        bundle.scoring_service.provider_registry.public_llm,
+        DeterministicScoringLLMProvider,
+    )
     assert bundle.retrieval_mode == "keyword"
     assert bundle.vector_retrieval_service is None
     assert bundle.hybrid_retrieval_service is None

@@ -76,6 +76,21 @@ class EvidenceSelection:
 class ResponseMatrixService:
     repository: DocumentRepository
 
+    def list_items(
+        self,
+        *,
+        project_id: str,
+        review_status: str | None = None,
+        validation_status: str | None = None,
+    ) -> list[ResponseMatrixItem]:
+        items = self._canonical_matrix_items(project_id=project_id)
+        return [
+            item
+            for item in items
+            if (review_status is None or item.review_status.value == review_status)
+            and (validation_status is None or item.validation_status.value == validation_status)
+        ]
+
     def persist_extraction_result(
         self, *, project_id: str, run_id: str, document_id: str, result: dict[str, object]
     ) -> list[RequirementItemRecord]:
@@ -100,30 +115,29 @@ class ResponseMatrixService:
 
     def create_matrix(self, *, project_id: str) -> list[ResponseMatrixItem]:
         """Create a matrix row per requirement, leaving existing rows untouched."""
-        existing = {
-            item.requirement_id: item
-            for item in self.repository.list_response_matrix_items(project_id=project_id)
-        }
-        technical_parameters = self.repository.list_technical_parameter_items(project_id=project_id)
+        requirements = self._canonical_requirement_items(project_id=project_id)
+        existing = self._canonical_matrix_item_map(project_id=project_id)
+        technical_parameters = self._canonical_technical_parameter_items(project_id=project_id)
         result: list[ResponseMatrixItem] = []
-        for requirement in self.repository.list_requirement_items(project_id=project_id):
-            current = existing.get(requirement.requirement_id)
+        for requirement in requirements:
+            requirement_key = _requirement_canonical_key(requirement)
+            current = existing.get(requirement_key)
             if current is not None:
                 result.append(current)
                 continue
-            result.append(
-                self.repository.insert_response_matrix_item_if_absent(
-                    _associate_technical_parameter(
-                        item=ResponseMatrixItem(
-                            matrix_item_id=f"matrix_{uuid4().hex}",
-                            project_id=project_id,
-                            requirement_id=requirement.requirement_id,
-                        ),
-                        requirement=requirement,
-                        technical_parameters=technical_parameters,
-                    )
+            created = self.repository.insert_response_matrix_item_if_absent(
+                _associate_technical_parameter(
+                    item=ResponseMatrixItem(
+                        matrix_item_id=f"matrix_{uuid4().hex}",
+                        project_id=project_id,
+                        requirement_id=requirement.requirement_id,
+                    ),
+                    requirement=requirement,
+                    technical_parameters=technical_parameters,
                 )
             )
+            existing[requirement_key] = created
+            result.append(created)
         return result
 
     def get_item(self, *, project_id: str, matrix_item_id: str) -> ResponseMatrixItem:
@@ -170,12 +184,13 @@ class ResponseMatrixService:
         The write is skipped when the verdict is unchanged, so repeated validation is
         idempotent down to the optimistic-lock version.
         """
-        requirements = {
-            requirement.requirement_id: requirement
-            for requirement in self.repository.list_requirement_items(project_id=project_id)
+        requirements = self._canonical_requirement_items(project_id=project_id)
+        requirements_by_id = {
+            requirement.requirement_id: requirement for requirement in requirements
         }
-        technical_parameters = self.repository.list_technical_parameter_items(project_id=project_id)
+        technical_parameters = self._canonical_technical_parameter_items(project_id=project_id)
         technical_parameter_facts = _technical_parameter_facts(technical_parameters)
+        existing = self._canonical_matrix_item_map(project_id=project_id)
         active, deleted = self.repository.list_document_ids_by_status(project_id=project_id)
         context = RuleEvaluationContext(
             active_document_ids=active,
@@ -183,8 +198,11 @@ class ResponseMatrixService:
             technical_parameters=technical_parameter_facts,
         )
         results: list[ResponseMatrixItem] = []
-        for item in self.repository.list_response_matrix_items(project_id=project_id):
-            requirement = requirements.get(item.requirement_id)
+        for requirement in requirements:
+            item = existing.get(_requirement_canonical_key(requirement))
+            if item is None:
+                continue
+            requirement = requirements_by_id.get(item.requirement_id)
             if requirement is None:
                 continue
             associated_item = _associate_technical_parameter(
@@ -207,17 +225,17 @@ class ResponseMatrixService:
             ):
                 results.append(item)
                 continue
-            results.append(
-                self.repository.update_response_matrix_item(
-                    associated_item.model_copy(
-                        update={
-                            "rule_results": rule_results,
-                            "validation_status": status,
-                        }
-                    ),
-                    expected_version=item.version,
-                )
+            updated = self.repository.update_response_matrix_item(
+                associated_item.model_copy(
+                    update={
+                        "rule_results": rule_results,
+                        "validation_status": status,
+                    }
+                ),
+                expected_version=item.version,
             )
+            existing[_requirement_canonical_key(requirement)] = updated
+            results.append(updated)
         return results
 
     def validation_of(self, *, project_id: str, matrix_item_id: str) -> list[RuleResult]:
@@ -271,6 +289,71 @@ class ResponseMatrixService:
         self.get_item(project_id=project_id, matrix_item_id=matrix_item_id)
         return self.repository.list_response_matrix_reviews(
             project_id=project_id, matrix_item_id=matrix_item_id
+        )
+
+    def _canonical_matrix_items(self, *, project_id: str) -> list[ResponseMatrixItem]:
+        requirements = self._canonical_requirement_items(project_id=project_id)
+        requirements_by_id = {
+            requirement.requirement_id: requirement for requirement in requirements
+        }
+        technical_parameters = self._canonical_technical_parameter_items(project_id=project_id)
+        items_by_key = self._canonical_matrix_item_map(
+            project_id=project_id,
+            requirements_by_id=requirements_by_id,
+            technical_parameters=technical_parameters,
+        )
+        result: list[ResponseMatrixItem] = []
+        for requirement in requirements:
+            item = items_by_key.get(_requirement_canonical_key(requirement))
+            if item is not None:
+                result.append(item)
+        return result
+
+    def _canonical_matrix_item_map(
+        self,
+        *,
+        project_id: str,
+        requirements_by_id: dict[str, RequirementItemRecord] | None = None,
+        technical_parameters: Sequence[TechnicalParameterItemRecord] | None = None,
+    ) -> dict[tuple[str, ...], ResponseMatrixItem]:
+        requirements = (
+            requirements_by_id
+            if requirements_by_id is not None
+            else {
+                requirement.requirement_id: requirement
+                for requirement in self._canonical_requirement_items(project_id=project_id)
+            }
+        )
+        params = (
+            list(technical_parameters)
+            if technical_parameters is not None
+            else self._canonical_technical_parameter_items(project_id=project_id)
+        )
+        items_by_key: dict[tuple[str, ...], ResponseMatrixItem] = {}
+        for item in self.repository.list_response_matrix_items(project_id=project_id):
+            requirement = requirements.get(item.requirement_id)
+            if requirement is None:
+                continue
+            key = _requirement_canonical_key(requirement)
+            if key in items_by_key:
+                continue
+            items_by_key[key] = _associate_technical_parameter(
+                item=item,
+                requirement=requirement,
+                technical_parameters=params,
+            )
+        return items_by_key
+
+    def _canonical_requirement_items(self, *, project_id: str) -> list[RequirementItemRecord]:
+        return _deduplicate_requirements(
+            self.repository.list_requirement_items(project_id=project_id)
+        )
+
+    def _canonical_technical_parameter_items(
+        self, *, project_id: str
+    ) -> list[TechnicalParameterItemRecord]:
+        return _deduplicate_technical_parameters(
+            self.repository.list_technical_parameter_items(project_id=project_id)
         )
 
     def _guard_approval(self, item: ResponseMatrixItem) -> None:
@@ -395,10 +478,7 @@ def _technical_parameter_matches_requirement(
     parameter: TechnicalParameterItemRecord,
     requirement: RequirementItemRecord,
 ) -> bool:
-    if (
-        parameter.project_id != requirement.project_id
-        or parameter.document_id != requirement.document_id
-    ):
+    if parameter.project_id != requirement.project_id:
         return False
     if requirement.parameter_name is not None and (
         _normalized_parameter_name(parameter.name)
@@ -419,6 +499,65 @@ def _technical_parameter_matches_requirement(
         or requirement.operator is not None
         or requirement.unit is not None
     )
+
+
+def _deduplicate_requirements(
+    requirements: Sequence[RequirementItemRecord],
+) -> list[RequirementItemRecord]:
+    deduped: dict[tuple[str, ...], RequirementItemRecord] = {}
+    ordered_keys: list[tuple[str, ...]] = []
+    for requirement in requirements:
+        key = _requirement_canonical_key(requirement)
+        if key in deduped:
+            continue
+        deduped[key] = requirement
+        ordered_keys.append(key)
+    return [deduped[key] for key in ordered_keys]
+
+
+def _deduplicate_technical_parameters(
+    technical_parameters: Sequence[TechnicalParameterItemRecord],
+) -> list[TechnicalParameterItemRecord]:
+    deduped: dict[tuple[str, ...], TechnicalParameterItemRecord] = {}
+    ordered_keys: list[tuple[str, ...]] = []
+    for parameter in technical_parameters:
+        key = _technical_parameter_canonical_key(parameter)
+        if key in deduped:
+            continue
+        deduped[key] = parameter
+        ordered_keys.append(key)
+    return [deduped[key] for key in ordered_keys]
+
+
+def _requirement_canonical_key(requirement: RequirementItemRecord) -> tuple[str, ...]:
+    return (
+        _normalized_text(requirement.requirement_type),
+        _normalized_text(requirement.normalized_text),
+        "1" if requirement.mandatory else "0",
+        _normalized_text(requirement.parameter_name),
+        _normalized_value(requirement.expected_value) or "",
+        _normalized_text(requirement.operator),
+        _normalized_text(requirement.unit),
+    )
+
+
+def _technical_parameter_canonical_key(
+    parameter: TechnicalParameterItemRecord,
+) -> tuple[str, ...]:
+    return (
+        _normalized_text(parameter.name),
+        _normalized_value(parameter.expected_value) or "",
+        _normalized_text(parameter.operator),
+        _normalized_text(parameter.unit),
+        _normalized_text(parameter.category),
+        _normalized_text(parameter.normalized_text),
+    )
+
+
+def _normalized_text(value: str | None) -> str:
+    if value is None:
+        return ""
+    return " ".join(value.split()).casefold()
 
 
 def _normalized_value(value: str | float | int | None) -> str | None:
