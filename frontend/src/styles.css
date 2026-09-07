@@ -590,6 +590,31 @@ button:disabled {
   padding: 8px;
 }
 
+.ai-codegen-actions {
+  margin-top: 6px;
+}
+
+.ai-codegen-actions .button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ai-codegen-preview {
+  margin: 8px 0 0;
+  max-width: 420px;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  border: 1px solid #d8e1ea;
+  border-radius: 8px;
+  background: #f8fbff;
+  color: #102033;
+  padding: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 .rule-results,
 .review-history {
   margin: 6px 0 0;

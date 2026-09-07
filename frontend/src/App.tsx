@@ -7,6 +7,7 @@ import {
   ChevronRight,
   CircleAlert,
   CloudUpload,
+  Copy,
   Database,
   Download,
   FileSearch,
@@ -19,9 +20,11 @@ import {
   ScrollText,
   Trash2,
   Upload,
+  WandSparkles,
   Wrench,
 } from 'lucide-react';
 import { ApiError, createApiClient, resolveApiBase } from './api';
+import { buildAiCodegenPrompt } from './aiCodegen';
 import { ExportCenter } from './ExportCenterPanel';
 import type {
   AuditEvent,
@@ -156,6 +159,44 @@ const defaultScoringForm: ScoringFormState = {
   idempotencyKey: '',
 };
 
+const workflowGuide = [
+  {
+    step: '01',
+    title: '准备输入',
+    description: '先创建或加载项目，再上传文档，建立后续分析所需的上下文。',
+    hint: '项目 / 文档',
+    primary: false,
+  },
+  {
+    step: '02',
+    title: '配置参数',
+    description: '在项目就绪后补充 OCR 任务、检索条件和幂等信息。',
+    hint: 'OCR / 检索',
+    primary: false,
+  },
+  {
+    step: '03',
+    title: '执行分析',
+    description: '生成响应矩阵、运行规则校验，并逐条完成人工复核。',
+    hint: '主操作区',
+    primary: true,
+  },
+  {
+    step: '04',
+    title: '查看结果',
+    description: '查看评分结果、状态和系统就绪信息，确认本次执行是否完整。',
+    hint: '评分 / 系统',
+    primary: false,
+  },
+  {
+    step: '05',
+    title: '后续操作',
+    description: '在结果确认后导出项目、矩阵或审核报告，供下载和归档。',
+    hint: '导出 / 下载',
+    primary: false,
+  },
+] as const;
+
 function downloadBlob(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
@@ -259,6 +300,7 @@ function RequirementMatrixPanel({ projectId }: { projectId: string | null }): Re
   const [matrix, setMatrix] = useState<ResponseMatrixItem[]>([]);
   const [history, setHistory] = useState<Record<string, ResponseMatrixReviewRecord[]>>({});
   const [comments, setComments] = useState<Record<string, string>>({});
+  const [codegenDrafts, setCodegenDrafts] = useState<Record<string, string>>({});
   const [filter, setFilter] = useState('');
   const [reviewFilter, setReviewFilter] = useState<RequirementReviewStatus | 'ALL'>('ALL');
   const [loading, setLoading] = useState(false);
@@ -376,6 +418,30 @@ function RequirementMatrixPanel({ projectId }: { projectId: string | null }): Re
     }
   }
 
+  function generateAiCodegenPrompt(
+    requirement: RequirementItem,
+    item: ResponseMatrixItem,
+  ): void {
+    const draft = buildAiCodegenPrompt({ requirement, matrixItem: item });
+    setCodegenDrafts((current) => ({ ...current, [item.matrix_item_id]: draft }));
+    setMessage('');
+  }
+
+  async function copyAiCodegenPrompt(item: ResponseMatrixItem): Promise<void> {
+    const draft = codegenDrafts[item.matrix_item_id];
+    if (!draft) return;
+    if (!navigator.clipboard) {
+      setMessage('当前浏览器不支持剪贴板复制，请手动复制生成内容。');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(draft);
+      setMessage('AI 代码生成提示词已复制。');
+    } catch {
+      setMessage('复制失败，请手动复制生成内容。');
+    }
+  }
+
   async function initializeMatrix(): Promise<void> {
     if (!projectId) return;
     setLoading(true);
@@ -414,7 +480,26 @@ function RequirementMatrixPanel({ projectId }: { projectId: string | null }): Re
     const item = matrix.find((row) => row.requirement_id === requirement.requirement_id);
     return item !== undefined && visibleMatrixIds.has(item.matrix_item_id);
   });
-  if (!projectId) return null;
+  if (!projectId) {
+    return (
+      <section className="panel panel-response-matrix">
+        <div className="section-heading">
+          <div className="section-title">
+            <span className="section-icon">
+              <ScrollText size={16} />
+            </span>
+            <div>
+              <h2>需求项与响应矩阵</h2>
+              <p>先选择项目，再生成矩阵、运行规则校验和人工复核。</p>
+            </div>
+          </div>
+        </div>
+        <EmptyState title="先选择项目，再进入矩阵步骤" description="响应矩阵依赖已创建的项目和已解析的需求项。">
+          <ScrollText size={18} />
+        </EmptyState>
+      </section>
+    );
+  }
   return (
     <section className="panel panel-response-matrix">
       <div className="section-heading">
@@ -424,7 +509,7 @@ function RequirementMatrixPanel({ projectId }: { projectId: string | null }): Re
           </span>
           <div>
             <h2>需求项与响应矩阵</h2>
-            <p>规则校验为确定性判断，人工复核结论由审核动作显式落库。</p>
+            <p>先生成矩阵，再逐条运行规则校验，最后把人工复核结论显式落库。</p>
           </div>
         </div>
       </div>
@@ -515,6 +600,7 @@ function RequirementMatrixPanel({ projectId }: { projectId: string | null }): Re
                 }
                 const busy = pending[item.matrix_item_id] === true;
                 const summary = summarizeRuleResults(item.rule_results);
+                const codegenDraft = codegenDrafts[item.matrix_item_id];
                 return (
                   <tr key={requirement.requirement_id}>
                     <td><strong>{requirement.title}</strong><small>{requirement.normalized_text}</small></td>
@@ -540,6 +626,31 @@ function RequirementMatrixPanel({ projectId }: { projectId: string | null }): Re
                         disabled={busy}
                         onBlur={(event) => void saveResponse(item, event.target.value)}
                       />
+                      <div className="button-row wrap ai-codegen-actions">
+                        <button
+                          type="button"
+                          className="button button-secondary"
+                          disabled={busy}
+                          onClick={() => generateAiCodegenPrompt(requirement, item)}
+                        >
+                          <WandSparkles size={14} />
+                          AI 生成代码
+                        </button>
+                        <button
+                          type="button"
+                          className="button button-ghost"
+                          disabled={!codegenDraft}
+                          onClick={() => void copyAiCodegenPrompt(item)}
+                        >
+                          <Copy size={14} />
+                          复制提示词
+                        </button>
+                      </div>
+                      {codegenDraft && (
+                        <pre className="ai-codegen-preview" aria-label={`AI 代码生成提示词 ${requirement.title}`}>
+                          {codegenDraft}
+                        </pre>
+                      )}
                     </td>
                     <td>
                       <span className="status-chip">{validationStatusLabel(item.validation_status)}</span>
@@ -2305,6 +2416,61 @@ function StatusBanner({ feedback }: { feedback: FeedbackState }) {
         {details ? <span className="banner-details">{details}</span> : null}
       </div>
     </div>
+  );
+}
+
+function WorkflowOverview() {
+  return (
+    <section className="workflow-overview" aria-label="推荐使用流程">
+      <div className="workflow-overview-copy">
+        <p className="eyebrow">推荐流程</p>
+        <h2>先准备输入，再配置参数，最后执行分析和导出</h2>
+        <p className="workflow-overview-text">
+          页面按使用顺序重新排布，核心操作放在中段，次要配置与结果展示顺着往下走，减少来回切换。
+        </p>
+      </div>
+      <div className="workflow-stepper">
+        {workflowGuide.map((step) => (
+          <article key={step.step} className={`workflow-step-card ${step.primary ? 'is-primary' : ''}`}>
+            <span className="workflow-step-number">{step.step}</span>
+            <div>
+              <h3>{step.title}</h3>
+              <p>{step.description}</p>
+            </div>
+            <span className="workflow-step-hint">{step.hint}</span>
+          </article>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function WorkflowStage({
+  step,
+  title,
+  description,
+  children,
+  primary = false,
+  bodyClass = 'two',
+}: {
+  step: string;
+  title: string;
+  description: string;
+  children: ReactNode;
+  primary?: boolean;
+  bodyClass?: 'one' | 'two';
+}) {
+  return (
+    <section className={`workflow-stage ${primary ? 'workflow-stage-primary' : ''}`}>
+      <div className="workflow-stage-head">
+        <span className="workflow-stage-badge">步骤 {step}</span>
+        <div className="workflow-stage-copy">
+          <h2>{title}</h2>
+          <p>{description}</p>
+        </div>
+      </div>
+      <div className={`workflow-stage-body workflow-stage-body-${bodyClass}`}>{children}</div>
+    </section>
   );
 }
 
