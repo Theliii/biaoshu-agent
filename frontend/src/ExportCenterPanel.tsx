@@ -151,7 +151,7 @@ export function ExportCenter({ projectId, approvalToken }: ExportCenterProps) {
           <h2 id="export-center-title">导出中心</h2>
           <p>从不可变快照生成 JSON、响应矩阵 Excel 或审核报告 DOCX 制品。</p>
         </div>
-        <button className="button secondary" onClick={() => void refresh()} disabled={!projectId || loading}>
+        <button className="button button-secondary" onClick={() => void refresh()} disabled={!projectId || loading}>
           <RefreshCw size={16} className={loading ? 'spin' : ''} />
           刷新
         </button>
@@ -250,7 +250,7 @@ export function ExportCenter({ projectId, approvalToken }: ExportCenterProps) {
                 <td>
                   {canDownloadExport(run) ? (
                     <button
-                      className="button secondary compact"
+                      className="button button-secondary compact"
                       onClick={() => void download(run)}
                       disabled={downloading === run.artifact_id}
                     >

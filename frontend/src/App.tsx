@@ -1697,619 +1697,652 @@ function App() {
         </div>
       </header>
 
-      <main className="workspace-grid">
-        <RequirementMatrixPanel projectId={workspace.selectedProjectId} />
-        <ExportCenter
-          projectId={workspace.selectedProjectId}
-          approvalToken={exportApproval}
-        />
-        <section className="panel panel-project">
-          <SectionHeading icon={<FolderOpen size={16} />} title="项目" subtitle="创建、加载和后端项目列表" />
-          <StatusBanner feedback={projectFeedback} />
+      <WorkflowOverview />
 
-          <div className="stack">
-            <div className="field-grid">
-              <Field label="项目名称">
+      <main className="workflow-board">
+        <WorkflowStage
+          step="01"
+          title="准备输入"
+          description="先建立项目，再加载文档，保证后续 OCR、检索和分析都在同一个上下文里。"
+          bodyClass="two"
+        >
+          <section className="panel panel-project">
+            <SectionHeading icon={<FolderOpen size={16} />} title="项目" subtitle="创建、加载和后端项目列表" />
+            <StatusBanner feedback={projectFeedback} />
+
+            <div className="stack">
+              <div className="field-grid">
+                <Field label="项目名称">
+                  <input
+                    value={projectForm.name}
+                    onChange={(event) => setProjectForm((current) => ({ ...current, name: event.target.value }))}
+                    placeholder="例如：2026 年度设备采购标书"
+                  />
+                </Field>
+                <Field label="数据等级">
+                  <select
+                    value={projectForm.dataLevel}
+                    onChange={(event) =>
+                      setProjectForm((current) => ({ ...current, dataLevel: event.target.value as DataLevel }))
+                    }
+                  >
+                    <option value="PUBLIC">PUBLIC</option>
+                    <option value="INTERNAL">INTERNAL</option>
+                  </select>
+                </Field>
+                <Field label="部署模式">
+                  <select
+                    value={projectForm.deploymentMode}
+                    onChange={(event) =>
+                      setProjectForm((current) => ({
+                        ...current,
+                        deploymentMode: event.target.value as DeploymentMode,
+                      }))
+                    }
+                  >
+                    <option value="PUBLIC_DEMO">PUBLIC_DEMO</option>
+                    <option value="PRIVATE">PRIVATE</option>
+                  </select>
+                </Field>
+              </div>
+              <div className="button-row wrap">
+                <Button icon={<CloudUpload size={16} />} onClick={handleCreateProject}>
+                  创建项目
+                </Button>
+                <Button variant="secondary" icon={<FolderOpen size={16} />} onClick={handleLoadProject}>
+                  加载项目
+                </Button>
+                <Button variant="secondary" icon={<Download size={16} />} onClick={handleExportProject}>
+                  导出项目
+                </Button>
+                <Button variant="danger" icon={<Trash2 size={16} />} onClick={handleDeleteProject}>
+                  删除项目
+                </Button>
+                <Button
+                  variant="secondary"
+                  icon={<ScrollText size={16} />}
+                  onClick={handleShowAuditEvents}
+                >
+                  查看审计
+                </Button>
+              </div>
+              <Field label="项目 ID">
                 <input
-                  value={projectForm.name}
-                  onChange={(event) => setProjectForm((current) => ({ ...current, name: event.target.value }))}
-                  placeholder="例如：2026 年度设备采购标书"
+                  value={projectForm.projectId}
+                  onChange={(event) => setProjectForm((current) => ({ ...current, projectId: event.target.value }))}
+                  placeholder="输入已有 project_id"
                 />
               </Field>
-              <Field label="数据等级">
-                <select
-                  value={projectForm.dataLevel}
-                  onChange={(event) =>
-                    setProjectForm((current) => ({ ...current, dataLevel: event.target.value as DataLevel }))
-                  }
-                >
-                  <option value="PUBLIC">PUBLIC</option>
-                  <option value="INTERNAL">INTERNAL</option>
-                </select>
+              <Field label="导出审批口令（PRIVATE 项目必填）">
+                <input
+                  type="password"
+                  value={exportApproval}
+                  onChange={(event) => setExportApproval(event.target.value)}
+                  placeholder="由部署方配置的导出审批口令"
+                />
               </Field>
-              <Field label="部署模式">
-                <select
-                  value={projectForm.deploymentMode}
-                  onChange={(event) =>
-                    setProjectForm((current) => ({
-                      ...current,
-                      deploymentMode: event.target.value as DeploymentMode,
-                    }))
-                  }
-                >
-                  <option value="PUBLIC_DEMO">PUBLIC_DEMO</option>
-                  <option value="PRIVATE">PRIVATE</option>
-                </select>
-              </Field>
-            </div>
-            <div className="button-row wrap">
-              <Button icon={<CloudUpload size={16} />} onClick={handleCreateProject}>
-                创建项目
-              </Button>
-              <Button variant="secondary" icon={<FolderOpen size={16} />} onClick={handleLoadProject}>
-                加载项目
-              </Button>
-              <Button variant="secondary" icon={<Download size={16} />} onClick={handleExportProject}>
-                导出项目
-              </Button>
-              <Button variant="danger" icon={<Trash2 size={16} />} onClick={handleDeleteProject}>
-                删除项目
-              </Button>
-              <Button
-                variant="secondary"
-                icon={<ScrollText size={16} />}
-                onClick={handleShowAuditEvents}
-              >
-                查看审计
-              </Button>
-            </div>
-            <Field label="项目 ID">
-              <input
-                value={projectForm.projectId}
-                onChange={(event) => setProjectForm((current) => ({ ...current, projectId: event.target.value }))}
-                placeholder="输入已有 project_id"
-              />
-            </Field>
-            <Field label="导出审批口令（PRIVATE 项目必填）">
-              <input
-                type="password"
-                value={exportApproval}
-                onChange={(event) => setExportApproval(event.target.value)}
-                placeholder="由部署方配置的导出审批口令"
-              />
-            </Field>
-            {auditTrail !== null ? (
+              {auditTrail !== null ? (
+                <div className="recent-list">
+                  {auditTrail.events.length === 0 ? (
+                    <EmptyState title="没有审计记录" description={`${auditTrail.projectId} 暂无导出或删除记录。`}>
+                      <ScrollText size={18} />
+                    </EmptyState>
+                  ) : (
+                    auditTrail.events.map((event) => (
+                      // Audit entries are read-only, so they are plain rows rather than the
+                      // clickable RecentItem used for selectable resources.
+                      <div className="recent-item" key={event.event_id}>
+                        <div className="recent-item-main">
+                          <strong>{`${event.action} · ${event.result}`}</strong>
+                          <span>
+                            {`${event.actor} · ${event.deployment_mode} · ${event.created_at}${
+                              event.archived ? ' · 已归档' : ''
+                            }`}
+                          </span>
+                        </div>
+                        <div className="recent-item-tail">
+                          <span className="mono">{event.request_id}</span>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              ) : null}
               <div className="recent-list">
-                {auditTrail.events.length === 0 ? (
-                  <EmptyState title="没有审计记录" description={`${auditTrail.projectId} 暂无导出或删除记录。`}>
-                    <ScrollText size={18} />
+                {projectList.length === 0 ? (
+                  <EmptyState title="没有项目" description="先创建一个项目，或手动输入项目 ID 加载。">
+                    <ShieldAlert size={18} />
                   </EmptyState>
                 ) : (
-                  auditTrail.events.map((event) => (
-                    // Audit entries are read-only, so they are plain rows rather than the
-                    // clickable RecentItem used for selectable resources.
-                    <div className="recent-item" key={event.event_id}>
-                      <div className="recent-item-main">
-                        <strong>{`${event.action} · ${event.result}`}</strong>
-                        <span>
-                          {`${event.actor} · ${event.deployment_mode} · ${event.created_at}${
-                            event.archived ? ' · 已归档' : ''
-                          }`}
-                        </span>
-                      </div>
-                      <div className="recent-item-tail">
-                        <span className="mono">{event.request_id}</span>
-                      </div>
-                    </div>
+                  projectList.map((project) => (
+                    <RecentItem
+                      key={project.project_id}
+                      active={project.project_id === workspace.selectedProjectId}
+                      primary={project.name}
+                      secondary={`${project.data_level} · ${project.deployment_mode} · ${project.status}`}
+                      onClick={() => {
+                        setWorkspace((current) => trimProjectSelections(current, project.project_id));
+                        setSelectedProject(project);
+                      }}
+                    >
+                      <span className="mono">{project.project_id}</span>
+                    </RecentItem>
                   ))
                 )}
               </div>
-            ) : null}
-            <div className="recent-list">
-              {projectList.length === 0 ? (
-                <EmptyState title="没有项目" description="先创建一个项目，或手动输入项目 ID 加载。">
-                  <ShieldAlert size={18} />
-                </EmptyState>
-              ) : (
-                projectList.map((project) => (
-                  <RecentItem
-                    key={project.project_id}
-                    active={project.project_id === workspace.selectedProjectId}
-                    primary={project.name}
-                    secondary={`${project.data_level} · ${project.deployment_mode} · ${project.status}`}
-                    onClick={() => {
-                      setWorkspace((current) => trimProjectSelections(current, project.project_id));
-                      setSelectedProject(project);
-                    }}
-                  >
-                    <span className="mono">{project.project_id}</span>
-                  </RecentItem>
-                ))
-              )}
             </div>
-          </div>
-        </section>
+          </section>
 
-        <section className="panel panel-document">
-          <SectionHeading icon={<FileSearch size={16} />} title="文档" subtitle="上传、解析、读取 blocks/tables、删除" />
-          <StatusBanner feedback={documentFeedback} />
-          <div className="stack">
-            <div className="field-grid document-grid">
-              <Field label="文档 ID">
-                <input
-                  value={documentForm.documentId}
-                  onChange={(event) =>
-                    setDocumentForm((current) => ({ ...current, documentId: event.target.value }))
-                  }
-                  placeholder="上传后自动回填，或手动输入已有 document_id"
-                />
-              </Field>
-              <Field label="幂等键">
-                <input
-                  value={documentForm.idempotencyKey}
-                  onChange={(event) =>
-                    setDocumentForm((current) => ({ ...current, idempotencyKey: event.target.value }))
-                  }
-                  placeholder="可选"
-                />
-              </Field>
-            </div>
-            <div className="upload-row">
-              <input
-                className="file-input"
-                type="file"
-                onChange={(event) => setUploadFile(event.target.files?.[0] ?? null)}
-              />
-              <Button icon={<Upload size={16} />} onClick={handleUploadDocument} disabled={!workspace.selectedProjectId}>
-                上传
-              </Button>
-            </div>
-            <div className="button-row wrap">
-              <Button icon={<Wrench size={16} />} onClick={handleParseDocument} disabled={!workspace.selectedProjectId}>
-                解析文档
-              </Button>
-              <Button variant="secondary" icon={<ChevronRight size={16} />} onClick={handleFetchBlocks} disabled={!workspace.selectedProjectId}>
-                读 blocks
-              </Button>
-              <Button variant="secondary" icon={<ChevronRight size={16} />} onClick={handleFetchTables} disabled={!workspace.selectedProjectId}>
-                读 tables
-              </Button>
-              <Button variant="danger" icon={<Trash2 size={16} />} onClick={handleDeleteDocument} disabled={!workspace.selectedProjectId}>
-                删除文档
-              </Button>
-            </div>
-
-            <div className="recent-list">
-              {documentList.length > 0 ? (
-                documentList.map((document) => (
-                  <RecentItem
-                    key={document.document_id}
-                    active={document.document_id === workspace.selectedDocumentId}
-                    primary={document.filename}
-                    secondary={`${document.status} · ${document.page_count} 页`}
-                    onClick={() => {
-                      setWorkspace((current) => ({
-                        ...current,
-                        selectedProjectId: document.project_id,
-                        selectedDocumentId: document.document_id,
-                      }));
-                      setSelectedDocument(document);
-                      setDocumentForm((current) => ({ ...current, documentId: document.document_id }));
-                    }}
-                  >
-                    <span className="mono">{document.document_id}</span>
-                  </RecentItem>
-                ))
-              ) : (
-                <MutedText>当前项目没有最近文档。</MutedText>
-              )}
-            </div>
-
-            <div className="section-block">
-              <Subheading icon={<AlertCircle size={16} />} title="当前文档状态" />
-              {selectedDocument ? (
-                <KeyValueGrid
-                  items={[
-                    ['文件名', selectedDocument.filename],
-                    ['状态', selectedDocument.status],
-                    ['页数', String(selectedDocument.page_count)],
-                    ['大小', formatBytes(selectedDocument.size_bytes)],
-                    ['类型', `${selectedDocument.file_type} / ${selectedDocument.mime_type}`],
-                    ['解析器', `${selectedDocument.parser_name ?? '-'} · ${selectedDocument.parser_version ?? '-'}`],
-                    ['校验', selectedDocument.checksum],
-                  ]}
-                />
-              ) : (
-                <EmptyState title="没有文档" description="先上传文档，或输入已有 document_id 后进行解析。">
-                  <CloudUpload size={18} />
-                </EmptyState>
-              )}
-            </div>
-
-            <div className="section-block">
-              <Subheading icon={<Loader2 size={16} />} title="解析任务" />
-              {currentParseTask ? (
-                <>
-                  <KeyValueGrid
-                    items={[
-                      ['任务 ID', currentParseTask.task_id],
-                      ['状态', currentParseTask.status],
-                      ['错误类型', currentParseTask.error_type ?? '-'],
-                      ['错误信息', currentParseTask.error_message ?? '-'],
-                    ]}
+          <section className="panel panel-document">
+            <SectionHeading icon={<FileSearch size={16} />} title="文档" subtitle="上传、解析、读取 blocks/tables、删除" />
+            <StatusBanner feedback={documentFeedback} />
+            <div className="stack">
+              <div className="field-grid document-grid">
+                <Field label="文档 ID">
+                  <input
+                    value={documentForm.documentId}
+                    onChange={(event) =>
+                      setDocumentForm((current) => ({ ...current, documentId: event.target.value }))
+                    }
+                    placeholder="上传后自动回填，或手动输入已有 document_id"
                   />
-                  {parsedDocument ? (
-                    <div className="parsed-layout">
-                      <div>
-                        <p className="mini-label">Blocks</p>
-                        <div className="block-list">
-                          {parsedDocument.blocks.length === 0 ? (
-                            <MutedText>没有 blocks。</MutedText>
-                          ) : (
-                            parsedDocument.blocks.map((block) => (
-                              <BlockRow key={block.block_id} block={block} />
-                            ))
-                          )}
-                        </div>
-                      </div>
-                      <div>
-                        <p className="mini-label">Tables</p>
-                        <div className="block-list">
-                          {parsedDocument.tables.length === 0 ? (
-                            <MutedText>没有 tables。</MutedText>
-                          ) : (
-                            parsedDocument.tables.map((table) => <TableRow key={table.table_id} table={table} />)
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  ) : (
-                    <MutedText>当前解析任务没有生成结构化正文。</MutedText>
-                  )}
-                </>
-              ) : (
-                <EmptyState title="没有解析任务" description="点击“解析文档”后会显示任务状态。">
-                  <Loader2 size={18} />
-                </EmptyState>
-              )}
-            </div>
-          </div>
-        </section>
-
-        <section className="panel panel-ocr">
-          <SectionHeading icon={<RefreshCw size={16} />} title="OCR" subtitle="创建、开始、完成、失败和重试" />
-          <StatusBanner feedback={ocrFeedback} />
-          <div className="stack">
-            <div className="field-grid">
-              <Field label="OCR task ID">
-                <input
-                  value={ocrForm.taskId}
-                  onChange={(event) => setOcrForm((current) => ({ ...current, taskId: event.target.value }))}
-                  placeholder="输入 task_id"
-                />
-              </Field>
-              <Field label="幂等键">
-                <input
-                  value={ocrForm.idempotencyKey}
-                  onChange={(event) => setOcrForm((current) => ({ ...current, idempotencyKey: event.target.value }))}
-                  placeholder="可选"
-                />
-              </Field>
-            </div>
-            <Field label="失败信息">
-              <div className="field-grid fail-grid">
-                <input
-                  value={ocrForm.failCode}
-                  onChange={(event) => setOcrForm((current) => ({ ...current, failCode: event.target.value }))}
-                  placeholder="error_code"
-                />
-                <input
-                  value={ocrForm.failMessage}
-                  onChange={(event) => setOcrForm((current) => ({ ...current, failMessage: event.target.value }))}
-                  placeholder="error_message"
-                />
+                </Field>
+                <Field label="幂等键">
+                  <input
+                    value={documentForm.idempotencyKey}
+                    onChange={(event) =>
+                      setDocumentForm((current) => ({ ...current, idempotencyKey: event.target.value }))
+                    }
+                    placeholder="可选"
+                  />
+                </Field>
               </div>
-            </Field>
-            <Field label="完成页内容">
-              <textarea
-                rows={5}
-                value={ocrForm.pagesText}
-                onChange={(event) => setOcrForm((current) => ({ ...current, pagesText: event.target.value }))}
-                placeholder="1|第一页 OCR 文本"
-              />
-            </Field>
-            <div className="button-row wrap">
-              <Button icon={<CloudUpload size={16} />} onClick={handleCreateOcrTask} disabled={!workspace.selectedProjectId}>
-                创建 OCR 任务
-              </Button>
-              <Button variant="secondary" icon={<Activity size={16} />} onClick={handleLoadOcrTask} disabled={!workspace.selectedProjectId}>
-                加载任务
-              </Button>
-              <Button variant="secondary" icon={<ArrowRight size={16} />} onClick={handleStartOcrTask} disabled={!workspace.selectedProjectId}>
-                开始
-              </Button>
-              <Button variant="secondary" icon={<CheckCircle2 size={16} />} onClick={handleCompleteOcrTask} disabled={!workspace.selectedProjectId}>
-                完成
-              </Button>
-              <Button variant="secondary" icon={<CircleAlert size={16} />} onClick={handleFailOcrTask} disabled={!workspace.selectedProjectId}>
-                失败
-              </Button>
-              <Button variant="secondary" icon={<RefreshCw size={16} />} onClick={handleRetryOcrTask} disabled={!workspace.selectedProjectId}>
-                重试
-              </Button>
-            </div>
+              <div className="upload-row">
+                <input
+                  className="file-input"
+                  type="file"
+                  onChange={(event) => setUploadFile(event.target.files?.[0] ?? null)}
+                />
+                <Button icon={<Upload size={16} />} onClick={handleUploadDocument} disabled={!workspace.selectedProjectId}>
+                  上传
+                </Button>
+              </div>
+              <div className="button-row wrap">
+                <Button icon={<Wrench size={16} />} onClick={handleParseDocument} disabled={!workspace.selectedProjectId}>
+                  解析文档
+                </Button>
+                <Button variant="secondary" icon={<ChevronRight size={16} />} onClick={handleFetchBlocks} disabled={!workspace.selectedProjectId}>
+                  读 blocks
+                </Button>
+                <Button variant="secondary" icon={<ChevronRight size={16} />} onClick={handleFetchTables} disabled={!workspace.selectedProjectId}>
+                  读 tables
+                </Button>
+                <Button variant="danger" icon={<Trash2 size={16} />} onClick={handleDeleteDocument} disabled={!workspace.selectedProjectId}>
+                  删除文档
+                </Button>
+              </div>
 
-            <div className="section-block">
-              <Subheading icon={<Wrench size={16} />} title="当前 OCR 任务" />
-              {currentOcrTask ? (
-                <>
+              <div className="recent-list">
+                {documentList.length > 0 ? (
+                  documentList.map((document) => (
+                    <RecentItem
+                      key={document.document_id}
+                      active={document.document_id === workspace.selectedDocumentId}
+                      primary={document.filename}
+                      secondary={`${document.status} · ${document.page_count} 页`}
+                      onClick={() => {
+                        setWorkspace((current) => ({
+                          ...current,
+                          selectedProjectId: document.project_id,
+                          selectedDocumentId: document.document_id,
+                        }));
+                        setSelectedDocument(document);
+                        setDocumentForm((current) => ({ ...current, documentId: document.document_id }));
+                      }}
+                    >
+                      <span className="mono">{document.document_id}</span>
+                    </RecentItem>
+                  ))
+                ) : (
+                  <MutedText>当前项目没有最近文档。</MutedText>
+                )}
+              </div>
+
+              <div className="section-block">
+                <Subheading icon={<AlertCircle size={16} />} title="当前文档状态" />
+                {selectedDocument ? (
                   <KeyValueGrid
                     items={[
-                      ['任务 ID', currentOcrTask.task_id],
-                      ['状态', currentOcrTask.status],
-                      ['来源 parse task', currentOcrTask.source_parse_task_id],
-                      ['错误码', currentOcrTask.error_code ?? '-'],
-                      ['错误信息', currentOcrTask.error_message ?? '-'],
-                      ['提供方', `${currentOcrTask.provider_name ?? '-'} · ${currentOcrTask.provider_version ?? '-'}`],
-                      ['尝试次数', String(currentOcrTask.attempt_count)],
+                      ['文件名', selectedDocument.filename],
+                      ['状态', selectedDocument.status],
+                      ['页数', String(selectedDocument.page_count)],
+                      ['大小', formatBytes(selectedDocument.size_bytes)],
+                      ['类型', `${selectedDocument.file_type} / ${selectedDocument.mime_type}`],
+                      ['解析器', `${selectedDocument.parser_name ?? '-'} · ${selectedDocument.parser_version ?? '-'}`],
+                      ['校验', selectedDocument.checksum],
                     ]}
                   />
-                  {currentOcrTask.result_json ? (
-                    <pre className="json-block">{JSON.stringify(currentOcrTask.result_json, null, 2)}</pre>
-                  ) : null}
-                </>
-              ) : (
-                <EmptyState title="没有 OCR 任务" description="先通过“创建 OCR 任务”进入任务流程。">
-                  <RefreshCw size={18} />
-                </EmptyState>
-              )}
-            </div>
+                ) : (
+                  <EmptyState title="没有文档" description="先上传文档，或输入已有 document_id 后进行解析。">
+                    <CloudUpload size={18} />
+                  </EmptyState>
+                )}
+              </div>
 
-            <div className="recent-list">
-              {recentOcrTasks.length > 0 ? (
-                recentOcrTasks.map((task) => (
-                  <RecentItem
-                    key={task.task_id}
-                    active={task.task_id === workspace.selectedOcrTaskId}
-                    primary={`${task.task_id} · ${task.status}`}
-                    secondary={`${task.document_id} · ${task.retryable ? 'retryable' : 'fixed'}`}
-                    onClick={() => {
-                      setWorkspace((current) => ({ ...current, selectedOcrTaskId: task.task_id, selectedDocumentId: task.document_id }));
-                      setCurrentOcrTask(task);
-                      setOcrForm((current) => ({ ...current, taskId: task.task_id }));
-                    }}
-                  >
-                    <span className="mono">{task.project_id}</span>
-                  </RecentItem>
-                ))
-              ) : (
-                <MutedText>当前项目还没有 OCR 任务。</MutedText>
-              )}
-            </div>
-          </div>
-        </section>
-
-        <section className="panel panel-search">
-          <SectionHeading icon={<Search size={16} />} title="检索" subtitle="项目级关键词检索，保留证据上下文" />
-          <StatusBanner feedback={searchFeedback} />
-          <div className="stack">
-            <div className="field-grid search-grid">
-              <Field label="检索词">
-                <input
-                  value={searchForm.query}
-                  onChange={(event) => setSearchForm((current) => ({ ...current, query: event.target.value }))}
-                  placeholder="例如：评分办法"
-                />
-              </Field>
-              <Field label="Top K">
-                <input
-                  type="number"
-                  min={1}
-                  max={50}
-                  value={searchForm.topK}
-                  onChange={(event) => setSearchForm((current) => ({ ...current, topK: Number(event.target.value) }))}
-                />
-              </Field>
-            </div>
-            <div className="button-row">
-              <Button icon={<Search size={16} />} onClick={handleSearch} disabled={!workspace.selectedProjectId}>
-                检索
-              </Button>
-            </div>
-            <div className="section-block">
-              {searchResult ? (
-                <>
-                  <KeyValueGrid
-                    items={[
-                      ['查询', searchResult.query.query_text],
-                      ['项目', searchResult.query.project_id],
-                      ['候选数', String(searchResult.total_candidates)],
-                      ['Top K', String(searchResult.query.top_k)],
-                    ]}
-                  />
-                  <div className="candidate-list">
-                    {searchResult.candidates.length === 0 ? (
-                      <EmptyState title="没有候选" description="当前查询没有命中已解析 blocks。">
-                        <MinusCircle size={18} />
-                      </EmptyState>
+              <div className="section-block">
+                <Subheading icon={<Loader2 size={16} />} title="解析任务" />
+                {currentParseTask ? (
+                  <>
+                    <KeyValueGrid
+                      items={[
+                        ['任务 ID', currentParseTask.task_id],
+                        ['状态', currentParseTask.status],
+                        ['错误类型', currentParseTask.error_type ?? '-'],
+                        ['错误信息', currentParseTask.error_message ?? '-'],
+                      ]}
+                    />
+                    {parsedDocument ? (
+                      <div className="parsed-layout">
+                        <div>
+                          <p className="mini-label">Blocks</p>
+                          <div className="block-list">
+                            {parsedDocument.blocks.length === 0 ? (
+                              <MutedText>没有 blocks。</MutedText>
+                            ) : (
+                              parsedDocument.blocks.map((block) => (
+                                <BlockRow key={block.block_id} block={block} />
+                              ))
+                            )}
+                          </div>
+                        </div>
+                        <div>
+                          <p className="mini-label">Tables</p>
+                          <div className="block-list">
+                            {parsedDocument.tables.length === 0 ? (
+                              <MutedText>没有 tables。</MutedText>
+                            ) : (
+                              parsedDocument.tables.map((table) => <TableRow key={table.table_id} table={table} />)
+                            )}
+                          </div>
+                        </div>
+                      </div>
                     ) : (
-                      searchResult.candidates.map((candidate) => (
-                        <CandidateRow key={`${candidate.document_id}-${candidate.block_id}`} candidate={candidate} />
-                      ))
+                      <MutedText>当前解析任务没有生成结构化正文。</MutedText>
                     )}
-                  </div>
-                </>
-              ) : (
-                <EmptyState title="没有检索结果" description="运行一次检索后，候选和证据上下文会显示在这里。">
-                  <Search size={18} />
-                </EmptyState>
-              )}
+                  </>
+                ) : (
+                  <EmptyState title="没有解析任务" description="点击“解析文档”后会显示任务状态。">
+                    <Loader2 size={18} />
+                  </EmptyState>
+                )}
+              </div>
             </div>
-          </div>
-        </section>
+          </section>
+        </WorkflowStage>
 
-        <section className="panel panel-scoring">
-          <SectionHeading icon={<ShieldAlert size={16} />} title="评分" subtitle="创建和查询评分运行，展示状态、分数、证据和失败原因" />
-          <StatusBanner feedback={scoringFeedback} />
-          <div className="stack">
-            <div className="field-grid scoring-grid">
-              <Field label="run ID">
-                <input
-                  value={scoringForm.runId}
-                  onChange={(event) => setScoringForm((current) => ({ ...current, runId: event.target.value }))}
-                  placeholder="已有评分运行时输入"
-                />
-              </Field>
-              <Field label="requirement_run_id">
-                <input
-                  value={scoringForm.requirementRunId}
-                  onChange={(event) =>
-                    setScoringForm((current) => ({ ...current, requirementRunId: event.target.value }))
-                  }
-                  placeholder="必填"
-                />
-              </Field>
-              <Field label="model_name">
-                <input
-                  value={scoringForm.modelName}
-                  onChange={(event) => setScoringForm((current) => ({ ...current, modelName: event.target.value }))}
-                />
-              </Field>
-              <Field label="prompt_version">
-                <input
-                  value={scoringForm.promptVersion}
-                  onChange={(event) =>
-                    setScoringForm((current) => ({ ...current, promptVersion: event.target.value }))
-                  }
-                />
-              </Field>
-              <Field label="timeout_seconds">
-                <input
-                  type="number"
-                  min={1}
-                  max={120}
-                  value={scoringForm.timeoutSeconds}
-                  onChange={(event) =>
-                    setScoringForm((current) => ({ ...current, timeoutSeconds: Number(event.target.value) }))
-                  }
-                />
-              </Field>
-              <Field label="max_retries">
-                <input
-                  type="number"
-                  min={0}
-                  max={5}
-                  value={scoringForm.maxRetries}
-                  onChange={(event) => setScoringForm((current) => ({ ...current, maxRetries: Number(event.target.value) }))}
-                />
-              </Field>
-              <Field label="幂等键">
-                <input
-                  value={scoringForm.idempotencyKey}
-                  onChange={(event) =>
-                    setScoringForm((current) => ({ ...current, idempotencyKey: event.target.value }))
-                  }
-                  placeholder="可选"
-                />
-              </Field>
-            </div>
-            <div className="button-row wrap">
-              <Button icon={<ShieldAlert size={16} />} onClick={handleCreateScoringRun} disabled={!workspace.selectedProjectId}>
-                创建评分运行
-              </Button>
-              <Button variant="secondary" icon={<Activity size={16} />} onClick={handleLoadScoringRun} disabled={!workspace.selectedProjectId}>
-                加载评分运行
-              </Button>
-            </div>
-            <div className="section-block">
-              <Subheading icon={<CheckCircle2 size={16} />} title="当前评分运行" />
-              {scoringResult ? (
-                <>
-                  <KeyValueGrid
-                    items={[
-                      ['run ID', scoringResult.scoring_run_id],
-                      ['requirement_run_id', scoringResult.requirement_run_id],
-                      ['文档 ID', scoringResult.document_id],
-                      ['状态', scoringResult.status],
-                      ['结果状态', scoringResult.result_json?.status ?? '-'],
-                      ['总分', String(scoringResult.result_json?.summary.total_score ?? 0)],
-                      ['条目数', String(scoringResult.result_json?.summary.item_count ?? 0)],
-                      ['错误码', scoringResult.error_code ?? '-'],
-                      ['错误信息', scoringResult.error_message ?? '-'],
-                    ]}
+        <WorkflowStage
+          step="02"
+          title="提取与检索"
+          description="OCR 任务负责把文档变成可追踪结构，检索区用于按项目快速找出证据上下文。"
+          bodyClass="two"
+        >
+          <section className="panel panel-ocr">
+            <SectionHeading icon={<RefreshCw size={16} />} title="OCR" subtitle="创建、开始、完成、失败和重试" />
+            <StatusBanner feedback={ocrFeedback} />
+            <div className="stack">
+              <div className="field-grid">
+                <Field label="OCR task ID">
+                  <input
+                    value={ocrForm.taskId}
+                    onChange={(event) => setOcrForm((current) => ({ ...current, taskId: event.target.value }))}
+                    placeholder="输入 task_id"
                   />
-                  {scoringResult.result_json ? (
-                    <div className="scoring-result">
-                      {scoringResult.result_json.items.length === 0 ? (
-                        <MutedText>没有评分条目。</MutedText>
+                </Field>
+                <Field label="幂等键">
+                  <input
+                    value={ocrForm.idempotencyKey}
+                    onChange={(event) => setOcrForm((current) => ({ ...current, idempotencyKey: event.target.value }))}
+                    placeholder="可选"
+                  />
+                </Field>
+              </div>
+              <Field label="失败信息">
+                <div className="field-grid fail-grid">
+                  <input
+                    value={ocrForm.failCode}
+                    onChange={(event) => setOcrForm((current) => ({ ...current, failCode: event.target.value }))}
+                    placeholder="error_code"
+                  />
+                  <input
+                    value={ocrForm.failMessage}
+                    onChange={(event) => setOcrForm((current) => ({ ...current, failMessage: event.target.value }))}
+                    placeholder="error_message"
+                  />
+                </div>
+              </Field>
+              <Field label="完成页内容">
+                <textarea
+                  rows={5}
+                  value={ocrForm.pagesText}
+                  onChange={(event) => setOcrForm((current) => ({ ...current, pagesText: event.target.value }))}
+                  placeholder="1|第一页 OCR 文本"
+                />
+              </Field>
+              <div className="button-row wrap">
+                <Button icon={<CloudUpload size={16} />} onClick={handleCreateOcrTask} disabled={!workspace.selectedProjectId}>
+                  创建 OCR 任务
+                </Button>
+                <Button variant="secondary" icon={<Activity size={16} />} onClick={handleLoadOcrTask} disabled={!workspace.selectedProjectId}>
+                  加载任务
+                </Button>
+                <Button variant="secondary" icon={<ArrowRight size={16} />} onClick={handleStartOcrTask} disabled={!workspace.selectedProjectId}>
+                  开始
+                </Button>
+                <Button variant="secondary" icon={<CheckCircle2 size={16} />} onClick={handleCompleteOcrTask} disabled={!workspace.selectedProjectId}>
+                  完成
+                </Button>
+                <Button variant="secondary" icon={<CircleAlert size={16} />} onClick={handleFailOcrTask} disabled={!workspace.selectedProjectId}>
+                  失败
+                </Button>
+                <Button variant="secondary" icon={<RefreshCw size={16} />} onClick={handleRetryOcrTask} disabled={!workspace.selectedProjectId}>
+                  重试
+                </Button>
+              </div>
+
+              <div className="section-block">
+                <Subheading icon={<Wrench size={16} />} title="当前 OCR 任务" />
+                {currentOcrTask ? (
+                  <>
+                    <KeyValueGrid
+                      items={[
+                        ['任务 ID', currentOcrTask.task_id],
+                        ['状态', currentOcrTask.status],
+                        ['来源 parse task', currentOcrTask.source_parse_task_id],
+                        ['错误码', currentOcrTask.error_code ?? '-'],
+                        ['错误信息', currentOcrTask.error_message ?? '-'],
+                        ['提供方', `${currentOcrTask.provider_name ?? '-'} · ${currentOcrTask.provider_version ?? '-'}`],
+                        ['尝试次数', String(currentOcrTask.attempt_count)],
+                      ]}
+                    />
+                    {currentOcrTask.result_json ? (
+                      <pre className="json-block">{JSON.stringify(currentOcrTask.result_json, null, 2)}</pre>
+                    ) : null}
+                  </>
+                ) : (
+                  <EmptyState title="没有 OCR 任务" description="先通过“创建 OCR 任务”进入任务流程。">
+                    <RefreshCw size={18} />
+                  </EmptyState>
+                )}
+              </div>
+
+              <div className="recent-list">
+                {recentOcrTasks.length > 0 ? (
+                  recentOcrTasks.map((task) => (
+                    <RecentItem
+                      key={task.task_id}
+                      active={task.task_id === workspace.selectedOcrTaskId}
+                      primary={`${task.task_id} · ${task.status}`}
+                      secondary={`${task.document_id} · ${task.retryable ? 'retryable' : 'fixed'}`}
+                      onClick={() => {
+                        setWorkspace((current) => ({ ...current, selectedOcrTaskId: task.task_id, selectedDocumentId: task.document_id }));
+                        setCurrentOcrTask(task);
+                        setOcrForm((current) => ({ ...current, taskId: task.task_id }));
+                      }}
+                    >
+                      <span className="mono">{task.project_id}</span>
+                    </RecentItem>
+                  ))
+                ) : (
+                  <MutedText>当前项目还没有 OCR 任务。</MutedText>
+                )}
+              </div>
+            </div>
+          </section>
+
+          <section className="panel panel-search">
+            <SectionHeading icon={<Search size={16} />} title="检索" subtitle="项目级关键词检索，保留证据上下文" />
+            <StatusBanner feedback={searchFeedback} />
+            <div className="stack">
+              <div className="field-grid search-grid">
+                <Field label="检索词">
+                  <input
+                    value={searchForm.query}
+                    onChange={(event) => setSearchForm((current) => ({ ...current, query: event.target.value }))}
+                    placeholder="例如：评分办法"
+                  />
+                </Field>
+                <Field label="Top K">
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={searchForm.topK}
+                    onChange={(event) => setSearchForm((current) => ({ ...current, topK: Number(event.target.value) }))}
+                  />
+                </Field>
+              </div>
+              <div className="button-row">
+                <Button icon={<Search size={16} />} onClick={handleSearch} disabled={!workspace.selectedProjectId}>
+                  检索
+                </Button>
+              </div>
+              <div className="section-block">
+                {searchResult ? (
+                  <>
+                    <KeyValueGrid
+                      items={[
+                        ['查询', searchResult.query.query_text],
+                        ['项目', searchResult.query.project_id],
+                        ['候选数', String(searchResult.total_candidates)],
+                        ['Top K', String(searchResult.query.top_k)],
+                      ]}
+                    />
+                    <div className="candidate-list">
+                      {searchResult.candidates.length === 0 ? (
+                        <EmptyState title="没有候选" description="当前查询没有命中已解析 blocks。">
+                          <MinusCircle size={18} />
+                        </EmptyState>
                       ) : (
-                        scoringResult.result_json.items.map((item) => <ScoringItemRow key={`${item.item_name}-${item.category}`} item={item} />)
+                        searchResult.candidates.map((candidate) => (
+                          <CandidateRow key={`${candidate.document_id}-${candidate.block_id}`} candidate={candidate} />
+                        ))
                       )}
                     </div>
-                  ) : null}
-                </>
-              ) : (
-                <EmptyState title="没有评分运行" description="运行创建评分后，这里会展示评分结果和证据引用。">
-                  <ShieldAlert size={18} />
-                </EmptyState>
-              )}
+                  </>
+                ) : (
+                  <EmptyState title="没有检索结果" description="运行一次检索后，候选和证据上下文会显示在这里。">
+                    <Search size={18} />
+                  </EmptyState>
+                )}
+              </div>
             </div>
+          </section>
+        </WorkflowStage>
 
-            <div className="recent-list">
-              {recentScoringRuns.length > 0 ? (
-                recentScoringRuns.map((run) => (
-                  <RecentItem
-                    key={run.scoring_run_id}
-                    active={run.scoring_run_id === workspace.selectedScoringRunId}
-                    primary={`${run.scoring_run_id} · ${run.status}`}
-                    secondary={`${run.document_id} · ${run.result_json?.summary.total_score ?? 0} 分`}
-                    onClick={() => {
-                      setWorkspace((current) => ({ ...current, selectedScoringRunId: run.scoring_run_id }));
-                      setScoringResult(run);
-                      setScoringForm((current) => ({ ...current, runId: run.scoring_run_id }));
-                    }}
-                  >
-                    <span className="mono">{run.requirement_run_id}</span>
-                  </RecentItem>
-                ))
-              ) : (
-                <MutedText>当前项目还没有评分运行。</MutedText>
-              )}
+        <WorkflowStage
+          step="03"
+          title="执行分析"
+          description="响应矩阵先生成，再校验，再结合评分结果一起查看，主操作和结果区分开。"
+          primary
+          bodyClass="one"
+        >
+          <RequirementMatrixPanel projectId={workspace.selectedProjectId} />
+
+          <section className="panel panel-scoring">
+            <SectionHeading icon={<ShieldAlert size={16} />} title="评分" subtitle="创建和查询评分运行，展示状态、分数、证据和失败原因" />
+            <StatusBanner feedback={scoringFeedback} />
+            <div className="stack">
+              <div className="field-grid scoring-grid">
+                <Field label="run ID">
+                  <input
+                    value={scoringForm.runId}
+                    onChange={(event) => setScoringForm((current) => ({ ...current, runId: event.target.value }))}
+                    placeholder="已有评分运行时输入"
+                  />
+                </Field>
+                <Field label="requirement_run_id">
+                  <input
+                    value={scoringForm.requirementRunId}
+                    onChange={(event) =>
+                      setScoringForm((current) => ({ ...current, requirementRunId: event.target.value }))
+                    }
+                    placeholder="必填"
+                  />
+                </Field>
+                <Field label="model_name">
+                  <input
+                    value={scoringForm.modelName}
+                    onChange={(event) => setScoringForm((current) => ({ ...current, modelName: event.target.value }))}
+                  />
+                </Field>
+                <Field label="prompt_version">
+                  <input
+                    value={scoringForm.promptVersion}
+                    onChange={(event) =>
+                      setScoringForm((current) => ({ ...current, promptVersion: event.target.value }))
+                    }
+                  />
+                </Field>
+                <Field label="timeout_seconds">
+                  <input
+                    type="number"
+                    min={1}
+                    max={120}
+                    value={scoringForm.timeoutSeconds}
+                    onChange={(event) =>
+                      setScoringForm((current) => ({ ...current, timeoutSeconds: Number(event.target.value) }))
+                    }
+                  />
+                </Field>
+                <Field label="max_retries">
+                  <input
+                    type="number"
+                    min={0}
+                    max={5}
+                    value={scoringForm.maxRetries}
+                    onChange={(event) => setScoringForm((current) => ({ ...current, maxRetries: Number(event.target.value) }))}
+                  />
+                </Field>
+                <Field label="幂等键">
+                  <input
+                    value={scoringForm.idempotencyKey}
+                    onChange={(event) =>
+                      setScoringForm((current) => ({ ...current, idempotencyKey: event.target.value }))
+                    }
+                    placeholder="可选"
+                  />
+                </Field>
+              </div>
+              <div className="button-row wrap">
+                <Button icon={<ShieldAlert size={16} />} onClick={handleCreateScoringRun} disabled={!workspace.selectedProjectId}>
+                  创建评分运行
+                </Button>
+                <Button variant="secondary" icon={<Activity size={16} />} onClick={handleLoadScoringRun} disabled={!workspace.selectedProjectId}>
+                  加载评分运行
+                </Button>
+              </div>
+              <div className="section-block">
+                <Subheading icon={<CheckCircle2 size={16} />} title="当前评分运行" />
+                {scoringResult ? (
+                  <>
+                    <KeyValueGrid
+                      items={[
+                        ['run ID', scoringResult.scoring_run_id],
+                        ['requirement_run_id', scoringResult.requirement_run_id],
+                        ['文档 ID', scoringResult.document_id],
+                        ['状态', scoringResult.status],
+                        ['结果状态', scoringResult.result_json?.status ?? '-'],
+                        ['总分', String(scoringResult.result_json?.summary.total_score ?? 0)],
+                        ['条目数', String(scoringResult.result_json?.summary.item_count ?? 0)],
+                        ['错误码', scoringResult.error_code ?? '-'],
+                        ['错误信息', scoringResult.error_message ?? '-'],
+                      ]}
+                    />
+                    {scoringResult.result_json ? (
+                      <div className="scoring-result">
+                        {scoringResult.result_json.items.length === 0 ? (
+                          <MutedText>没有评分条目。</MutedText>
+                        ) : (
+                          scoringResult.result_json.items.map((item) => <ScoringItemRow key={`${item.item_name}-${item.category}`} item={item} />)
+                        )}
+                      </div>
+                    ) : null}
+                  </>
+                ) : (
+                  <EmptyState title="没有评分运行" description="运行创建评分后，这里会展示评分结果和证据引用。">
+                    <ShieldAlert size={18} />
+                  </EmptyState>
+                )}
+              </div>
+
+              <div className="recent-list">
+                {recentScoringRuns.length > 0 ? (
+                  recentScoringRuns.map((run) => (
+                    <RecentItem
+                      key={run.scoring_run_id}
+                      active={run.scoring_run_id === workspace.selectedScoringRunId}
+                      primary={`${run.scoring_run_id} · ${run.status}`}
+                      secondary={`${run.document_id} · ${run.result_json?.summary.total_score ?? 0} 分`}
+                      onClick={() => {
+                        setWorkspace((current) => ({ ...current, selectedScoringRunId: run.scoring_run_id }));
+                        setScoringResult(run);
+                        setScoringForm((current) => ({ ...current, runId: run.scoring_run_id }));
+                      }}
+                    >
+                      <span className="mono">{run.requirement_run_id}</span>
+                    </RecentItem>
+                  ))
+                ) : (
+                  <MutedText>当前项目还没有评分运行。</MutedText>
+                )}
+              </div>
             </div>
-          </div>
-        </section>
+          </section>
+        </WorkflowStage>
 
-        <section className="panel panel-system">
-          <SectionHeading icon={<Activity size={16} />} title="系统状态" subtitle="健康检查与就绪状态" />
-          <StatusBanner
-            feedback={{
-              tone: system.loading ? 'loading' : system.error ? 'error' : 'success',
-              title: system.loading ? 'CHECKING_SYSTEM' : system.error ? 'SYSTEM_ERROR' : 'SYSTEM_READY',
-              message: system.loading
-                ? '正在读取 /health 和 /ready。'
-                : system.error
-                  ? system.error
-                  : '后端已就绪。',
-            }}
+        <WorkflowStage
+          step="04"
+          title="导出与状态"
+          description="确认结果后导出项目、矩阵或审核报告，再检查后端和 OCR 就绪状态。"
+          bodyClass="one"
+        >
+          <ExportCenter
+            projectId={workspace.selectedProjectId}
+            approvalToken={exportApproval}
           />
-          {system.error ? (
-            <EmptyState title="系统状态读取失败" description={system.error}>
-              <AlertCircle size={18} />
-            </EmptyState>
-          ) : system.ready ? (
-            <KeyValueGrid
-              items={[
-                ['health', system.health?.status ?? '-'],
-                ['database', system.ready.database],
-                ['OCR worker enabled', String(system.ready.ocr_worker.enabled)],
-                ['OCR worker running', String(system.ready.ocr_worker.running)],
-                ['OCR thread alive', String(system.ready.ocr_worker.thread_alive)],
-                ['stop requested', String(system.ready.ocr_worker.stop_requested)],
-                ['last error type', system.ready.ocr_worker.last_error_type ?? '-'],
-              ]}
+
+          <section className="panel panel-system">
+            <SectionHeading icon={<Activity size={16} />} title="系统状态" subtitle="健康检查与就绪状态" />
+            <StatusBanner
+              feedback={{
+                tone: system.loading ? 'loading' : system.error ? 'error' : 'success',
+                title: system.loading ? 'CHECKING_SYSTEM' : system.error ? 'SYSTEM_ERROR' : 'SYSTEM_READY',
+                message: system.loading
+                  ? '正在读取 /health 和 /ready。'
+                  : system.error
+                    ? system.error
+                    : '后端已就绪。',
+              }}
             />
-          ) : null}
-        </section>
+            {system.error ? (
+              <EmptyState title="系统状态读取失败" description={system.error}>
+                <AlertCircle size={18} />
+              </EmptyState>
+            ) : system.ready ? (
+              <KeyValueGrid
+                items={[
+                  ['health', system.health?.status ?? '-'],
+                  ['database', system.ready.database],
+                  ['OCR worker enabled', String(system.ready.ocr_worker.enabled)],
+                  ['OCR worker running', String(system.ready.ocr_worker.running)],
+                  ['OCR thread alive', String(system.ready.ocr_worker.thread_alive)],
+                  ['stop requested', String(system.ready.ocr_worker.stop_requested)],
+                  ['last error type', system.ready.ocr_worker.last_error_type ?? '-'],
+                ]}
+              />
+            ) : null}
+          </section>
+        </WorkflowStage>
       </main>
     </div>
   );
