@@ -10,7 +10,7 @@
 - Phase 1 文档解析闭环：已完成。公开/合成文档上传、本地 PDF/DOCX 解析、blocks/tables 落库、OCR 任务状态机和本地 worker 已可用。
 - Phase 2 核心分析 Agent：已完成。评分项抽取、需求项抽取、技术参数抽取和项目级 AnalysisRun 编排已经落地，支持多文档选集、子运行复用和确定性评分聚合。
 - Phase 3 规则校验与 Review：部分完成。响应矩阵、确定性规则校验、人工审核状态机（含审核历史、乐观锁）和 ReviewAgent 已落地，生产级认证授权仍待补齐。
-- Phase 4 导出与恢复：部分完成。项目 JSON、响应矩阵 XLSX、审核报告 DOCX、不可变快照、导出运行、权限下载、审计、7 天本地制品过期和 reconciliation 已实现；对象存储和完整 checkpoint 恢复仍未完成。
+- Phase 4 导出与恢复：部分完成。项目 JSON、响应矩阵 XLSX、审核报告 DOCX、不可变快照、导出运行、权限下载、审计、7 天本地制品过期和 reconciliation 已实现；AnalysisRun 阶段级 checkpoint 恢复和子运行复用已补齐，对象存储和完整跨组件 checkpoint 恢复仍未完成。
 
 ## 当前能力
 
@@ -37,6 +37,7 @@
   - 技术参数抽取服务、幂等、lease 恢复、结构化持久化和证据校验
   - 需求项抽取服务与响应矩阵、规则校验、人工审核编排
   - 项目级 AnalysisRun 编排，用于串联需求抽取、评分抽取、技术参数抽取、响应矩阵初始化和规则校验，并输出评分汇总与规范化评分项
+  - AnalysisRun 阶段级恢复、子运行复用、已完成阶段跳过和矩阵人审保护
   - OCR task 的 lease claim / takeover / fencing 和 DB-backed polling worker
 - `providers/`
   - LLM 抽象和 Fake Provider
@@ -68,7 +69,7 @@
   - 检索服务
   - 评分抽取
   - 技术参数 HTTP 创建、查询、持久化、幂等、未配置和跨项目隔离
-  - AnalysisRun 成功编排、阶段失败、幂等、跨项目隔离、未配置 Provider 和恢复边界
+  - AnalysisRun 成功编排、阶段失败、幂等、跨项目隔离、未配置 Provider、阶段级恢复和恢复边界
   - 需求规则、审核状态流转、审核并发冲突
   - HTTP 全链路、安全边界、幂等和错误响应
 

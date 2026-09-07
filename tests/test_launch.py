@@ -649,8 +649,11 @@ def test_public_demo_local_development_allows_noop_artifact_scanner(
             "BID_AGENT_ENVIRONMENT": "development",
             "BID_AGENT_OCR_PROVIDER_KIND": "fake",
             "BID_AGENT_ARTIFACT_STORAGE": "s3",
+            "BID_AGENT_S3_ENDPOINT_URL": "https://127.0.0.1:9000",
             "BID_AGENT_S3_BUCKET": "artifacts",
             "BID_AGENT_S3_REGION": "cn-north-1",
+            "BID_AGENT_S3_ACCESS_KEY_ID": "test-access-key",
+            "BID_AGENT_S3_SECRET_ACCESS_KEY": "test-secret-key",
             "BID_AGENT_ARTIFACT_SCANNER": "clamav",
         },
         {
@@ -751,8 +754,11 @@ def test_s3_artifact_storage_requires_startup_configuration(
         "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
         "BID_AGENT_OCR_PROVIDER_KIND": "fake",
         "BID_AGENT_ARTIFACT_STORAGE": "s3",
+        "BID_AGENT_S3_ENDPOINT_URL": "https://127.0.0.1:9000",
         "BID_AGENT_S3_BUCKET": "artifacts",
         "BID_AGENT_S3_REGION": "cn-north-1",
+        "BID_AGENT_S3_ACCESS_KEY_ID": "test-access-key",
+        "BID_AGENT_S3_SECRET_ACCESS_KEY": "test-secret-key",
     }
     env.pop(missing_key)
 
@@ -787,13 +793,77 @@ def test_s3_artifact_storage_rejects_invalid_startup_parameters(
         "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
         "BID_AGENT_OCR_PROVIDER_KIND": "fake",
         "BID_AGENT_ARTIFACT_STORAGE": "s3",
+        "BID_AGENT_S3_ENDPOINT_URL": "https://127.0.0.1:9000",
         "BID_AGENT_S3_BUCKET": "artifacts",
         "BID_AGENT_S3_REGION": "cn-north-1",
+        "BID_AGENT_S3_ACCESS_KEY_ID": "test-access-key",
+        "BID_AGENT_S3_SECRET_ACCESS_KEY": "test-secret-key",
         key: value,
     }
 
     with pytest.raises(RuntimeError, match=expected_message):
         create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+
+@pytest.mark.parametrize(
+    ("missing_key", "expected_message"),
+    [
+        (
+            "BID_AGENT_S3_ENDPOINT_URL",
+            "BID_AGENT_S3_ENDPOINT_URL is required",
+        ),
+        (
+            "BID_AGENT_S3_ACCESS_KEY_ID",
+            "BID_AGENT_S3_ACCESS_KEY_ID is required when BID_AGENT_ARTIFACT_STORAGE=s3",
+        ),
+        (
+            "BID_AGENT_S3_SECRET_ACCESS_KEY",
+            "BID_AGENT_S3_SECRET_ACCESS_KEY is required when BID_AGENT_ARTIFACT_STORAGE=s3",
+        ),
+    ],
+)
+def test_s3_artifact_storage_requires_endpoint_and_authentication_source(
+    tmp_path: Path,
+    missing_key: str,
+    expected_message: str,
+) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_ARTIFACT_STORAGE": "s3",
+        "BID_AGENT_S3_ENDPOINT_URL": "https://127.0.0.1:9000",
+        "BID_AGENT_S3_BUCKET": "artifacts",
+        "BID_AGENT_S3_REGION": "cn-north-1",
+        "BID_AGENT_S3_ACCESS_KEY_ID": "test-access-key",
+        "BID_AGENT_S3_SECRET_ACCESS_KEY": "test-secret-key",
+    }
+    env.pop(missing_key)
+
+    with pytest.raises(RuntimeError, match=expected_message):
+        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+
+def test_s3_artifact_storage_accepts_cloud_identity_without_static_credentials(
+    tmp_path: Path,
+) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_ARTIFACT_STORAGE": "s3",
+        "BID_AGENT_S3_ENDPOINT_URL": "https://127.0.0.1:9000",
+        "BID_AGENT_S3_BUCKET": "artifacts",
+        "BID_AGENT_S3_REGION": "cn-north-1",
+        "AWS_ROLE_ARN": "arn:aws:iam::123456789012:role/bid-agent",
+        "AWS_WEB_IDENTITY_TOKEN_FILE": "/var/run/secrets/eks.amazonaws.com/serviceaccount/token",
+        "BID_AGENT_ARTIFACT_SCANNER": "clamav",
+    }
+
+    app = create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+    bundle = cast(Any, app.state.bundle)
+    assert isinstance(bundle.artifact_storage, S3ArtifactStorageProvider)
+    assert bundle.artifact_storage.access_key_id is None
+    assert bundle.artifact_storage.secret_access_key is None
 
 
 def test_invalid_artifact_storage_kind_fails_at_startup(tmp_path: Path) -> None:
@@ -841,8 +911,11 @@ def test_public_demo_s3_storage_requires_real_artifact_scanner(tmp_path: Path) -
         "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
         "BID_AGENT_OCR_PROVIDER_KIND": "fake",
         "BID_AGENT_ARTIFACT_STORAGE": "s3",
+        "BID_AGENT_S3_ENDPOINT_URL": "https://127.0.0.1:9000",
         "BID_AGENT_S3_BUCKET": "artifacts",
         "BID_AGENT_S3_REGION": "cn-north-1",
+        "BID_AGENT_S3_ACCESS_KEY_ID": "test-access-key",
+        "BID_AGENT_S3_SECRET_ACCESS_KEY": "test-secret-key",
         "BID_AGENT_ARTIFACT_SCANNER": "noop",
     }
 

@@ -23,6 +23,9 @@ from domain.document import (
     AnalysisRunView,
     DocumentRecord,
     DocumentStatus,
+    RequirementRunStatus,
+    ScoringRunStatus,
+    TechnicalParameterRunStatus,
 )
 from infrastructure.document_repository import (
     RUN_LEASE_SECONDS_DEFAULT,
@@ -152,10 +155,51 @@ class AnalysisRunService:
         )
         if run_record.request_fingerprint != request_fingerprint:
             raise ValueError("idempotency_key was already used for a different analysis request")
-        if run_record.status in {AnalysisRunStatus.COMPLETED, AnalysisRunStatus.FAILED}:
-            return run_record
-
         lease_owner = _lease_owner()
+        if run_record.status is AnalysisRunStatus.COMPLETED:
+            return run_record
+        if run_record.status is AnalysisRunStatus.FAILED:
+            if run_record.error_code == ANALYSIS_RECOVERY_EXHAUSTED_ERROR_CODE:
+                return run_record
+            if self.document_repository.claim_analysis_run(
+                project_id=project_id,
+                operation_name=ANALYSIS_RUN_OPERATION,
+                idempotency_key=effective_idempotency_key,
+                request_fingerprint=request_fingerprint,
+                lease_owner=lease_owner,
+                lease_seconds=self.lease_seconds,
+            ):
+                return self._execute_analysis(
+                    document_api=document_api,
+                    run_record=run_record,
+                    execution_context=execution_context,
+                    request_fingerprint=request_fingerprint,
+                    lease_owner=lease_owner,
+                    selected_document_ids=selected_document_ids,
+                    timeout_seconds=timeout_seconds,
+                    max_retries=max_retries,
+                )
+            current_run = self.document_repository.get_analysis_run(
+                project_id=project_id,
+                operation_name=ANALYSIS_RUN_OPERATION,
+                idempotency_key=effective_idempotency_key,
+            )
+            if current_run is None:
+                raise RuntimeError("analysis run disappeared during recovery")
+            if current_run.status is AnalysisRunStatus.RUNNING:
+                return self._wait_for_analysis_run(
+                    document_api=document_api,
+                    project_id=project_id,
+                    selected_document_ids=selected_document_ids,
+                    execution_context=execution_context,
+                    request_fingerprint=request_fingerprint,
+                    idempotency_key=effective_idempotency_key,
+                    deadline=monotonic() + max(timeout_seconds, 1.0),
+                    timeout_seconds=timeout_seconds,
+                    max_retries=max_retries,
+                )
+            return current_run
+
         if self.document_repository.claim_analysis_run(
             project_id=project_id,
             operation_name=ANALYSIS_RUN_OPERATION,
@@ -511,6 +555,14 @@ class AnalysisRunService:
                 stage=AnalysisRunStage.REQUIREMENT_EXTRACTION,
                 document_id=document_id,
             )
+            child_run = self.document_repository.get_requirement_run(
+                project_id=run_record.project_id,
+                operation_name=REQUIREMENT_EXTRACTION_OPERATION,
+                idempotency_key=child_key,
+            )
+            if child_run is not None and child_run.status is RequirementRunStatus.COMPLETED:
+                child_run_ids.append(child_run.run_id)
+                continue
             result = document_api.extract_requirements(
                 project_id=run_record.project_id,
                 document_id=document_id,
@@ -585,6 +637,14 @@ class AnalysisRunService:
                 stage=AnalysisRunStage.TECHNICAL_PARAMETER_EXTRACTION,
                 document_id=document_id,
             )
+            child_run = self.document_repository.get_technical_parameter_run(
+                project_id=run_record.project_id,
+                operation_name=TECHNICAL_PARAMETER_EXTRACTION_OPERATION,
+                idempotency_key=child_key,
+            )
+            if child_run is not None and child_run.status is TechnicalParameterRunStatus.COMPLETED:
+                child_run_ids.append(child_run.run_id)
+                continue
             result = document_api.extract_technical_parameters(
                 project_id=run_record.project_id,
                 document_id=document_id,
@@ -660,6 +720,16 @@ class AnalysisRunService:
                 stage=AnalysisRunStage.SCORING_EXTRACTION,
                 document_id=document_id,
             )
+            child_run = self.document_repository.get_scoring_run(
+                project_id=run_record.project_id,
+                operation_name=SCORING_EXTRACTION_OPERATION,
+                idempotency_key=child_key,
+            )
+            if child_run is not None and child_run.status is ScoringRunStatus.COMPLETED:
+                child_run_ids.append(child_run.run_id)
+                if child_run.result_json is not None:
+                    child_results.append(child_run.result_json)
+                continue
             result = document_api.extract_scoring(
                 project_id=run_record.project_id,
                 requirement_run_id=requirement_run.run_id,

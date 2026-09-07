@@ -281,9 +281,9 @@ export BID_AGENT_S3_READ_TIMEOUT_SECONDS=30
 export BID_AGENT_S3_MAX_ATTEMPTS=3
 ```
 
-`BID_AGENT_S3_BUCKET` 和 `BID_AGENT_S3_REGION` 是 S3 模式启动必填项；`BID_AGENT_S3_PRESIGN_SECONDS`、连接/读取 timeout 和 `BID_AGENT_S3_MAX_ATTEMPTS` 如果配置非法，也会在 `api.launch:create_deployment_app` 启动期失败，不等到 export/download 请求路径。
+`BID_AGENT_S3_ENDPOINT_URL`、`BID_AGENT_S3_BUCKET` 和 `BID_AGENT_S3_REGION` 是 S3 模式启动必填项；`BID_AGENT_S3_PRESIGN_SECONDS`、连接/读取 timeout 和 `BID_AGENT_S3_MAX_ATTEMPTS` 如果配置非法，也会在 `api.launch:create_deployment_app` 启动期失败，不等到 export/download 请求路径。
 
-访问密钥通过部署平台 Secret 注入 `BID_AGENT_S3_ACCESS_KEY_ID` 和 `BID_AGENT_S3_SECRET_ACCESS_KEY`，不得写入镜像、仓库或普通日志。S3 endpoint 会进入启动期 Provider 安全校验；PRIVATE 环境必须将其配置为允许的内网地址。启动期错误只指向配置变量，不回显 credential、bucket 内部路径、本地绝对路径或 storage key。
+访问密钥通过部署平台 Secret 注入 `BID_AGENT_S3_ACCESS_KEY_ID` 和 `BID_AGENT_S3_SECRET_ACCESS_KEY`，不得写入镜像、仓库或普通日志；如果运行环境使用云身份，则必须显式提供对应的身份环境变量。S3 endpoint 会进入启动期 Provider 安全校验；PRIVATE 环境必须将其配置为允许的内网地址。启动期错误只指向配置变量，不回显 credential、bucket 内部路径、本地绝对路径或 storage key。
 
 下载请求仍先由服务端执行项目归属、`project.export`、运行状态、过期、对象大小和 SHA-256 校验。S3 模式校验成功后只返回短时 `307` 预签名地址，不向客户端暴露 bucket、内部路径或长期公开 URL；本地模式保持原始文件响应。
 

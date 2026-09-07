@@ -2048,12 +2048,14 @@ class DocumentRepository:
                     lease_owner = ?,
                     lease_expires_at = datetime('now', ?),
                     attempt_count = attempt_count + 1,
+                    error_code = NULL,
+                    error_message = NULL,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE project_id = ?
                   AND operation_name = ?
                   AND idempotency_key = ?
                   AND request_fingerprint = ?
-                  AND status = ?
+                  AND status IN (?, ?)
                 """,
                 (
                     AnalysisRunStatus.RUNNING.value,
@@ -2064,6 +2066,7 @@ class DocumentRepository:
                     idempotency_key,
                     request_fingerprint,
                     AnalysisRunStatus.PENDING.value,
+                    AnalysisRunStatus.FAILED.value,
                 ),
             )
         return cursor.rowcount > 0

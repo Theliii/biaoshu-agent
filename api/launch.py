@@ -616,6 +616,41 @@ def _raise_if_remote_trace_provider_unsupported(config: TraceDeploymentConfig) -
         )
 
 
+_S3_CLOUD_IDENTITY_ENV_KEYS = frozenset(
+    {
+        "AWS_ROLE_ARN",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        "AWS_PROFILE",
+        "AWS_DEFAULT_PROFILE",
+    }
+)
+
+
+def _s3_cloud_identity_configured(environment: Mapping[str, str]) -> bool:
+    return any(environment.get(key, "").strip() for key in _S3_CLOUD_IDENTITY_ENV_KEYS)
+
+
+def _resolve_s3_authentication(
+    *, environment: Mapping[str, str], when: str
+) -> tuple[str | None, str | None]:
+    access_key_id = environment.get("BID_AGENT_S3_ACCESS_KEY_ID", "").strip()
+    secret_access_key = environment.get("BID_AGENT_S3_SECRET_ACCESS_KEY", "").strip()
+    if access_key_id or secret_access_key:
+        if not access_key_id:
+            raise RuntimeError(f"BID_AGENT_S3_ACCESS_KEY_ID is required when {when}")
+        if not secret_access_key:
+            raise RuntimeError(f"BID_AGENT_S3_SECRET_ACCESS_KEY is required when {when}")
+        return access_key_id, secret_access_key
+    if _s3_cloud_identity_configured(environment):
+        return None, None
+    raise RuntimeError(
+        f"{when} requires BID_AGENT_S3_ACCESS_KEY_ID and BID_AGENT_S3_SECRET_ACCESS_KEY, "
+        "or a cloud identity such as AWS_ROLE_ARN and AWS_WEB_IDENTITY_TOKEN_FILE"
+    )
+
+
 def _build_artifact_storage(
     *, data_dir: Path, environment: Mapping[str, str]
 ) -> ArtifactStorageProvider:
@@ -624,20 +659,30 @@ def _build_artifact_storage(
         return LocalArtifactStorageProvider((data_dir / "exports").resolve().parent)
     if kind != "s3":
         raise RuntimeError("BID_AGENT_ARTIFACT_STORAGE must be local or s3")
+    when = "BID_AGENT_ARTIFACT_STORAGE=s3"
+    endpoint_url = _required_environment_value(
+        environment,
+        "BID_AGENT_S3_ENDPOINT_URL",
+        when=when,
+    )
+    access_key_id, secret_access_key = _resolve_s3_authentication(
+        environment=environment,
+        when=when,
+    )
     return S3ArtifactStorageProvider(
         bucket=_required_environment_value(
             environment,
             "BID_AGENT_S3_BUCKET",
-            when="BID_AGENT_ARTIFACT_STORAGE=s3",
+            when=when,
         ),
         region=_required_environment_value(
             environment,
             "BID_AGENT_S3_REGION",
-            when="BID_AGENT_ARTIFACT_STORAGE=s3",
+            when=when,
         ),
-        endpoint_url=environment.get("BID_AGENT_S3_ENDPOINT_URL", "").strip() or None,
-        access_key_id=environment.get("BID_AGENT_S3_ACCESS_KEY_ID", "").strip() or None,
-        secret_access_key=environment.get("BID_AGENT_S3_SECRET_ACCESS_KEY", "").strip() or None,
+        endpoint_url=endpoint_url,
+        access_key_id=access_key_id,
+        secret_access_key=secret_access_key,
         prefix=environment.get("BID_AGENT_S3_PREFIX", "").strip(),
         presign_seconds=_parse_int_environment_value(
             environment,

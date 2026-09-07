@@ -1222,6 +1222,359 @@ def test_analysis_run_recovery_reuses_completed_scoring_children(tmp_path: Path)
     assert len(repository.list_scoring_runs(project_id=project_id)) == 1
 
 
+def test_analysis_run_recovers_from_scoring_failure_without_rerunning_requirement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = TestClient(
+        _app(
+            tmp_path / "data",
+            with_scoring_provider=True,
+            with_technical_parameter_provider=True,
+        )
+    )
+    project_id = _create_project(client, name="Analysis scoring recovery")
+    document_id = _upload(
+        client,
+        project_id=project_id,
+        paragraph=f"{TENDER_PARAGRAPH}\n评分项：开放接口能力 20 分，需提供接口清单。",
+    )
+    _parse(client, document_id=document_id)
+
+    bundle = cast(Any, client.app).state.bundle
+    requirement_service = bundle.requirement_service
+    scoring_service = bundle.scoring_service
+    assert requirement_service is not None
+    assert scoring_service is not None
+    requirement_calls = {"count": 0}
+    scoring_calls = {"count": 0}
+    original_requirement_extract = type(requirement_service).extract_requirements
+    original_scoring_extract = type(scoring_service).extract_scoring
+
+    def requirement_wrapper(self: Any, **kwargs: object) -> Any:
+        requirement_calls["count"] += 1
+        return original_requirement_extract(self, **kwargs)
+
+    def scoring_wrapper(self: Any, **kwargs: object) -> Any:
+        scoring_calls["count"] += 1
+        if scoring_calls["count"] == 1:
+            return {
+                "status": "failed",
+                "error_code": "forced_scoring_failure",
+                "error_message": "forced scoring failure",
+            }
+        return original_scoring_extract(self, **kwargs)
+
+    monkeypatch.setattr(type(requirement_service), "extract_requirements", requirement_wrapper)
+    monkeypatch.setattr(type(scoring_service), "extract_scoring", scoring_wrapper)
+
+    first = client.post(
+        f"/v1/projects/{project_id}/analysis-runs",
+        json={"max_retries": 0},
+        headers={"Idempotency-Key": "analysis-scoring-recovery"},
+    )
+    assert first.status_code == 200, _json(first)
+    failed_run = _json(first)["analysis_run"]
+    assert failed_run["status"] == "failed"
+    stages = {stage["stage"]: stage for stage in failed_run["stages"]}
+    assert stages["REQUIREMENT_EXTRACTION"]["status"] == "SUCCEEDED"
+    assert stages["SCORING_EXTRACTION"]["status"] == "FAILED"
+    assert stages["TECHNICAL_PARAMETER_EXTRACTION"]["status"] == "SKIPPED"
+    assert requirement_calls["count"] == 1
+    assert scoring_calls["count"] == 1
+
+    second = client.post(
+        f"/v1/projects/{project_id}/analysis-runs",
+        json={"max_retries": 0},
+        headers={"Idempotency-Key": "analysis-scoring-recovery"},
+    )
+    assert second.status_code == 200, _json(second)
+    recovered = _json(second)["analysis_run"]
+    assert recovered["status"] == "completed"
+    assert requirement_calls["count"] == 1
+    assert scoring_calls["count"] == 2
+    assert (
+        recovered["result_json"]["requirement_run_id"]
+        == failed_run["result_json"]["requirement_run_id"]
+    )
+    assert len(bundle.document_repository.list_requirement_runs(project_id=project_id)) == 1
+    assert len(bundle.document_repository.list_scoring_runs(project_id=project_id)) == 1
+
+
+def test_analysis_run_recovers_from_technical_parameter_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = TestClient(
+        _app(
+            tmp_path / "data",
+            with_scoring_provider=True,
+            with_technical_parameter_provider=True,
+        )
+    )
+    project_id = _create_project(client, name="Analysis technical recovery")
+    document_id = _upload(
+        client,
+        project_id=project_id,
+        paragraph=f"{TENDER_PARAGRAPH}\n评分项：开放接口能力 20 分，需提供接口清单。",
+    )
+    _parse(client, document_id=document_id)
+
+    bundle = cast(Any, client.app).state.bundle
+    requirement_service = bundle.requirement_service
+    scoring_service = bundle.scoring_service
+    technical_service = bundle.technical_parameter_service
+    assert requirement_service is not None
+    assert scoring_service is not None
+    assert technical_service is not None
+    requirement_calls = {"count": 0}
+    scoring_calls = {"count": 0}
+    technical_calls = {"count": 0}
+    original_requirement_extract = type(requirement_service).extract_requirements
+    original_scoring_extract = type(scoring_service).extract_scoring
+    original_technical_extract = type(technical_service).extract_technical_parameters
+
+    def requirement_wrapper(self: Any, **kwargs: object) -> Any:
+        requirement_calls["count"] += 1
+        return original_requirement_extract(self, **kwargs)
+
+    def scoring_wrapper(self: Any, **kwargs: object) -> Any:
+        scoring_calls["count"] += 1
+        return original_scoring_extract(self, **kwargs)
+
+    def technical_wrapper(self: Any, **kwargs: object) -> Any:
+        technical_calls["count"] += 1
+        if technical_calls["count"] == 1:
+            return {
+                "status": "failed",
+                "error_code": "forced_technical_failure",
+                "error_message": "forced technical parameter failure",
+            }
+        return original_technical_extract(self, **kwargs)
+
+    monkeypatch.setattr(type(requirement_service), "extract_requirements", requirement_wrapper)
+    monkeypatch.setattr(type(scoring_service), "extract_scoring", scoring_wrapper)
+    monkeypatch.setattr(
+        type(technical_service),
+        "extract_technical_parameters",
+        technical_wrapper,
+    )
+
+    first = client.post(
+        f"/v1/projects/{project_id}/analysis-runs",
+        json={"max_retries": 0},
+        headers={"Idempotency-Key": "analysis-technical-recovery"},
+    )
+    assert first.status_code == 200, _json(first)
+    failed_run = _json(first)["analysis_run"]
+    assert failed_run["status"] == "failed"
+    stages = {stage["stage"]: stage for stage in failed_run["stages"]}
+    assert stages["REQUIREMENT_EXTRACTION"]["status"] == "SUCCEEDED"
+    assert stages["SCORING_EXTRACTION"]["status"] == "SUCCEEDED"
+    assert stages["TECHNICAL_PARAMETER_EXTRACTION"]["status"] == "FAILED"
+    assert stages["RESPONSE_MATRIX_INITIALIZATION"]["status"] == "SKIPPED"
+    assert requirement_calls["count"] == 1
+    assert scoring_calls["count"] == 1
+    assert technical_calls["count"] == 1
+
+    second = client.post(
+        f"/v1/projects/{project_id}/analysis-runs",
+        json={"max_retries": 0},
+        headers={"Idempotency-Key": "analysis-technical-recovery"},
+    )
+    assert second.status_code == 200, _json(second)
+    recovered = _json(second)["analysis_run"]
+    assert recovered["status"] == "completed"
+    assert requirement_calls["count"] == 1
+    assert scoring_calls["count"] == 1
+    assert technical_calls["count"] == 2
+    assert (
+        recovered["result_json"]["requirement_run_id"]
+        == failed_run["result_json"]["requirement_run_id"]
+    )
+    assert recovered["result_json"]["technical_parameter_run_id"]
+    assert len(bundle.document_repository.list_requirement_runs(project_id=project_id)) == 1
+    assert len(bundle.document_repository.list_scoring_runs(project_id=project_id)) == 1
+    assert len(bundle.document_repository.list_technical_parameter_runs(project_id=project_id)) == 1
+
+
+def test_analysis_run_recovery_preserves_reviewed_matrix_rows(
+    tmp_path: Path,
+) -> None:
+    client = TestClient(
+        _app(
+            tmp_path / "data",
+            with_scoring_provider=True,
+            with_technical_parameter_provider=True,
+        )
+    )
+    project_id = _create_project(client, name="Analysis matrix recovery")
+    document_id = _upload(
+        client,
+        project_id=project_id,
+        paragraph=f"{TENDER_PARAGRAPH}\n评分项：开放接口能力 20 分，需提供接口清单。",
+    )
+    _parse(client, document_id=document_id)
+
+    baseline = client.post(
+        f"/v1/projects/{project_id}/analysis-runs",
+        json={"max_retries": 0},
+        headers={"Idempotency-Key": "analysis-matrix-baseline"},
+    )
+    assert baseline.status_code == 200, _json(baseline)
+    baseline_run = _json(baseline)["analysis_run"]
+    assert baseline_run["status"] == "completed"
+
+    item, requirement = _mandatory_item(client, project_id=project_id)
+    evidence = requirement["evidence"][0]
+    updated = client.patch(
+        f"/v1/response-matrix/{item['matrix_item_id']}?project_id={project_id}",
+        json={
+            "expected_version": item["version"],
+            "response_text": "已提供有效的营业执照副本，见企业资质附件。",
+            "evidence": [
+                {
+                    "document_id": evidence["document_id"],
+                    "page_number": evidence["page_number"],
+                    "block_id": evidence["block_id"],
+                }
+            ],
+        },
+    )
+    assert updated.status_code == 200, _json(updated)
+    validated = client.post(f"/v1/projects/{project_id}/response-matrix:validate")
+    assert validated.status_code == 200, _json(validated)
+    validated_item = next(
+        entry
+        for entry in _json(validated)["items"]
+        if entry["matrix_item_id"] == item["matrix_item_id"]
+    )
+    assert validated_item["validation_status"] == "PASS"
+
+    submitted = client.post(
+        f"/v1/response-matrix/{item['matrix_item_id']}:review?project_id={project_id}",
+        json={
+            "review_status": "NEEDS_REVIEW",
+            "expected_version": validated_item["version"],
+            "review_comment": "提交复核",
+        },
+    )
+    assert submitted.status_code == 200, _json(submitted)
+    submitted_item = _json(submitted)["item"]
+    approved = client.post(
+        f"/v1/response-matrix/{item['matrix_item_id']}:review?project_id={project_id}",
+        json={
+            "review_status": "APPROVED",
+            "expected_version": submitted_item["version"],
+            "review_comment": "证据齐全，通过",
+        },
+    )
+    assert approved.status_code == 200, _json(approved)
+    approved_item = _json(approved)["item"]
+    assert approved_item["review_status"] == "APPROVED"
+
+    first = client.post(
+        f"/v1/projects/{project_id}/analysis-runs",
+        json={"max_retries": 0},
+        headers={
+            "Idempotency-Key": "analysis-matrix-recovery",
+            "x-request-id": "analysis-matrix-recovery-request",
+        },
+    )
+    assert first.status_code == 200, _json(first)
+    failed_run = _json(first)["analysis_run"]
+    assert failed_run["status"] == "failed"
+    baseline_result = baseline_run["result_json"]
+    synthetic_stages = [
+        AnalysisRunStageRecord(
+            stage=AnalysisRunStage.REQUIREMENT_EXTRACTION,
+            status=AnalysisRunStageStatus.SUCCEEDED,
+            requirement_run_id=cast(str, baseline_result["requirement_run_id"]),
+        ).model_dump(mode="json"),
+        AnalysisRunStageRecord(
+            stage=AnalysisRunStage.SCORING_EXTRACTION,
+            status=AnalysisRunStageStatus.SUCCEEDED,
+            scoring_run_ids=cast(list[str], baseline_result["scoring_run_ids"]),
+            scoring_item_count=cast(int, baseline_result["scoring_item_count"]),
+            canonical_scoring_item_count=cast(int, baseline_result["canonical_scoring_item_count"]),
+        ).model_dump(mode="json"),
+        AnalysisRunStageRecord(
+            stage=AnalysisRunStage.TECHNICAL_PARAMETER_EXTRACTION,
+            status=AnalysisRunStageStatus.SUCCEEDED,
+            technical_parameter_run_id=cast(str, baseline_result["technical_parameter_run_id"]),
+        ).model_dump(mode="json"),
+        AnalysisRunStageRecord(
+            stage=AnalysisRunStage.RESPONSE_MATRIX_INITIALIZATION,
+            status=AnalysisRunStageStatus.FAILED,
+            error_code="response_matrix_initialization_failed",
+            error_message="forced matrix initialization failure",
+        ).model_dump(mode="json"),
+        AnalysisRunStageRecord(
+            stage=AnalysisRunStage.VALIDATION,
+            status=AnalysisRunStageStatus.SKIPPED,
+        ).model_dump(mode="json"),
+    ]
+    synthetic_result = {
+        "canonical_scoring_item_count": cast(int, baseline_result["canonical_scoring_item_count"]),
+        "canonical_scoring_items": baseline_result["canonical_scoring_items"],
+        "document_count": 1,
+        "document_ids": [document_id],
+        "matrix_item_count": None,
+        "requirement_run_id": cast(str, baseline_result["requirement_run_id"]),
+        "scoring_item_count": cast(int, baseline_result["scoring_item_count"]),
+        "scoring_run_ids": cast(list[str], baseline_result["scoring_run_ids"]),
+        "scoring_summary": baseline_result["scoring_summary"],
+        "technical_parameter_run_id": cast(str, baseline_result["technical_parameter_run_id"]),
+        "validation_item_count": None,
+    }
+    repository = cast(Any, client.app).state.bundle.document_repository
+    with repository._connect() as connection:
+        connection.execute(
+            """
+            UPDATE analysis_runs
+            SET stages_json = ?,
+                result_json = ?,
+                error_code = ?,
+                error_message = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE project_id = ?
+              AND operation_name = ?
+              AND idempotency_key = ?
+            """,
+            (
+                json.dumps(synthetic_stages, ensure_ascii=False, sort_keys=True),
+                json.dumps(synthetic_result, ensure_ascii=False, sort_keys=True),
+                "response_matrix_initialization_failed",
+                "forced matrix initialization failure",
+                project_id,
+                ANALYSIS_RUN_OPERATION,
+                "analysis-matrix-recovery",
+            ),
+        )
+
+    recovered = client.post(
+        f"/v1/projects/{project_id}/analysis-runs",
+        json={"max_retries": 0},
+        headers={
+            "Idempotency-Key": "analysis-matrix-recovery",
+            "x-request-id": "analysis-matrix-recovery-request",
+        },
+    )
+    assert recovered.status_code == 200, _json(recovered)
+    recovered_run = _json(recovered)["analysis_run"]
+    assert recovered_run["status"] == "completed"
+    current_item = next(
+        entry
+        for entry in _json(client.get(f"/v1/projects/{project_id}/response-matrix"))["items"]
+        if entry["matrix_item_id"] == item["matrix_item_id"]
+    )
+    assert current_item["review_status"] == "APPROVED"
+    assert current_item["validation_status"] == approved_item["validation_status"]
+    assert current_item["version"] == approved_item["version"]
+    assert recovered_run["stages"][-2]["status"] == "SUCCEEDED"
+    assert recovered_run["stages"][-1]["status"] == "SUCCEEDED"
+
+
 def test_full_http_chain_from_upload_to_approved_review(tmp_path: Path) -> None:
     client = TestClient(_app(tmp_path / "data"))
     project_id = _create_project(client, name="Chain")

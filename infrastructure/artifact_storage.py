@@ -195,13 +195,21 @@ class S3ArtifactStorageProvider(ArtifactStorageProvider):
         try:
             paginator = self._client_or_create().get_paginator("list_objects_v2")
             objects: list[str] = []
+            object_prefix = f"{self.prefix.strip('/')}/" if self.prefix.strip("/") else ""
             for page in paginator.paginate(Bucket=self.bucket, Prefix=prefix):
                 for item in page.get("Contents", []):
                     key = item.get("Key")
-                    if isinstance(key, str) and key.startswith(self._key("")):
-                        objects.append(
-                            key[len(self.prefix.rstrip("/") + "/") :] if self.prefix else key
-                        )
+                    if not isinstance(key, str) or not key.startswith(prefix):
+                        continue
+                    if object_prefix:
+                        if not key.startswith(object_prefix):
+                            continue
+                        relative_key = key[len(object_prefix) :]
+                    else:
+                        relative_key = key
+                    if not relative_key or ".." in Path(relative_key).parts:
+                        continue
+                    objects.append(relative_key)
             return tuple(sorted(objects))
         except Exception as exc:
             raise StorageError("artifact listing failed") from exc

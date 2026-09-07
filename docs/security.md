@@ -369,9 +369,9 @@
 - storage key 只允许项目隔离的相对路径，禁止绝对路径、`..` 组件和符号链接逃逸。
 - 本地 Provider 使用临时文件、`fsync` 和原子替换；写入失败会清理临时对象。
 - S3 Provider 不生成永久公开 URL。下载必须先完成服务端项目归属、`project.export`、状态、过期、大小和 SHA-256 校验，再返回短时预签名地址。
-- `BID_AGENT_ARTIFACT_STORAGE=s3` 必须在启动期校验 bucket、region、预签名有效期、timeout 和 retry 配置；错误只暴露配置变量名，不回显凭据、bucket 内部路径、本地绝对路径或 storage key。
+- `BID_AGENT_ARTIFACT_STORAGE=s3` 必须在启动期校验 endpoint、bucket、region、预签名有效期、timeout 和 retry 配置；错误只暴露配置变量名，不回显凭据、bucket 内部路径、本地绝对路径或 storage key。
 - S3 endpoint 纳入 `RuntimeSecurityConfig`，PRIVATE 只允许经过网络 allowlist 的内网 endpoint。
-- 对象存储凭据只从 Secret 注入，不进入数据库、审计、错误响应或日志。
+- 对象存储凭据优先从 Secret 注入；如果部署平台使用云身份，则必须显式提供可识别的身份环境，不进入数据库、审计、错误响应或日志。
 - reconciliation 和项目删除按项目列举并清理对象，异常对象或 hash 不一致对象不可下载。
 
 ### 10.9 制品安全扫描与运维治理
