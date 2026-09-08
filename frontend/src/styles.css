@@ -449,6 +449,11 @@ button:disabled {
   border-color: #c7e3cd;
 }
 
+.banner-warning {
+  background: #fff8e9;
+  border-color: #f1d79e;
+}
+
 .banner-error {
   background: #fff2f1;
   border-color: #f0c3c0;

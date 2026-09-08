@@ -25,6 +25,11 @@ import {
 } from 'lucide-react';
 import { ApiError, createApiClient, resolveApiBase } from './api';
 import { buildAiCodegenPrompt } from './aiCodegen';
+import {
+  describeDocumentParseOutcome,
+  describeDocumentStructureOutcome,
+  describeParsePanelNote,
+} from './documentParseState';
 import { ExportCenter } from './ExportCenterPanel';
 import type {
   AuditEvent,
@@ -71,7 +76,7 @@ import {
   type WorkspaceState,
 } from './workspace';
 
-type FeedbackTone = 'idle' | 'loading' | 'success' | 'error';
+type FeedbackTone = 'idle' | 'loading' | 'success' | 'warning' | 'error';
 
 interface FeedbackState {
   tone: FeedbackTone;
@@ -810,6 +815,7 @@ function App() {
     () => sortByNewest(workspace.recentScoringRuns),
     [workspace.recentScoringRuns],
   );
+  const parsePanelNote = describeParsePanelNote(currentParseTask, parsedDocument);
 
   useEffect(() => {
     if (typeof window === 'undefined') {
@@ -1207,9 +1213,7 @@ function App() {
       setCurrentParseTask(data.parse_task);
       await refreshDocuments(workspace.selectedProjectId);
       setDocumentFeedback({
-        tone: 'success',
-        title: 'DOCUMENT_PARSED',
-        message: data.parsed_document ? `解析完成，得到 ${data.parsed_document.blocks.length} 个块。` : `解析完成，当前未生成结构化正文。`,
+        ...describeDocumentParseOutcome(data),
         requestId,
       });
     } catch (error) {
@@ -1237,13 +1241,17 @@ function App() {
         workspace.selectedProjectId,
       );
       setSelectedDocument(data.document);
-      setParsedDocument((current) =>
-        current ? { ...current, document: data.document, blocks: data.blocks } : { document: data.document, blocks: data.blocks, tables: [] },
-      );
+      if (data.document.status === 'parsed') {
+        setParsedDocument((current) =>
+          current
+            ? { ...current, document: data.document, blocks: data.blocks }
+            : { document: data.document, blocks: data.blocks, tables: [] },
+        );
+      } else {
+        setParsedDocument(null);
+      }
       setDocumentFeedback({
-        tone: 'success',
-        title: 'BLOCKS_LOADED',
-        message: `${data.blocks.length} 个 blocks 已加载。`,
+        ...describeDocumentStructureOutcome(data.document, 'blocks', data.blocks.length),
         requestId,
       });
     } catch (error) {
@@ -1271,13 +1279,17 @@ function App() {
         workspace.selectedProjectId,
       );
       setSelectedDocument(data.document);
-      setParsedDocument((current) =>
-        current ? { ...current, document: data.document, tables: data.tables } : { document: data.document, blocks: [], tables: data.tables },
-      );
+      if (data.document.status === 'parsed') {
+        setParsedDocument((current) =>
+          current
+            ? { ...current, document: data.document, tables: data.tables }
+            : { document: data.document, blocks: [], tables: data.tables },
+        );
+      } else {
+        setParsedDocument(null);
+      }
       setDocumentFeedback({
-        tone: 'success',
-        title: 'TABLES_LOADED',
-        message: `${data.tables.length} 个 tables 已加载。`,
+        ...describeDocumentStructureOutcome(data.document, 'tables', data.tables.length),
         requestId,
       });
     } catch (error) {
@@ -1349,6 +1361,9 @@ function App() {
         setWorkspace((current) => withDocument(current, data.document as DocumentRecord));
         setSelectedDocument(data.document);
       }
+      if (data.parse_task) {
+        setCurrentParseTask(data.parse_task);
+      }
       setWorkspace((current) => withOcrTask(current, data.ocr_task));
       setCurrentOcrTask(data.ocr_task);
       await refreshDocuments(workspace.selectedProjectId);
@@ -1360,9 +1375,7 @@ function App() {
         ...current,
         taskId: data.ocr_task.task_id,
       }));
-      if (data.parsed_document) {
-        setParsedDocument(data.parsed_document);
-      }
+      setParsedDocument(data.parsed_document ?? null);
       setOcrFeedback({
         tone: 'success',
         title: 'OCR_TASK_CREATED',
@@ -1467,15 +1480,15 @@ function App() {
       if (data.document) {
         setSelectedDocument(data.document);
       }
-      if (data.parsed_document) {
-        setParsedDocument(data.parsed_document);
-      }
+      setParsedDocument(data.parsed_document ?? null);
       setWorkspace((current) => withOcrTask(current, data.ocr_task));
       await refreshDocuments(workspace.selectedProjectId);
       setOcrFeedback({
         tone: 'success',
-        title: 'OCR_TASK_COMPLETED',
-        message: `任务 ${data.ocr_task.task_id} 已完成。`,
+        title: data.parsed_document ? 'OCR_TASK_REPARSED' : 'OCR_TASK_COMPLETED',
+        message: data.parsed_document
+          ? `任务 ${data.ocr_task.task_id} 已完成，文档已重新解析，得到 ${data.parsed_document.blocks.length} 个块。`
+          : `任务 ${data.ocr_task.task_id} 已完成，等待解析刷新。`,
         requestId,
       });
     } catch (error) {
@@ -1941,6 +1954,9 @@ function App() {
                         ['错误信息', currentParseTask.error_message ?? '-'],
                       ]}
                     />
+                    {parsePanelNote ? (
+                      <MutedText>{parsePanelNote}</MutedText>
+                    ) : null}
                     {parsedDocument ? (
                       <div className="parsed-layout">
                         <div>
@@ -1966,9 +1982,7 @@ function App() {
                           </div>
                         </div>
                       </div>
-                    ) : (
-                      <MutedText>当前解析任务没有生成结构化正文。</MutedText>
-                    )}
+                    ) : null}
                   </>
                 ) : (
                   <EmptyState title="没有解析任务" description="点击“解析文档”后会显示任务状态。">
@@ -2427,6 +2441,7 @@ function StatusBanner({ feedback }: { feedback: FeedbackState }) {
     idle: 'banner-idle',
     loading: 'banner-loading',
     success: 'banner-success',
+    warning: 'banner-warning',
     error: 'banner-error',
   }[feedback.tone];
   const icon =
@@ -2434,6 +2449,8 @@ function StatusBanner({ feedback }: { feedback: FeedbackState }) {
       <Loader2 size={16} className="spin" />
     ) : feedback.tone === 'success' ? (
       <CheckCircle2 size={16} />
+    ) : feedback.tone === 'warning' ? (
+      <CircleAlert size={16} />
     ) : feedback.tone === 'error' ? (
       <AlertCircle size={16} />
     ) : (
