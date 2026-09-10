@@ -327,8 +327,37 @@ export interface OcrTaskCreateResponse {
 
 export interface OcrTaskActionResponse {
   document: DocumentRecord | null;
+  parse_task?: ParseTaskRecord | null;
   ocr_task: OcrTaskView;
   parsed_document: ParsedDocument | null;
+}
+
+export type RequirementRunStatus = 'pending' | 'running' | 'completed' | 'failed';
+
+export interface RequirementRunView {
+  run_id: string;
+  project_id: string;
+  document_id: string;
+  status: RequirementRunStatus;
+  error_code: string | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+  result_json: Record<string, unknown> | null;
+}
+
+export interface RequirementExtractionResult {
+  requirements: Array<Record<string, unknown>>;
+  validation_issues: Array<Record<string, unknown>>;
+  status: RequirementRunStatus | string;
+  error_code: string | null;
+  error_message?: string | null;
+  run_metadata: Record<string, unknown>;
+}
+
+export interface RequirementRunCreateResponse {
+  result: RequirementExtractionResult;
+  requirement_run: RequirementRunView | null;
 }
 
 export interface ProjectSearchResponse {

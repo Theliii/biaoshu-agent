@@ -2279,6 +2279,10 @@ def create_app(
             project_id=project.project_id,
             document_id=task.document_id,
         )
+        latest_parse_task = bundle.document_repository.get_latest_parse_task(
+            project_id=project.project_id,
+            document_id=task.document_id,
+        )
         parsed_document = None
         if task.status is OcrTaskStatus.SUCCEEDED:
             parsed_document = document_api.get_parsed_document(
@@ -2287,6 +2291,7 @@ def create_app(
             )
         return {
             "document": _document_payload(document) if document is not None else None,
+            "parse_task": _parse_task_payload(latest_parse_task) if latest_parse_task else None,
             "ocr_task": _ocr_task_payload(task),
             "parsed_document": (
                 _parsed_document_payload(parsed_document) if parsed_document is not None else None
@@ -2327,7 +2332,20 @@ def create_app(
             )
         except DocumentServiceError as exc:
             raise _document_service_http_error(exc) from exc
-        return {"ocr_task": _ocr_task_payload(started)}
+        document = bundle.document_repository.get_document(
+            project_id=project.project_id,
+            document_id=task.document_id,
+        )
+        latest_parse_task = bundle.document_repository.get_latest_parse_task(
+            project_id=project.project_id,
+            document_id=task.document_id,
+        )
+        return {
+            "document": _document_payload(document) if document is not None else None,
+            "parse_task": _parse_task_payload(latest_parse_task) if latest_parse_task else None,
+            "ocr_task": _ocr_task_payload(started),
+            "parsed_document": None,
+        }
 
     @app.post("/v1/ocr-tasks/{task_id}:complete")
     def complete_ocr_task(
@@ -2373,12 +2391,17 @@ def create_app(
         )
         if document is None:
             raise ApiError(404, "DOCUMENT_NOT_FOUND", "document was not found")
+        latest_parse_task = bundle.document_repository.get_latest_parse_task(
+            project_id=project.project_id,
+            document_id=task.document_id,
+        )
         parsed_document = document_api.get_parsed_document(
             project_id=project.project_id,
             document_id=task.document_id,
         )
         return {
             "document": _document_payload(document),
+            "parse_task": _parse_task_payload(latest_parse_task) if latest_parse_task else None,
             "ocr_task": _ocr_task_payload(completed),
             "parsed_document": _parsed_document_payload(parsed_document),
         }
@@ -2425,8 +2448,13 @@ def create_app(
             project_id=project.project_id,
             document_id=task.document_id,
         )
+        latest_parse_task = bundle.document_repository.get_latest_parse_task(
+            project_id=project.project_id,
+            document_id=task.document_id,
+        )
         return {
             "document": _document_payload(document) if document is not None else None,
+            "parse_task": _parse_task_payload(latest_parse_task) if latest_parse_task else None,
             "ocr_task": _ocr_task_payload(failed),
             "parsed_document": None,
         }
@@ -2469,8 +2497,13 @@ def create_app(
             project_id=project.project_id,
             document_id=task.document_id,
         )
+        latest_parse_task = bundle.document_repository.get_latest_parse_task(
+            project_id=project.project_id,
+            document_id=task.document_id,
+        )
         return {
             "document": _document_payload(document) if document is not None else None,
+            "parse_task": _parse_task_payload(latest_parse_task) if latest_parse_task else None,
             "ocr_task": _ocr_task_payload(retried),
             "parsed_document": None,
         }

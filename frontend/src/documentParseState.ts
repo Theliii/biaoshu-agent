@@ -14,6 +14,31 @@ export interface ParseTaskSnapshot {
   error_message: string | null;
 }
 
+export function isCurrentParsedDocument(
+  parsedDocument: ParsedDocument | null,
+  selectedDocument: DocumentRecord | null,
+): parsedDocument is ParsedDocument {
+  return (
+    parsedDocument !== null &&
+    selectedDocument !== null &&
+    parsedDocument.document.document_id === selectedDocument.document_id &&
+    parsedDocument.document.status === 'parsed'
+  );
+}
+
+export function isCurrentDocumentResponse(
+  responseDocument: DocumentRecord | null,
+  expectedDocumentId: string,
+  requestVersion: number,
+  currentRequestVersion: number,
+): responseDocument is DocumentRecord {
+  return (
+    responseDocument !== null &&
+    responseDocument.document_id === expectedDocumentId &&
+    requestVersion === currentRequestVersion
+  );
+}
+
 export function describeDocumentParseOutcome(response: DocumentParseResponse): DocumentFeedbackSummary {
   const { parse_task, parsed_document } = response;
   if (parse_task.status === 'failed') {

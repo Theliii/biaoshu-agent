@@ -206,6 +206,13 @@ class DocumentRepository:
         parser_version: str | None = None,
     ) -> None:
         with self._connect() as connection:
+            if status is DocumentStatus.PARSING:
+                connection.execute(
+                    "DELETE FROM document_tables WHERE document_id = ?", (document_id,)
+                )
+                connection.execute(
+                    "DELETE FROM document_blocks WHERE document_id = ?", (document_id,)
+                )
             connection.execute(
                 """
                 UPDATE documents
@@ -218,6 +225,88 @@ class DocumentRepository:
                 """,
                 (status.value, page_count, parser_name, parser_version, project_id, document_id),
             )
+
+    def start_parse_task(
+        self,
+        *,
+        project_id: str,
+        task_id: str,
+        document_id: str,
+    ) -> ParseTaskRecord:
+        with self._connect() as connection:
+            latest_task_row = connection.execute(
+                """
+                SELECT task_id
+                FROM parse_tasks
+                WHERE project_id = ? AND document_id = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 1
+                """,
+                (project_id, document_id),
+            ).fetchone()
+            if latest_task_row is None or latest_task_row["task_id"] != task_id:
+                connection.execute(
+                    """
+                    UPDATE parse_tasks
+                    SET status = ?,
+                        error_type = ?,
+                        error_message = ?,
+                        retryable = 0,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE project_id = ? AND task_id = ? AND document_id = ?
+                    """,
+                    (
+                        ParseTaskStatus.FAILED.value,
+                        ParseErrorType.PARSER_ERROR.value,
+                        "parse task was superseded by a newer task",
+                        project_id,
+                        task_id,
+                        document_id,
+                    ),
+                )
+                row = connection.execute(
+                    "SELECT * FROM parse_tasks WHERE project_id = ? AND task_id = ?",
+                    (project_id, task_id),
+                ).fetchone()
+                if row is None:
+                    raise RuntimeError("superseded parse task not found after update")
+                return _task_from_row(row)
+
+            connection.execute("DELETE FROM document_tables WHERE document_id = ?", (document_id,))
+            connection.execute("DELETE FROM document_blocks WHERE document_id = ?", (document_id,))
+            connection.execute(
+                """
+                UPDATE documents
+                SET status = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ? AND document_id = ?
+                """,
+                (DocumentStatus.PARSING.value, project_id, document_id),
+            )
+            connection.execute(
+                """
+                UPDATE parse_tasks
+                SET status = ?,
+                    attempt_count = attempt_count + 1,
+                    error_type = NULL,
+                    error_message = NULL,
+                    retryable = 0,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ? AND task_id = ? AND document_id = ?
+                """,
+                (
+                    ParseTaskStatus.RUNNING.value,
+                    project_id,
+                    task_id,
+                    document_id,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM parse_tasks WHERE project_id = ? AND task_id = ?",
+                (project_id, task_id),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("parse task not found after marking running")
+        return _task_from_row(row)
 
     def insert_parse_task_if_absent(self, record: ParseTaskRecord) -> ParseTaskRecord:
         with self._connect() as connection:
@@ -2727,11 +2816,50 @@ class DocumentRepository:
         retryable: bool,
     ) -> ParseTaskRecord:
         with self._connect() as connection:
+            latest_task_row = connection.execute(
+                """
+                SELECT task_id
+                FROM parse_tasks
+                WHERE project_id = ? AND document_id = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 1
+                """,
+                (project_id, document_id),
+            ).fetchone()
+            if latest_task_row is not None and latest_task_row["task_id"] != task_id:
+                connection.execute(
+                    """
+                    UPDATE parse_tasks
+                    SET status = ?,
+                        error_type = ?,
+                        error_message = ?,
+                        retryable = 0,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE project_id = ? AND task_id = ? AND document_id = ?
+                    """,
+                    (
+                        ParseTaskStatus.FAILED.value,
+                        ParseErrorType.PARSER_ERROR.value,
+                        "parse task was superseded by a newer task",
+                        project_id,
+                        task_id,
+                        document_id,
+                    ),
+                )
+                row = connection.execute(
+                    "SELECT * FROM parse_tasks WHERE project_id = ? AND task_id = ?",
+                    (project_id, task_id),
+                ).fetchone()
+                if row is None:
+                    raise RuntimeError("superseded parse task not found after update")
+                return _task_from_row(row)
             document_status = (
                 DocumentStatus.OCR_REQUIRED.value
                 if error_type is ParseErrorType.OCR_REQUIRED
                 else DocumentStatus.FAILED.value
             )
+            connection.execute("DELETE FROM document_tables WHERE document_id = ?", (document_id,))
+            connection.execute("DELETE FROM document_blocks WHERE document_id = ?", (document_id,))
             connection.execute(
                 """
                 UPDATE parse_tasks
@@ -2918,6 +3046,17 @@ class DocumentRepository:
         lease_owner: str | None = None,
     ) -> OcrTaskView:
         with self._connect() as connection:
+            source_parse_task_row = connection.execute(
+                """
+                SELECT source_parse_task_id
+                FROM ocr_tasks
+                WHERE project_id = ? AND task_id = ?
+                """,
+                (project_id, task_id),
+            ).fetchone()
+            if source_parse_task_row is None:
+                raise RuntimeError("ocr task not found before saving ocr result")
+            source_parse_task_id = str(source_parse_task_row["source_parse_task_id"])
             connection.execute("DELETE FROM document_tables WHERE document_id = ?", (document_id,))
             connection.execute("DELETE FROM document_blocks WHERE document_id = ?", (document_id,))
             for block in blocks:
@@ -2988,6 +3127,22 @@ class DocumentRepository:
                     provider_version,
                     project_id,
                     document_id,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE parse_tasks
+                SET status = ?,
+                    error_type = NULL,
+                    error_message = NULL,
+                    retryable = 0,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE project_id = ? AND task_id = ?
+                """,
+                (
+                    ParseTaskStatus.SUCCEEDED.value,
+                    project_id,
+                    source_parse_task_id,
                 ),
             )
             if lease_owner is None:
@@ -3064,6 +3219,43 @@ class DocumentRepository:
         tables: list[ParsedTable],
     ) -> ParseTaskRecord:
         with self._connect() as connection:
+            latest_task_row = connection.execute(
+                """
+                SELECT task_id
+                FROM parse_tasks
+                WHERE project_id = ? AND document_id = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 1
+                """,
+                (project_id, document_id),
+            ).fetchone()
+            if latest_task_row is not None and latest_task_row["task_id"] != task_id:
+                connection.execute(
+                    """
+                    UPDATE parse_tasks
+                    SET status = ?,
+                        error_type = ?,
+                        error_message = ?,
+                        retryable = 0,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE project_id = ? AND task_id = ? AND document_id = ?
+                    """,
+                    (
+                        ParseTaskStatus.FAILED.value,
+                        ParseErrorType.PARSER_ERROR.value,
+                        "parse task was superseded by a newer task",
+                        project_id,
+                        task_id,
+                        document_id,
+                    ),
+                )
+                row = connection.execute(
+                    "SELECT * FROM parse_tasks WHERE project_id = ? AND task_id = ?",
+                    (project_id, task_id),
+                ).fetchone()
+                if row is None:
+                    raise RuntimeError("superseded parse task not found after update")
+                return _task_from_row(row)
             connection.execute("DELETE FROM document_tables WHERE document_id = ?", (document_id,))
             connection.execute("DELETE FROM document_blocks WHERE document_id = ?", (document_id,))
             for block in blocks:

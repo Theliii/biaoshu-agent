@@ -22,6 +22,7 @@ import type {
   ProjectSearchResponse,
   ReadyResponse,
   RetrievalResult,
+  RequirementRunCreateResponse,
   ScoringResultView,
   ScoringRunCreateResponse,
   RequirementItem,
@@ -377,8 +378,8 @@ export function createApiClient(baseUrl: string = DEFAULT_API_BASE) {
     getOcrTask: async (
       taskId: string,
       projectId?: string,
-    ): Promise<ApiResponse<{ document: DocumentRecord | null; ocr_task: OcrTaskView; parsed_document: ParsedDocument | null }>> =>
-      requestJson<{ document: DocumentRecord | null; ocr_task: OcrTaskView; parsed_document: ParsedDocument | null }>(
+    ): Promise<ApiResponse<OcrTaskActionResponse>> =>
+      requestJson<OcrTaskActionResponse>(
         `/v1/ocr-tasks/${encodeURIComponent(taskId)}${projectId ? buildQueryString({ project_id: projectId }) : ''}`,
         {},
         baseUrl,
@@ -513,7 +514,7 @@ export function createApiClient(baseUrl: string = DEFAULT_API_BASE) {
       projectId: string,
       payload: { document_id: string; timeout_seconds?: number; max_retries?: number },
       idempotencyKey?: string,
-    ): Promise<ApiResponse<Record<string, unknown>>> => {
+    ): Promise<ApiResponse<RequirementRunCreateResponse>> => {
       const headers = new Headers({ 'Content-Type': 'application/json' });
       if (idempotencyKey) headers.set('Idempotency-Key', idempotencyKey);
       return requestJson(`/v1/projects/${encodeURIComponent(projectId)}/requirement-runs`, {

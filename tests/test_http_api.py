@@ -640,6 +640,8 @@ def test_ocr_http_lifecycle_and_project_isolation(tmp_path: Path) -> None:
     completed = _response_json(complete_response)
     assert completed["ocr_task"]["status"] == "succeeded"
     assert completed["document"]["status"] == "parsed"
+    assert completed["parse_task"]["status"] == "succeeded"
+    assert completed["parse_task"]["error_type"] is None
     assert [block["block_type"] for block in completed["parsed_document"]["blocks"]] == [
         "ocr_text",
         "ocr_text",
@@ -678,7 +680,13 @@ def test_ocr_http_lifecycle_and_project_isolation(tmp_path: Path) -> None:
 
     failed_upload_response = client.post(
         f"/v1/projects/{project_id}/documents",
-        files={"file": ("scan-fail.pdf", _scanned_pdf(), "application/pdf")},
+        files={
+            "file": (
+                "scan-fail.pdf",
+                _scanned_pdf() + b"\n% second synthetic scan\n",
+                "application/pdf",
+            )
+        },
     )
     assert failed_upload_response.status_code == 200, _response_json(failed_upload_response)
     failed_document_id = cast(
@@ -738,7 +746,8 @@ def test_ocr_http_lifecycle_and_project_isolation(tmp_path: Path) -> None:
         json={"query": "Scanned tender clause", "top_k": 5},
     )
     assert pending_search_response.status_code == 200, _response_json(pending_search_response)
-    assert _response_json(pending_search_response)["candidates"] == []
+    search_candidates = _response_json(pending_search_response)["candidates"]
+    assert [candidate["document_id"] for candidate in search_candidates] == [document_id]
 
 
 def test_full_chain_http_acceptance_and_deleted_content_is_hidden(

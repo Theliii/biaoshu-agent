@@ -4,6 +4,8 @@ import {
   describeDocumentParseOutcome,
   describeDocumentStructureOutcome,
   describeParsePanelNote,
+  isCurrentDocumentResponse,
+  isCurrentParsedDocument,
 } from './documentParseState';
 
 function documentRecord(overrides: Partial<DocumentRecord> = {}): DocumentRecord {
@@ -76,5 +78,20 @@ describe('document parse state helpers', () => {
     expect(describeParsePanelNote(parseTask({ error_type: 'OCR_REQUIRED', error_message: 'OCR needed' }), parsedDocument())).toBe(
       'OCR 已完成，文档已重新解析，当前得到 0 个 blocks 和 0 个 tables。',
     );
+  });
+
+  it('rejects parsed content from another document or a non-parsed document', () => {
+    expect(isCurrentParsedDocument(parsedDocument(), documentRecord({ document_id: 'doc-2' }))).toBe(false);
+    expect(isCurrentParsedDocument(parsedDocument({ document: documentRecord({ status: 'ocr_required' }) }), documentRecord())).toBe(
+      false,
+    );
+    expect(isCurrentParsedDocument(parsedDocument(), documentRecord())).toBe(true);
+  });
+
+  it('accepts only the latest response for the expected document', () => {
+    const document = documentRecord();
+    expect(isCurrentDocumentResponse(document, 'doc-1', 4, 4)).toBe(true);
+    expect(isCurrentDocumentResponse(document, 'doc-1', 3, 4)).toBe(false);
+    expect(isCurrentDocumentResponse(documentRecord({ document_id: 'doc-2' }), 'doc-1', 4, 4)).toBe(false);
   });
 });

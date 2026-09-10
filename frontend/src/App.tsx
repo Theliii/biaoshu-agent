@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Activity,
   AlertCircle,
@@ -29,6 +29,8 @@ import {
   describeDocumentParseOutcome,
   describeDocumentStructureOutcome,
   describeParsePanelNote,
+  isCurrentDocumentResponse,
+  isCurrentParsedDocument,
 } from './documentParseState';
 import { ExportCenter } from './ExportCenterPanel';
 import type {
@@ -45,6 +47,7 @@ import type {
   ProjectRecord,
   ProjectSearchResponse,
   ReadyResponse,
+  RequirementRunView,
   ScoringResultItem,
   ScoringResultView,
   RetrievalCandidate,
@@ -300,7 +303,22 @@ function sortByNewest<T extends { created_at?: string; updated_at?: string }>(it
   });
 }
 
-function RequirementMatrixPanel({ projectId }: { projectId: string | null }): ReactNode {
+function requirementResultCount(run: RequirementRunView | null): number | null {
+  const requirements = run?.result_json?.requirements;
+  return Array.isArray(requirements) ? requirements.length : null;
+}
+
+function RequirementMatrixPanel({
+  projectId,
+  refreshToken,
+  requirementRun,
+  requirementFeedback,
+}: {
+  projectId: string | null;
+  refreshToken: number;
+  requirementRun: RequirementRunView | null;
+  requirementFeedback: FeedbackState;
+}): ReactNode {
   const [requirements, setRequirements] = useState<RequirementItem[]>([]);
   const [matrix, setMatrix] = useState<ResponseMatrixItem[]>([]);
   const [history, setHistory] = useState<Record<string, ResponseMatrixReviewRecord[]>>({});
@@ -334,7 +352,7 @@ function RequirementMatrixPanel({ projectId }: { projectId: string | null }): Re
 
   useEffect(() => {
     void refresh();
-  }, [projectId]);
+  }, [projectId, refreshToken]);
 
   function replaceItem(updated: ResponseMatrixItem): void {
     setMatrix((current) =>
@@ -518,6 +536,21 @@ function RequirementMatrixPanel({ projectId }: { projectId: string | null }): Re
           </div>
         </div>
       </div>
+      <StatusBanner feedback={requirementFeedback} />
+      {requirementRun ? (
+        <div className="section-block">
+          <KeyValueGrid
+            items={[
+              ['需求抽取 run ID', requirementRun.run_id],
+              ['抽取文档 ID', requirementRun.document_id],
+              ['抽取状态', requirementRun.status],
+              ['抽取结果数', String(requirementResultCount(requirementRun) ?? '-')],
+              ['抽取错误码', requirementRun.error_code ?? '-'],
+            ]}
+          />
+          {requirementRun.error_message ? <MutedText>{requirementRun.error_message}</MutedText> : null}
+        </div>
+      ) : null}
       <div className="stack">
         <div className="button-row wrap">
           <button
@@ -786,6 +819,11 @@ function App() {
     title: '等待操作',
     message: '评分运行结果会展示状态、分数和证据引用。',
   });
+  const [requirementFeedback, setRequirementFeedback] = useState<FeedbackState>({
+    tone: 'idle',
+    title: '等待操作',
+    message: '文档完成解析后，会使用当前文档的 blocks 执行需求抽取。',
+  });
   const [selectedProject, setSelectedProject] = useState<ProjectRecord | null>(null);
   const [selectedDocument, setSelectedDocument] = useState<DocumentRecord | null>(null);
   const [parsedDocument, setParsedDocument] = useState<ParsedDocument | null>(null);
@@ -796,6 +834,8 @@ function App() {
     error_message: string | null;
   } | null>(null);
   const [currentOcrTask, setCurrentOcrTask] = useState<OcrTaskView | null>(null);
+  const [latestRequirementRun, setLatestRequirementRun] = useState<RequirementRunView | null>(null);
+  const [requirementsRefreshToken, setRequirementsRefreshToken] = useState(0);
   const [searchResult, setSearchResult] = useState<ProjectSearchResponse | null>(null);
   const [scoringResult, setScoringResult] = useState<ScoringResultView | null>(null);
   const [projectList, setProjectList] = useState<ProjectRecord[]>([]);
@@ -806,6 +846,8 @@ function App() {
     null,
   );
   const [documentList, setDocumentList] = useState<DocumentRecord[]>([]);
+  const documentRequestVersionRef = useRef(0);
+  const activeDocumentIdRef = useRef<string | null>(null);
   const recentOcrTasks = useMemo(
     () =>
       workspace.selectedProjectId ? sortByNewest(workspace.recentOcrTasksByProject[workspace.selectedProjectId] ?? []) : [],
@@ -815,7 +857,27 @@ function App() {
     () => sortByNewest(workspace.recentScoringRuns),
     [workspace.recentScoringRuns],
   );
-  const parsePanelNote = describeParsePanelNote(currentParseTask, parsedDocument);
+  const currentParsedDocument = isCurrentParsedDocument(parsedDocument, selectedDocument) ? parsedDocument : null;
+  const parsePanelNote = describeParsePanelNote(currentParseTask, currentParsedDocument);
+
+  function invalidateDocumentResult(clearParseTask = false): number {
+    documentRequestVersionRef.current += 1;
+    setParsedDocument(null);
+    setLatestRequirementRun(null);
+    setRequirementFeedback({
+      tone: 'idle',
+      title: '等待操作',
+      message: '文档完成解析后，会使用当前文档的 blocks 执行需求抽取。',
+    });
+    if (clearParseTask) {
+      setCurrentParseTask(null);
+    }
+    return documentRequestVersionRef.current;
+  }
+
+  function currentDocumentRequestVersion(): number {
+    return documentRequestVersionRef.current;
+  }
 
   useEffect(() => {
     if (typeof window === 'undefined') {
@@ -929,6 +991,14 @@ function App() {
     const project = projectList.find((item) => item.project_id === workspace.selectedProjectId) ?? null;
     setSelectedProject(project);
   }, [projectList, workspace.selectedProjectId]);
+
+  useEffect(() => {
+    const documentId = selectedDocument?.document_id ?? null;
+    if (activeDocumentIdRef.current !== null && activeDocumentIdRef.current !== documentId) {
+      invalidateDocumentResult(true);
+    }
+    activeDocumentIdRef.current = documentId;
+  }, [selectedDocument?.document_id]);
 
   useEffect(() => {
     if (!workspace.selectedProjectId) {
@@ -1162,12 +1232,16 @@ function App() {
       title: 'UPLOADING_DOCUMENT',
       message: '正在上传文档。',
     });
+    const requestVersion = invalidateDocumentResult(true);
     try {
       const { data, requestId } = await api.uploadDocument(
         workspace.selectedProjectId,
         uploadFile,
         documentForm.idempotencyKey.trim() || undefined,
       );
+      if (!isCurrentDocumentResponse(data.document, data.document.document_id, requestVersion, currentDocumentRequestVersion())) {
+        return;
+      }
       setWorkspace((current) => withDocument(current, data.document));
       setSelectedDocument(data.document);
       await refreshDocuments(workspace.selectedProjectId);
@@ -1196,6 +1270,8 @@ function App() {
       });
       return;
     }
+    const documentId = documentForm.documentId.trim();
+    const requestVersion = invalidateDocumentResult(true);
     setDocumentFeedback({
       tone: 'loading',
       title: 'PARSING_DOCUMENT',
@@ -1203,13 +1279,27 @@ function App() {
     });
     try {
       const { data, requestId } = await api.parseDocument(
-        documentForm.documentId.trim(),
+        documentId,
         workspace.selectedProjectId,
         documentForm.idempotencyKey.trim() || undefined,
       );
+      if (
+        !isCurrentDocumentResponse(
+          data.document,
+          documentId,
+          requestVersion,
+          currentDocumentRequestVersion(),
+        )
+      ) {
+        return;
+      }
       setWorkspace((current) => withDocument(current, data.document));
       setSelectedDocument(data.document);
-      setParsedDocument(data.parsed_document);
+      setParsedDocument(
+        data.parsed_document && isCurrentParsedDocument(data.parsed_document, data.document)
+          ? data.parsed_document
+          : null,
+      );
       setCurrentParseTask(data.parse_task);
       await refreshDocuments(workspace.selectedProjectId);
       setDocumentFeedback({
@@ -1230,6 +1320,8 @@ function App() {
       });
       return;
     }
+    const documentId = documentForm.documentId.trim();
+    const requestVersion = currentDocumentRequestVersion();
     setDocumentFeedback({
       tone: 'loading',
       title: 'LOADING_BLOCKS',
@@ -1237,9 +1329,19 @@ function App() {
     });
     try {
       const { data, requestId } = await api.getDocumentBlocks(
-        documentForm.documentId.trim(),
+        documentId,
         workspace.selectedProjectId,
       );
+      if (
+        !isCurrentDocumentResponse(
+          data.document,
+          documentId,
+          requestVersion,
+          currentDocumentRequestVersion(),
+        )
+      ) {
+        return;
+      }
       setSelectedDocument(data.document);
       if (data.document.status === 'parsed') {
         setParsedDocument((current) =>
@@ -1268,6 +1370,8 @@ function App() {
       });
       return;
     }
+    const documentId = documentForm.documentId.trim();
+    const requestVersion = currentDocumentRequestVersion();
     setDocumentFeedback({
       tone: 'loading',
       title: 'LOADING_TABLES',
@@ -1275,9 +1379,19 @@ function App() {
     });
     try {
       const { data, requestId } = await api.getDocumentTables(
-        documentForm.documentId.trim(),
+        documentId,
         workspace.selectedProjectId,
       );
+      if (
+        !isCurrentDocumentResponse(
+          data.document,
+          documentId,
+          requestVersion,
+          currentDocumentRequestVersion(),
+        )
+      ) {
+        return;
+      }
       setSelectedDocument(data.document);
       if (data.document.status === 'parsed') {
         setParsedDocument((current) =>
@@ -1351,12 +1465,24 @@ function App() {
       title: 'CREATING_OCR_TASK',
       message: '正在创建 OCR 任务。',
     });
+    const documentId = documentForm.documentId.trim();
+    const requestVersion = invalidateDocumentResult(false);
     try {
       const { data, requestId } = await api.createOcrTask(
-        documentForm.documentId.trim(),
+        documentId,
         workspace.selectedProjectId,
         ocrForm.idempotencyKey.trim() || undefined,
       );
+      if (
+        !isCurrentDocumentResponse(
+          data.document,
+          documentId,
+          requestVersion,
+          currentDocumentRequestVersion(),
+        )
+      ) {
+        return;
+      }
       if (data.document) {
         setWorkspace((current) => withDocument(current, data.document as DocumentRecord));
         setSelectedDocument(data.document);
@@ -1375,7 +1501,7 @@ function App() {
         ...current,
         taskId: data.ocr_task.task_id,
       }));
-      setParsedDocument(data.parsed_document ?? null);
+      setParsedDocument(null);
       setOcrFeedback({
         tone: 'success',
         title: 'OCR_TASK_CREATED',
@@ -1401,11 +1527,27 @@ function App() {
       title: 'LOADING_OCR_TASK',
       message: '正在读取 OCR 任务。',
     });
+    const requestVersion = invalidateDocumentResult(false);
     try {
       const { data, requestId } = await api.getOcrTask(ocrForm.taskId.trim(), workspace.selectedProjectId);
+      if (
+        !isCurrentDocumentResponse(
+          data.document,
+          data.ocr_task.document_id,
+          requestVersion,
+          currentDocumentRequestVersion(),
+        )
+      ) {
+        return;
+      }
       setCurrentOcrTask(data.ocr_task);
-      setSelectedDocument(data.document ?? selectedDocument);
-      setParsedDocument(data.parsed_document);
+      setSelectedDocument(data.document);
+      setCurrentParseTask(data.parse_task ?? null);
+      setParsedDocument(
+        data.parsed_document && isCurrentParsedDocument(data.parsed_document, data.document)
+          ? data.parsed_document
+          : null,
+      );
       setWorkspace((current) => withOcrTask(current, data.ocr_task));
       await refreshDocuments(workspace.selectedProjectId);
       setOcrFeedback({
@@ -1433,9 +1575,23 @@ function App() {
       title: 'STARTING_OCR_TASK',
       message: '正在启动 OCR 任务。',
     });
+    const requestVersion = invalidateDocumentResult(false);
     try {
       const { data, requestId } = await api.startOcrTask(ocrForm.taskId.trim(), workspace.selectedProjectId);
+      if (
+        !isCurrentDocumentResponse(
+          data.document,
+          data.ocr_task.document_id,
+          requestVersion,
+          currentDocumentRequestVersion(),
+        )
+      ) {
+        return;
+      }
       setCurrentOcrTask(data.ocr_task);
+      setSelectedDocument(data.document);
+      setCurrentParseTask(data.parse_task ?? null);
+      setParsedDocument(null);
       setWorkspace((current) => withOcrTask(current, data.ocr_task));
       await refreshDocuments(workspace.selectedProjectId);
       setOcrFeedback({
@@ -1470,19 +1626,80 @@ function App() {
       title: 'COMPLETING_OCR_TASK',
       message: '正在提交 OCR 结果。',
     });
+    const requestVersion = invalidateDocumentResult(false);
     try {
       const { data, requestId } = await api.completeOcrTask(
         ocrForm.taskId.trim(),
         pages,
         workspace.selectedProjectId,
       );
+      if (
+        !isCurrentDocumentResponse(
+          data.document,
+          currentOcrTask?.document_id ?? documentForm.documentId.trim(),
+          requestVersion,
+          currentDocumentRequestVersion(),
+        )
+      ) {
+        return;
+      }
       setCurrentOcrTask(data.ocr_task);
       if (data.document) {
         setSelectedDocument(data.document);
       }
-      setParsedDocument(data.parsed_document ?? null);
+      setCurrentParseTask(data.parse_task ?? null);
+      const parsedResult =
+        data.parsed_document && isCurrentParsedDocument(data.parsed_document, data.document)
+          ? data.parsed_document
+          : null;
+      setParsedDocument(parsedResult);
       setWorkspace((current) => withOcrTask(current, data.ocr_task));
       await refreshDocuments(workspace.selectedProjectId);
+      if (parsedResult) {
+        setRequirementFeedback({
+          tone: 'loading',
+          title: 'EXTRACTING_REQUIREMENTS',
+          message: `正在使用文档 ${parsedResult.document.document_id} 的 ${parsedResult.blocks.length} 个 blocks 执行需求抽取。`,
+        });
+        try {
+          const {
+            data: requirementData,
+            requestId: requirementRequestId,
+          } = await api.createRequirementRun(
+            workspace.selectedProjectId,
+            { document_id: parsedResult.document.document_id },
+            `ocr-${data.ocr_task.task_id}-requirements`,
+          );
+          if (
+            requestVersion !== currentDocumentRequestVersion() ||
+            activeDocumentIdRef.current !== parsedResult.document.document_id
+          ) {
+            return;
+          }
+          const requirementRun = requirementData.requirement_run;
+          if (!requirementRun || requirementRun.document_id !== parsedResult.document.document_id) {
+            throw new Error('需求抽取响应未返回当前文档的 requirement run');
+          }
+          setLatestRequirementRun(requirementRun);
+          setRequirementsRefreshToken((current) => current + 1);
+          const requirementCount = requirementData.result.requirements.length;
+          setRequirementFeedback({
+            tone: requirementCount > 0 ? 'success' : 'warning',
+            title: requirementCount > 0 ? 'REQUIREMENTS_EXTRACTED' : 'NO_REQUIREMENTS_EXTRACTED',
+            message: `${requirementRun.run_id} 已完成，后端从当前文档 blocks 生成 ${requirementCount} 个需求项。`,
+            requestId: requirementRequestId,
+          });
+        } catch (error) {
+          setRequirementFeedback(describeError(error));
+        }
+      } else {
+        setRequirementFeedback({
+          tone: 'warning',
+          title: 'REQUIREMENT_EXTRACTION_SKIPPED',
+          message: 'OCR 完成响应没有返回当前文档的 parsed blocks，未执行需求抽取。',
+          requestId,
+        });
+      }
       setOcrFeedback({
         tone: 'success',
         title: data.parsed_document ? 'OCR_TASK_REPARSED' : 'OCR_TASK_COMPLETED',
@@ -1510,6 +1727,7 @@ function App() {
       title: 'FAILING_OCR_TASK',
       message: '正在标记失败。',
     });
+    const requestVersion = invalidateDocumentResult(false);
     try {
       const { data, requestId } = await api.failOcrTask(
         ocrForm.taskId.trim(),
@@ -1520,7 +1738,20 @@ function App() {
         },
         workspace.selectedProjectId,
       );
+      if (
+        !isCurrentDocumentResponse(
+          data.document,
+          data.ocr_task.document_id,
+          requestVersion,
+          currentDocumentRequestVersion(),
+        )
+      ) {
+        return;
+      }
       setCurrentOcrTask(data.ocr_task);
+      setSelectedDocument(data.document);
+      setCurrentParseTask(data.parse_task ?? null);
+      setParsedDocument(null);
       setWorkspace((current) => withOcrTask(current, data.ocr_task));
       await refreshDocuments(workspace.selectedProjectId);
       setOcrFeedback({
@@ -1548,9 +1779,23 @@ function App() {
       title: 'RETRYING_OCR_TASK',
       message: '正在重试 OCR 任务。',
     });
+    const requestVersion = invalidateDocumentResult(false);
     try {
       const { data, requestId } = await api.retryOcrTask(ocrForm.taskId.trim(), workspace.selectedProjectId);
+      if (
+        !isCurrentDocumentResponse(
+          data.document,
+          data.ocr_task.document_id,
+          requestVersion,
+          currentDocumentRequestVersion(),
+        )
+      ) {
+        return;
+      }
       setCurrentOcrTask(data.ocr_task);
+      setSelectedDocument(data.document);
+      setCurrentParseTask(data.parse_task ?? null);
+      setParsedDocument(null);
       setWorkspace((current) => withOcrTask(current, data.ocr_task));
       await refreshDocuments(workspace.selectedProjectId);
       setOcrFeedback({
@@ -1904,6 +2149,7 @@ function App() {
                       primary={document.filename}
                       secondary={`${document.status} · ${document.page_count} 页`}
                       onClick={() => {
+                        invalidateDocumentResult(true);
                         setWorkspace((current) => ({
                           ...current,
                           selectedProjectId: document.project_id,
@@ -1957,15 +2203,15 @@ function App() {
                     {parsePanelNote ? (
                       <MutedText>{parsePanelNote}</MutedText>
                     ) : null}
-                    {parsedDocument ? (
+                    {currentParsedDocument ? (
                       <div className="parsed-layout">
                         <div>
                           <p className="mini-label">Blocks</p>
                           <div className="block-list">
-                            {parsedDocument.blocks.length === 0 ? (
+                            {currentParsedDocument.blocks.length === 0 ? (
                               <MutedText>没有 blocks。</MutedText>
                             ) : (
-                              parsedDocument.blocks.map((block) => (
+                              currentParsedDocument.blocks.map((block) => (
                                 <BlockRow key={block.block_id} block={block} />
                               ))
                             )}
@@ -1974,10 +2220,10 @@ function App() {
                         <div>
                           <p className="mini-label">Tables</p>
                           <div className="block-list">
-                            {parsedDocument.tables.length === 0 ? (
+                            {currentParsedDocument.tables.length === 0 ? (
                               <MutedText>没有 tables。</MutedText>
                             ) : (
-                              parsedDocument.tables.map((table) => <TableRow key={table.table_id} table={table} />)
+                              currentParsedDocument.tables.map((table) => <TableRow key={table.table_id} table={table} />)
                             )}
                           </div>
                         </div>
@@ -2180,7 +2426,12 @@ function App() {
           primary
           bodyClass="one"
         >
-          <RequirementMatrixPanel projectId={workspace.selectedProjectId} />
+          <RequirementMatrixPanel
+            projectId={workspace.selectedProjectId}
+            refreshToken={requirementsRefreshToken}
+            requirementRun={latestRequirementRun}
+            requirementFeedback={requirementFeedback}
+          />
 
           <section className="panel panel-scoring">
             <SectionHeading icon={<ShieldAlert size={16} />} title="评分" subtitle="创建和查询评分运行，展示状态、分数、证据和失败原因" />

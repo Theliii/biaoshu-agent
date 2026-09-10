@@ -1272,6 +1272,154 @@ def test_scanned_pdf_records_retryable_no_text_failure(tmp_path: Path) -> None:
     assert "Synthetic" not in (failed.error_message or "")
 
 
+def test_ocr_required_invalidates_previous_parsed_snapshot(tmp_path: Path) -> None:
+    api = _api(tmp_path, LocalDocumentParserProvider())
+    context = _context()
+    document = api.upload_document(
+        project_id="project-public",
+        filename="document-that-changes.pdf",
+        mime_type="application/pdf",
+        content=_simple_pdf("Initial extractable text"),
+        idempotency_key="upload-changing-document",
+        execution_context=context,
+    )
+    first_task = api.create_parse_task(
+        project_id="project-public",
+        document_id=document.document_id,
+        idempotency_key="parse-initial",
+        execution_context=context,
+    )
+    first_result = api.run_parse_task(
+        project_id="project-public",
+        task_id=first_task.task_id,
+        execution_context=context,
+    )
+    assert first_result.status is ParseTaskStatus.SUCCEEDED
+    assert (
+        len(
+            api.get_parsed_document(
+                project_id="project-public", document_id=document.document_id
+            ).blocks
+        )
+        == 1
+    )
+
+    Path(document.storage_path).write_bytes(_scanned_pdf())
+    second_task = api.create_parse_task(
+        project_id="project-public",
+        document_id=document.document_id,
+        idempotency_key="parse-after-file-change",
+        execution_context=context,
+    )
+    second_result = api.run_parse_task(
+        project_id="project-public",
+        task_id=second_task.task_id,
+        execution_context=context,
+    )
+
+    assert second_result.status is ParseTaskStatus.FAILED
+    assert second_result.error_type is ParseErrorType.OCR_REQUIRED
+    document_record = api.service.repository.get_document(
+        project_id="project-public",
+        document_id=document.document_id,
+    )
+    assert document_record is not None
+    assert document_record.status is DocumentStatus.OCR_REQUIRED
+    assert (
+        api.service.repository.list_blocks(
+            project_id="project-public",
+            document_id=document.document_id,
+        )
+        == []
+    )
+    assert (
+        api.service.repository.list_tables(
+            project_id="project-public",
+            document_id=document.document_id,
+        )
+        == []
+    )
+
+
+def test_older_parse_task_cannot_replace_newer_snapshot(tmp_path: Path) -> None:
+    parser = FakeParserProvider([])
+    api = _api(tmp_path, parser)
+    context = _context()
+    document = api.upload_document(
+        project_id="project-public",
+        filename="document-with-racing-parses.pdf",
+        mime_type="application/pdf",
+        content=_simple_pdf("parse race"),
+        idempotency_key="upload-racing-parses",
+        execution_context=context,
+    )
+
+    def result(text: str, block_id: str) -> ParseDocumentResult:
+        return ParseDocumentResult(
+            document_id=document.document_id,
+            page_count=1,
+            blocks=[
+                ParsedDocumentBlock(
+                    document_id=document.document_id,
+                    page_number=1,
+                    block_id=block_id,
+                    block_type="text",
+                    text=text,
+                    parser_name="fake-parser",
+                    parser_version="test-only",
+                )
+            ],
+            tables=[],
+            parser_name="fake-parser",
+            parser_version="test-only",
+        )
+
+    parser.responses = (
+        result("newer parse", "newer-block"),
+        result("older parse", "older-block"),
+    )
+    first_task = api.create_parse_task(
+        project_id="project-public",
+        document_id=document.document_id,
+        idempotency_key="parse-older",
+        execution_context=context,
+    )
+    second_task = api.create_parse_task(
+        project_id="project-public",
+        document_id=document.document_id,
+        idempotency_key="parse-newer",
+        execution_context=context,
+    )
+
+    newer_result = api.run_parse_task(
+        project_id="project-public",
+        task_id=second_task.task_id,
+        execution_context=context,
+    )
+    assert newer_result.status is ParseTaskStatus.SUCCEEDED
+
+    older_result = api.run_parse_task(
+        project_id="project-public",
+        task_id=first_task.task_id,
+        execution_context=context,
+    )
+    assert older_result.status is ParseTaskStatus.FAILED
+    assert older_result.error_type is ParseErrorType.PARSER_ERROR
+    assert older_result.error_message == "parse task was superseded by a newer task"
+
+    current_document = api.service.repository.get_document(
+        project_id="project-public",
+        document_id=document.document_id,
+    )
+    assert current_document is not None
+    assert current_document.status is DocumentStatus.PARSED
+    current = api.get_parsed_document(
+        project_id="project-public",
+        document_id=document.document_id,
+    )
+    assert [block.text for block in current.blocks] == ["newer parse"]
+
+
 def test_scanned_pdf_can_run_ocr_lifecycle(tmp_path: Path) -> None:
     api = _api(tmp_path, LocalDocumentParserProvider())
     context = _context()
@@ -1352,6 +1500,13 @@ def test_scanned_pdf_can_run_ocr_lifecycle(tmp_path: Path) -> None:
     }
     parsed = api.get_parsed_document(project_id="project-public", document_id=document.document_id)
     assert parsed.document.status is DocumentStatus.PARSED
+    source_parse_task = api.service.repository.get_parse_task(
+        project_id="project-public",
+        task_id=parse_task.task_id,
+    )
+    assert source_parse_task is not None
+    assert source_parse_task.status is ParseTaskStatus.SUCCEEDED
+    assert source_parse_task.error_type is None
     assert [block.block_type for block in parsed.blocks] == ["ocr_text", "ocr_text"]
     assert [block.text for block in parsed.blocks] == ["Scanned tender clause", "Second OCR line"]
     assert parsed.blocks[0].metadata["ocr_task_id"] == ocr_task.task_id

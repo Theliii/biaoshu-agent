@@ -186,6 +186,18 @@ class DocumentParsingService:
     ) -> ParseTaskRecord:
         self._authorize_parser(execution_context)
         document = self._require_document(project_id=project_id, document_id=document_id)
+        if (
+            self.repository.get_active_ocr_task(
+                project_id=project_id,
+                document_id=document_id,
+            )
+            is not None
+        ):
+            raise DocumentServiceError(
+                ParseErrorType.VALIDATION_ERROR,
+                "document OCR is in progress",
+                retryable=False,
+            )
         key = idempotency_key.strip()
         if not key:
             raise DocumentServiceError(
@@ -219,12 +231,13 @@ class DocumentParsingService:
                 retryable=False,
             )
         document = self._require_document(project_id=project_id, document_id=task.document_id)
-        self.repository.update_document_status(
+        running = self.repository.start_parse_task(
             project_id=project_id,
+            task_id=task_id,
             document_id=document.document_id,
-            status=DocumentStatus.PARSING,
         )
-        running = self.repository.mark_task_running(project_id=project_id, task_id=task_id)
+        if running.status is ParseTaskStatus.FAILED:
+            return running
         task_temp_dir = self.config.temp_root / project_id / task_id
         self._cleanup_path(task_temp_dir)
         task_temp_dir.mkdir(parents=True, exist_ok=True)

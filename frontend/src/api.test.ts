@@ -121,6 +121,74 @@ describe('api helpers', () => {
   });
 });
 
+describe('requirement runs', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('creates a run with the current document and preserves the backend result', async () => {
+    const calls: Array<{
+      url: string;
+      method: string | undefined;
+      idempotencyKey: string | null;
+      body: unknown;
+    }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        calls.push({
+          url: String(input),
+          method: init?.method,
+          idempotencyKey: new Headers(init?.headers).get('Idempotency-Key'),
+          body: init?.body,
+        });
+        return jsonResponse({
+          result: {
+            requirements: [{ requirement_text: '项目实施必须在30日内完成' }],
+            validation_issues: [],
+            status: 'completed',
+            error_code: null,
+            error_message: null,
+            run_metadata: { model_name: 'deterministic-requirement-llm' },
+          },
+          requirement_run: {
+            run_id: 'reqrun-1',
+            project_id: 'proj-a',
+            document_id: 'doc-1',
+            status: 'completed',
+            error_code: null,
+            error_message: null,
+            created_at: '2026-08-27 09:00:00',
+            updated_at: '2026-08-27 09:00:01',
+            result_json: {
+              requirements: [{ requirement_text: '项目实施必须在30日内完成' }],
+            },
+          },
+        });
+      }),
+    );
+
+    const { data, requestId } = await createApiClient().createRequirementRun(
+      'proj-a',
+      { document_id: 'doc-1' },
+      'ocr-1-requirements',
+    );
+
+    expect(calls).toEqual([
+      {
+        url: '/v1/projects/proj-a/requirement-runs',
+        method: 'POST',
+        idempotencyKey: 'ocr-1-requirements',
+        body: JSON.stringify({ document_id: 'doc-1' }),
+      },
+    ]);
+    expect(data.requirement_run?.run_id).toBe('reqrun-1');
+    expect(data.requirement_run?.document_id).toBe('doc-1');
+    expect(data.result.requirements).toHaveLength(1);
+    expect(requestId).toBe('req-test');
+  });
+});
+
 describe('listProjectDocuments', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
