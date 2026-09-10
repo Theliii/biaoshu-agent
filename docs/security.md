@@ -262,8 +262,8 @@
 - `PUBLIC_DEMO` development/test 可使用本地 `noop`、`logging`、`memory` 轻量 trace provider 演练。它们只处理 trace 名称、`project_id`、`request_id` 和属性键名，不保存正文、prompt、完整响应、token、Authorization 头、trace payload 或 traceback。
 - `PRIVATE` 和 production 默认 tracing disabled，不装配 trace provider；显式配置 `none`、`disabled` 或 `off` 同样表示关闭。`noop`、`logging`、`memory` 在这些环境中会启动失败，避免把本地占位实现当成生产观测能力。
 - `http` / `otlp` 远端 trace 必须在启动期提供 endpoint、timeout、headers 和 auth token；错误文案只包含配置变量名，不回显 token、header value、连接串或 provider 响应。
-- 远端 trace 会登记为 `ProviderKind.TRACE` 并进入 `RuntimeSecurityConfig`。PRIVATE 当前按既有 `PRIVATE_TELEMETRY_ENABLED` 策略拒绝 trace provider；PUBLIC_DEMO 配置完整后仍明确失败为当前 build 未实现，避免没有真实 exporter 时静默丢失遥测。
-- trace provider 自身的 `emit` 契约是业务路径旁路；本地 logging provider 捕获自身记录异常，不能让普通业务请求因为 trace 记录失败而异常。
+- 远端 trace 会登记为 `ProviderKind.TRACE` 并进入 `RuntimeSecurityConfig`。PRIVATE 当前按既有 `PRIVATE_TELEMETRY_ENABLED` 策略拒绝 trace provider；PUBLIC_DEMO 配置完整后会装配 metadata-only 远端 trace emitter，只发送 trace 名称、`project_id`、`request_id`、模式、数据等级和属性键名。
+- trace provider 自身的 `emit` 契约是业务路径旁路；本地 logging provider 和远端 trace emitter 捕获自身记录异常，不能让普通业务请求因为 trace 记录失败而异常。
 
 ### 10.3.8 ReviewAgent 审核辅助的安全边界
 

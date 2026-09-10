@@ -19,6 +19,8 @@ from providers import (
     DeterministicScoringLLMProvider,
     DeterministicTechnicalParameterLLMProvider,
     FakeOCRProvider,
+    HttpEmbeddingProvider,
+    HttpTraceProvider,
     InMemoryTraceProvider,
     InMemoryVectorStoreProvider,
     LocalHashEmbeddingProvider,
@@ -333,7 +335,7 @@ def test_remote_trace_provider_rejects_invalid_startup_parameters(
         create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
 
 
-def test_remote_trace_provider_kind_fails_until_adapter_exists(tmp_path: Path) -> None:
+def test_remote_trace_provider_kind_builds_http_trace_provider(tmp_path: Path) -> None:
     env = {
         "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
         "BID_AGENT_ENVIRONMENT": "development",
@@ -345,11 +347,17 @@ def test_remote_trace_provider_kind_fails_until_adapter_exists(tmp_path: Path) -
         "BID_AGENT_TRACE_AUTH_TOKEN": "trace-token-for-tests",
     }
 
-    with pytest.raises(
-        RuntimeError,
-        match="BID_AGENT_TRACE_PROVIDER_KIND=otlp is not supported by this build",
-    ):
-        create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+    app = create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+    assert isinstance(app.state.trace_provider, HttpTraceProvider)
+    assert app.state.trace_provider.provider_name == "otlp-trace"
+    trace_provider_config = next(
+        provider
+        for provider in cast(Any, app.state.runtime_security_config).providers
+        if provider.kind.value == "TRACE"
+    )
+    assert trace_provider_config.endpoint == "https://127.0.0.1:4318"
+    assert trace_provider_config.telemetry_enabled
 
 
 def test_private_deployment_rejects_remote_trace_provider(tmp_path: Path) -> None:
@@ -442,6 +450,42 @@ def test_public_demo_deployment_allows_local_vector_retrieval(
     else:
         assert bundle.hybrid_retrieval_service is None
     assert cast(Any, app.state.startup_security_validation).allowed
+
+
+@pytest.mark.parametrize("deployment_environment", ["development", "test"])
+def test_public_demo_local_vector_retrieval_allows_http_embedding_provider(
+    tmp_path: Path,
+    deployment_environment: str,
+) -> None:
+    env = {
+        "BID_AGENT_DEPLOYMENT_MODE": "PUBLIC_DEMO",
+        "BID_AGENT_ENVIRONMENT": deployment_environment,
+        "BID_AGENT_OCR_PROVIDER_KIND": "fake",
+        "BID_AGENT_RETRIEVAL_MODE": "vector",
+        "BID_AGENT_EMBEDDING_PROVIDER_KIND": "http",
+        "BID_AGENT_EMBEDDING_ENDPOINT": "https://127.0.0.1:9443",
+        "BID_AGENT_EMBEDDING_MODEL_NAME": "embedding-model",
+        "BID_AGENT_EMBEDDING_TENANT_ID": "tenant-a",
+        "BID_AGENT_EMBEDDING_AUTH_TOKEN": "embedding-token-for-tests",
+        "BID_AGENT_EMBEDDING_VENDOR_KEY": "embedding-vendor-for-tests",
+        "BID_AGENT_EMBEDDING_TIMEOUT_SECONDS": "5",
+        "BID_AGENT_EMBEDDING_DIMENSION": "32",
+        "BID_AGENT_VECTOR_STORE_KIND": "memory",
+        "BID_AGENT_VECTOR_DIMENSION": "32",
+    }
+
+    app = create_deployment_app(data_dir=tmp_path / "deployment-data", environment=env)
+
+    bundle = cast(Any, app.state.bundle)
+    provider_registry = bundle.vector_retrieval_service.provider_registry
+    assert isinstance(provider_registry.public_embedding, HttpEmbeddingProvider)
+    assert provider_registry is app.state.provider_registry
+    embedding_provider_config = next(
+        provider
+        for provider in cast(Any, app.state.runtime_security_config).providers
+        if provider.kind.value == "EMBEDDING"
+    )
+    assert embedding_provider_config.endpoint == "https://127.0.0.1:9443"
 
 
 @pytest.mark.parametrize(

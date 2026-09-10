@@ -1,7 +1,11 @@
 """Provider interfaces and registries."""
 
 from .document_parser import DocumentParserError, LocalDocumentParserProvider
-from .embedding import LocalHashEmbeddingProvider
+from .embedding import (
+    HttpEmbeddingProvider,
+    HttpEmbeddingProviderConfig,
+    LocalHashEmbeddingProvider,
+)
 from .fake import FakeOCRProvider, FakeOCRRequest, FakeOCRResponse
 from .fake_contract import (
     FakeEmbeddingContractProvider,
@@ -60,7 +64,14 @@ from .technical_parameter_llm import (
     HttpTechnicalParameterLLMProviderConfig,
     build_technical_parameter_llm_provider_from_environment,
 )
-from .trace import InMemoryTraceProvider, LoggingTraceProvider, NoopTraceProvider, TraceEventSummary
+from .trace import (
+    HttpTraceProvider,
+    HttpTraceProviderConfig,
+    InMemoryTraceProvider,
+    LoggingTraceProvider,
+    NoopTraceProvider,
+    TraceEventSummary,
+)
 from .vector_store import InMemoryVectorStoreProvider
 
 __all__ = [
@@ -87,12 +98,16 @@ __all__ = [
     "FakeProviderBehavior",
     "FakeProviderRegistry",
     "HttpOCRProviderAdapter",
+    "HttpEmbeddingProvider",
+    "HttpEmbeddingProviderConfig",
     "HttpRequirementLLMProvider",
     "HttpRequirementLLMProviderConfig",
     "HttpScoringLLMProvider",
     "HttpScoringLLMProviderConfig",
     "HttpTechnicalParameterLLMProvider",
     "HttpTechnicalParameterLLMProviderConfig",
+    "HttpTraceProvider",
+    "HttpTraceProviderConfig",
     "InMemoryTraceProvider",
     "InMemoryVectorStoreProvider",
     "KeywordSearchProvider",

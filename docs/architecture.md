@@ -160,8 +160,12 @@ FastAPI Gateway
 
 - `LLMProvider` 与 `FakeLLMProvider`。
 - `DocumentParserProvider`、`LocalDocumentParserProvider` 与测试专用 `FakeParserProvider`。
+- OCR provider 可通过部署入口装配 fake/http 适配器。
+- Embedding provider 可装配本地 `local_hash` 和远端 HTTP/vendor 适配器；当前可查询的 vector store provider 仍是本地 `memory`。
+- Trace provider 可装配本地 `noop`、`logging`、`memory` 和远端 metadata-only HTTP/OTLP emitter。
+- 导出 artifact storage 可使用本地文件系统或 S3-compatible storage provider。
 
-当前未实现：真实 OCR、Embedding、Reranker、ObjectStorage、VectorStore、Trace Provider。扫描/无文本 PDF 当前只返回 `OCR_REQUIRED`，不伪造 OCR 文本。
+当前未实现：`RerankerProvider` 装配、真实远端 Qdrant/Milvus/pgvector adapter、扫描/无文本 PDF 的 OCR 编排闭环。扫描/无文本 PDF 当前只返回 `OCR_REQUIRED`，不伪造 OCR 文本。
 
 ### 7.2 接口原则
 

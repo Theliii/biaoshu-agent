@@ -60,7 +60,8 @@ export BID_AGENT_RETRIEVAL_MODE=keyword
 embedding 或 vector store。显式设置为 `vector` 或 `hybrid` 时，部署入口必须同时配置
 `BID_AGENT_EMBEDDING_PROVIDER_KIND`、`BID_AGENT_EMBEDDING_DIMENSION`、
 `BID_AGENT_VECTOR_STORE_KIND` 和 `BID_AGENT_VECTOR_DIMENSION`，且两个 dimension 必须一致。
-当前 build 只有 `local_hash` embedding 和 `memory` vector store 可实际装配；它们只允许
+当前 build 可装配 `local_hash` embedding，也可通过 `http` / `vendor` 装配仓库定义的远端
+embedding HTTP 契约。当前可实际查询的 vector store 仍只有 `memory`，它只允许
 `PUBLIC_DEMO` 的 development/test 演练：
 
 ```bash
@@ -70,6 +71,18 @@ export BID_AGENT_EMBEDDING_PROVIDER_KIND=local_hash
 export BID_AGENT_EMBEDDING_DIMENSION=32
 export BID_AGENT_VECTOR_STORE_KIND=memory
 export BID_AGENT_VECTOR_DIMENSION=32
+```
+
+使用远端 embedding 时还必须配置：
+
+```bash
+export BID_AGENT_EMBEDDING_PROVIDER_KIND=http
+export BID_AGENT_EMBEDDING_ENDPOINT=https://embedding.internal.example.com
+export BID_AGENT_EMBEDDING_MODEL_NAME=embedding-model
+export BID_AGENT_EMBEDDING_TENANT_ID=tenant-a
+export BID_AGENT_EMBEDDING_AUTH_TOKEN=...
+export BID_AGENT_EMBEDDING_VENDOR_KEY=...
+export BID_AGENT_EMBEDDING_TIMEOUT_SECONDS=30
 ```
 
 `PRIVATE`、production 以及任何需要持久化索引的部署不得使用 `memory`、`fake`、`none`
@@ -84,9 +97,9 @@ Tracing 治理配置：
 export BID_AGENT_TRACE_PROVIDER_KIND=noop
 ```
 
-当前仓库没有真实 OpenTelemetry collector、HTTP trace backend 或外部 exporter adapter。
-`api.launch:create_deployment_app` 只装配本地轻量 trace provider 或校验远端配置，不在
-HTTP 请求体中接受 trace provider、endpoint、headers、token 或 sampling 配置。
+当前仓库可装配本地轻量 trace provider，也可通过 `http` / `otlp` 装配远端 metadata-only
+trace emitter。`api.launch:create_deployment_app` 不在 HTTP 请求体中接受 trace provider、
+endpoint、headers、token 或 sampling 配置；这些只能来自启动期环境变量。
 
 - 未设置 `BID_AGENT_TRACE_PROVIDER_KIND` 时，`PUBLIC_DEMO` 的 development/test 默认使用
   进程内 `noop`；`PRIVATE` 和 production 默认保持 tracing disabled，不装配 provider。
@@ -98,8 +111,9 @@ HTTP 请求体中接受 trace provider、endpoint、headers、token 或 sampling
   `BID_AGENT_TRACE_AUTH_TOKEN`。`BID_AGENT_TRACE_HEADERS` 不能包含 `authorization` 或
   `proxy-authorization`，认证 token 必须走独立 secret 变量。
 - 远端 trace 配置会登记为 `ProviderKind.TRACE` 并进入启动期安全校验；PRIVATE 当前按既有
-  `PRIVATE_TELEMETRY_ENABLED` 策略拒绝。PUBLIC_DEMO 即使远端配置完整，也会明确失败为当前
-  build 未实现，不会假装已经上报。
+  `PRIVATE_TELEMETRY_ENABLED` 策略拒绝。PUBLIC_DEMO 配置完整后会装配 `HttpTraceProvider`；
+  上报 payload 只包含 trace 名称、`project_id`、`request_id`、mode、data level 和属性键名，
+  不包含正文、prompt、provider 原始响应、密钥、属性值或 Authorization header。
 
 ## 1.1 异步任务 Worker 与 fake Provider
 
